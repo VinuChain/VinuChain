@@ -18,9 +18,10 @@ package evmcore
 
 import (
 	"crypto/ecdsa"
+	"crypto/sha256"
+	"fmt"
 	"math"
 	"math/big"
-	"math/rand"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -91,11 +92,18 @@ func MustApplyFakeGenesis(statedb *state.StateDB, time inter.Timestamp, balances
 	return block
 }
 
-// FakeKey gets n-th fake private key.
+// origFakeKey derives the n-th fake key (n >= 4) from a hash of n.
+// It does not use ecdsa.GenerateKey: that call never gave repeatable keys from
+// a seeded reader (Go 1.11 and later randomly skip a byte of it, and Go 1.26
+// ignores the reader entirely).
 func origFakeKey(n int) *ecdsa.PrivateKey {
-	reader := rand.New(rand.NewSource(int64(n)))
+	h := sha256.Sum256([]byte(fmt.Sprintf("vinuchain fake key %d", n)))
+	d := new(big.Int).SetBytes(h[:])
+	order := crypto.S256().Params().N
+	d.Mod(d, new(big.Int).Sub(order, big.NewInt(1)))
+	d.Add(d, big.NewInt(1)) // 1 <= d < order
 
-	key, err := ecdsa.GenerateKey(crypto.S256(), reader)
+	key, err := crypto.ToECDSA(common.LeftPadBytes(d.Bytes(), 32))
 	if err != nil {
 		panic(err)
 	}
@@ -103,6 +111,7 @@ func origFakeKey(n int) *ecdsa.PrivateKey {
 	return key
 }
 
+// FakeKey gets n-th fake private key.
 func FakeKey(n int) *ecdsa.PrivateKey {
 	switch n {
 	case 0:
