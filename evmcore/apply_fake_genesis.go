@@ -94,8 +94,9 @@ func MustApplyFakeGenesis(statedb *state.StateDB, time inter.Timestamp, balances
 
 // FakeKey gets n-th fake private key.
 // origFakeKey derives the n-th fake key (n >= 4) from a hash of n.
-// It does not use ecdsa.GenerateKey: Go 1.26 ignores the reader passed to it,
-// so a seeded reader no longer gives repeatable keys.
+// It does not use ecdsa.GenerateKey: that call never gave repeatable keys from
+// a seeded reader (Go 1.11 and later randomly skip a byte of it, and Go 1.26
+// ignores the reader entirely).
 func origFakeKey(n int) *ecdsa.PrivateKey {
 	h := sha256.Sum256([]byte(fmt.Sprintf("vinuchain fake key %d", n)))
 	d := new(big.Int).SetBytes(h[:])

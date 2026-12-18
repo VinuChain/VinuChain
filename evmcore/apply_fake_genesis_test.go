@@ -23,3 +23,12 @@ func TestFakeKeyDeterministic(t *testing.T) {
 		seen[addr] = n
 	}
 }
+
+// Pin one derived address so a change to the derivation input is noticed:
+// every node of a fakenet must agree on these keys.
+func TestFakeKeyPinned(t *testing.T) {
+	got := crypto.PubkeyToAddress(FakeKey(4).PublicKey).Hex()
+	if got != "0x520a2cb0f6dD03ffc474e452A7437856E224F2A1" {
+		t.Fatalf("FakeKey(4) address = %s", got)
+	}
+}
