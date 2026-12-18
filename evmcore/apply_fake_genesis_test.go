@@ -1,6 +1,7 @@
 package evmcore
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/crypto"
@@ -13,7 +14,7 @@ func TestFakeKeyDeterministic(t *testing.T) {
 	seen := map[string]int{}
 	for n := 0; n < 32; n++ {
 		a, b := FakeKey(n), FakeKey(n)
-		if a.D.Cmp(b.D) != 0 {
+		if !bytes.Equal(crypto.FromECDSA(a), crypto.FromECDSA(b)) {
 			t.Fatalf("FakeKey(%d) differs between calls", n)
 		}
 		addr := crypto.PubkeyToAddress(a.PublicKey).Hex()

@@ -92,7 +92,6 @@ func MustApplyFakeGenesis(statedb *state.StateDB, time inter.Timestamp, balances
 	return block
 }
 
-// FakeKey gets n-th fake private key.
 // origFakeKey derives the n-th fake key (n >= 4) from a hash of n.
 // It does not use ecdsa.GenerateKey: that call never gave repeatable keys from
 // a seeded reader (Go 1.11 and later randomly skip a byte of it, and Go 1.26
@@ -112,6 +111,7 @@ func origFakeKey(n int) *ecdsa.PrivateKey {
 	return key
 }
 
+// FakeKey gets n-th fake private key.
 func FakeKey(n int) *ecdsa.PrivateKey {
 	switch n {
 	case 0:
