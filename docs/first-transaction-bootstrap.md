@@ -5,7 +5,7 @@
 **Scope:** whether VinuChain should let a wallet with a zero VC balance send its
 first transaction(s), with the node settling gas on chain, as Sonic's Gas
 Subsidies feature does. The note covers what that would cost and risk, and
-whether it fits the project's rule that there is no paid relayer and no
+whether it fits the project's rule that there is no relayer and no
 sponsorship budget.
 
 This note decides nothing. It sets out the options so the owner can choose to
@@ -81,9 +81,10 @@ commit
    configured overheads when the registry reports separate ones for each mode
    (`IsCovered`,
    [`subsidies.go:53-87`](https://github.com/0xsoniclabs/sonic/blob/v2.2.8/gossip/blockproc/subsidies/subsidies.go#L53-L87)).
-   The transaction pool runs the same check before it admits a zero-price
-   transaction (`validateSponsoredTransactions`,
-   [`evmcore/tx_validation.go:449`](https://github.com/0xsoniclabs/sonic/blob/v2.2.8/evmcore/tx_validation.go#L449)).
+   The transaction pool runs the same check before it admits a sponsorship
+   request. Brio transaction-bundle envelopes are the exception: they are
+   validated separately (`validateSponsoredTransactions`,
+   [`evmcore/tx_validation.go:449-458`](https://github.com/0xsoniclabs/sonic/blob/v2.2.8/evmcore/tx_validation.go#L449-L458)).
 3. **Execution.** The block processor runs the sponsored transaction without
    the base-fee check, then runs the post-transactions built for it
    (`runSponsoredTransactionInternal`,
