@@ -1,7 +1,7 @@
 # Design note: a protocol-level first-transaction bootstrap
 
 **Status:** research note, awaiting the owner's decision (see the last section).
-**Tracking issue:** #27.
+**Tracking issue:** [#27](https://github.com/VinuChain/VinuChain/issues/27).
 **Scope:** whether VinuChain should let a wallet with a zero VC balance send its
 first transaction(s), with the node settling gas on chain, as Sonic's Gas
 Subsidies feature does. The note covers what that would cost and risk, and
@@ -25,20 +25,24 @@ pursue, defer or reject.
   Sonic mainnet showed the bootstrap fund unable to cover even a 1-wei fee
   (section 2.4).
 - **VinuChain today requires gas up front.** Both the transaction pool and the
-  state transition reject a sender whose balance is below `gas × gasPrice`.
-  VinuChain's payback quota refunds fees *after* execution, and only for
-  addresses that hold at least the minimum quota stake. A zero-balance wallet
-  holds no stake, so it gets neither (section 3).
-- **Every design moves the cost to someone.** A fund-backed bootstrap (Sonic's
-  model) needs a sponsor to deposit funds, which conflicts with the
-  no-sponsorship rule. A network-absorbed bootstrap has no sponsor. Validators
-  instead forgo the fee, and every freshly generated key gets free gas, which is
-  an open Sybil and spam surface. Whether "validators forgo the fee" counts as
-  sponsorship is an interpretation only the owner can make (section 4).
-- **It is a consensus change.** It touches the transaction pool, block
-  processing, event validation, the payback accounting and RPC simulation. It
-  needs a coordinated network upgrade with every validator on the new release
-  (section 5).
+  state transition reject a sender whose liquid balance is below
+  `gas × gasPrice`. VinuChain's payback quota refunds fees only *after*
+  execution, so even an address with quota must first hold enough liquid VC to
+  pay (section 3).
+- **A free first transaction moves the cost to someone else.** A fund-backed
+  bootstrap (Sonic's model) needs a sponsor to deposit funds, which conflicts
+  with the no-sponsorship rule. A network-absorbed bootstrap has no sponsor:
+  the network bears the cost as block space, validator reward and fee burn, and
+  every freshly generated key becomes eligible, which is an open Sybil and spam
+  surface. Whether that counts as sponsorship is an interpretation only the
+  owner can make. Keeping today's model costs nothing but leaves the problem
+  unsolved (section 4).
+- **Both bootstrap designs cover gas only.** A zero-balance sender still cannot
+  transfer a positive amount of VC (section 4).
+- **It is a consensus change.** It touches the transaction pool, event
+  validation, the emitter, block processing, receipt and reward accounting, the
+  payback accounting and RPC simulation. It needs a coordinated network upgrade
+  with every validator on the new release (section 5).
 
 ---
 
@@ -46,23 +50,24 @@ pursue, defer or reject.
 
 All Sonic code references are to the public client repository
 [`0xsoniclabs/sonic`](https://github.com/0xsoniclabs/sonic) at release tag
-[`v2.2.8`](https://github.com/0xsoniclabs/sonic/tree/v2.2.8) (commit
-`9c0277a9eea81a05efbd9d7cd8017a844570645a`).
+[`v2.2.8`](https://github.com/0xsoniclabs/sonic/tree/v2.2.8), which points to
+commit
+[`5ae49e1579868f925942187912c1125adcfaea53`](https://github.com/0xsoniclabs/sonic/commit/5ae49e1579868f925942187912c1125adcfaea53).
 
 ### 2.1 Release and activation
 
 - The feature shipped in client **v2.1.2** ("Added Gas Subsidy support",
-  [`changelog.md`](https://github.com/0xsoniclabs/sonic/blob/v2.2.8/changelog.md),
-  2 Oct 2025), not in v2.2 as the tracking issue assumed. Later releases tuned
-  it. v2.1.3 reduced "overhead produced by handling of sponsored transactions by
-  the transaction pool under heavy load", and a v2.2.x release "Fixed rewards
-  attribution of subsidized transactions".
+  [`changelog.md:99-101`](https://github.com/0xsoniclabs/sonic/blob/v2.2.8/changelog.md#L99-L101),
+  2 Oct 2025). Later releases tuned it. v2.1.3 reduced "overhead produced by
+  handling of sponsored transactions by the transaction pool under heavy load"
+  (line 95), and v2.2.0 "Fixed rewards attribution of subsidized transactions"
+  (line 66).
 - It is gated by the network rule `Upgrades.GasSubsidies`
   ([`opera/rules.go:239-252`](https://github.com/0xsoniclabs/sonic/blob/v2.2.8/opera/rules.go#L239-L252)).
   The rule text says it "MUST ONLY BE ENABLED WHEN ALL NODES ARE RUNNING V2.1.2
   OR LATER", and that changes take effect at the next epoch.
-- On Sonic mainnet (chain ID 146), `eth_getRules` on the public RPC reports
-  `"GasSubsidies": true`.
+- On Sonic mainnet (chain ID 146), `eth_getRules("latest")` on the public RPC
+  reports `"GasSubsidies": true` (read on 25 Dec 2026).
 
 ### 2.2 Mechanism
 
@@ -72,15 +77,17 @@ All Sonic code references are to the public client repository
    [`subsidies.go:37-42`](https://github.com/0xsoniclabs/sonic/blob/v2.2.8/gossip/blockproc/subsidies/subsidies.go#L37-L42)).
 2. **Eligibility.** The node calls the registry's `getGasConfig()` and then
    `chooseFund(from, to, value, nonce, callData, fee)`. Here `fee` is the base
-   fee × (gas limit + overhead) (`IsCovered`,
-   [`subsidies.go:53`](https://github.com/0xsoniclabs/sonic/blob/v2.2.8/gossip/blockproc/subsidies/subsidies.go#L53)).
+   fee × (gas limit + overhead), and the overhead is the larger of the two
+   configured overheads when the registry reports separate ones for each mode
+   (`IsCovered`,
+   [`subsidies.go:53-87`](https://github.com/0xsoniclabs/sonic/blob/v2.2.8/gossip/blockproc/subsidies/subsidies.go#L53-L87)).
    The transaction pool runs the same check before it admits a zero-price
    transaction (`validateSponsoredTransactions`,
    [`evmcore/tx_validation.go:449`](https://github.com/0xsoniclabs/sonic/blob/v2.2.8/evmcore/tx_validation.go#L449)).
 3. **Execution.** The block processor runs the sponsored transaction without
    the base-fee check, then runs the post-transactions built for it
    (`runSponsoredTransactionInternal`,
-   [`evmcore/state_processor.go:432-526`](https://github.com/0xsoniclabs/sonic/blob/v2.2.8/evmcore/state_processor.go#L432-L526)).
+   [`evmcore/state_processor.go:432-532`](https://github.com/0xsoniclabs/sonic/blob/v2.2.8/evmcore/state_processor.go#L432-L532)).
    It reserves block gas and size for that extra transaction up front, and
    since the Brio upgrade it rolls the pair back atomically if settlement fails.
 4. **Settlement.** For a fund-backed sponsorship the node appends an internal
@@ -88,11 +95,19 @@ All Sonic code references are to the public client repository
    `deductFees(fundId, (gasUsed + overhead) × baseFee)` on the registry
    (`GetPostTransactions`,
    [`subsidies.go:152`](https://github.com/0xsoniclabs/sonic/blob/v2.2.8/gossip/blockproc/subsidies/subsidies.go#L152)).
-5. **Modes.** The v2.2.8 client recognises four registry answers: not covered,
+5. **Gas only, not value.** A sponsored transaction may carry a value transfer,
+   but "the sender must still have enough balance to cover the value transfer"
+   ([`evmcore/tx_validation.go:389-396`](https://github.com/0xsoniclabs/sonic/blob/v2.2.8/evmcore/tx_validation.go#L389-L396)).
+6. **Modes.** The v2.2.8 client recognises four registry answers: not covered,
    fund-backed, network-sponsored, and network-sponsored with tracking. For
    network-sponsored, the code comment says "No post-execution call is
    appended; the cost is absorbed by block producers"
    ([`subsidies.go:318-319`](https://github.com/0xsoniclabs/sonic/blob/v2.2.8/gossip/blockproc/subsidies/subsidies.go#L318-L319)).
+   Sonic's design document for these modes puts access control and rate
+   limiting in the registry, which is governed so that it returns the
+   network-sponsored answer "only for permitted senders, recipients, or call
+   patterns"
+   ([`network_sponsorships.md:14-26`](https://github.com/0xsoniclabs/sonic/blob/v2.2.8/gossip/blockproc/subsidies/network_sponsorships.md#L14-L26)).
    A registry that returns a bare 32-byte fund ID (the older format) can only
    express "not covered" or "fund-backed"
    (`parseChooseFundResult`,
@@ -107,10 +122,14 @@ All Sonic code references are to the public client repository
   [`0xb10a2d5292cd19ad4fc729939d368c032c5a8998`](https://sonicscan.org/address/0xb10a2d5292cd19ad4fc729939d368c032c5a8998#code),
   whose source (`contracts/sfc/SubsidiesRegistry.sol`, Solidity 0.8.27) is
   verified on SonicScan.
+- The deployed implementation uses the older format: `chooseFund` returns a
+  bare fund ID. It cannot answer "network-sponsored", so on mainnet every
+  subsidy is fund-backed.
 - The deployed `chooseFund` checks fund categories in this order: account and
   nonce, account and operation, ERC-20 approval, operation, **bootstrap**,
   contract, and account. It returns the first fund whose balance is at least
-  the fee, and returns nothing while the registry is paused.
+  the fee. While the registry is paused it returns `bytes32(0)`, which the
+  client reads as "not covered".
 - `bootstrapSponsorshipFundId(nonce)` returns the single shared fund
   `keccak256("b")` when `nonce < 3`. Its doc comment says "Bootstrap
   sponsorships cover the first few transactions from a new account. This allows
@@ -127,9 +146,11 @@ All Sonic code references are to the public client repository
 ### 2.4 Live check of the bootstrap fund
 
 These calls are read-only and need no account or key. They were made against
-Sonic's public RPC at block 84,582,689 (`0x50aa121`):
+Sonic's public RPC with the block argument pinned to block 84,582,689
+(`0x50aa121`). The `getGasConfig()`, `eth_getCode` and implementation-slot
+reads in section 2.3 used `latest` on the same day.
 
-| Call | Result |
+| Call (at block 84,582,689) | Result |
 |---|---|
 | `paused()` on the registry | `false` |
 | `chooseFund(from=0x1111…1111, to=0x2222…2222, value=0, nonce=0, data="", fee=1 wei)` | `bytes32(0)`: not covered |
@@ -168,26 +189,38 @@ References are to this repository at `elemont` commit `183d158`.
   A zero-gas-price transaction therefore cannot reach a block, even if a node
   admitted it.
 - **State transition.** `buyGas` returns `ErrInsufficientFunds` when the
-  sender's balance is below `gas × gasPrice` (`evmcore/state_transition.go:221`).
+  sender's balance is below `gas × gasPrice`. The same function also reserves
+  the transaction's gas in the block gas pool and initialises its gas counters
+  (`evmcore/state_transition.go:217-231`).
 - **Payback quota.** VinuChain already refunds fees at the protocol level, but
   only after execution. `refundGas` (`evmcore/state_transition.go:440`) adds
   `min(fee, availableQuota)` back to the sender, and it suppresses the refund
   while the base fee is above the configured floor
-  (`evmcore/state_transition.go:467`). The quota comes from the sender's share
-  of quota-contract stake applied to the base reward rate
+  (`evmcore/state_transition.go:467`). The quota comes from the address's stake
+  in the quota contract applied to the base reward rate
   (`payback/payback_cache.go:525`, `:610`). It is zero for any address below the
-  minimum quota stake (`payback/payback_cache.go:570`).
+  minimum quota stake (`payback/payback_cache.go:570`). That stake is read from
+  the contract, not from the wallet's balance, and the contract accepts
+  `stakeFor(address)`, so a third party can stake on a wallet's behalf.
+- **Fee distribution.** For each receipt, the originating validator is
+  credited the fee minus any payback refund. When the `SfcV2` and `London`
+  upgrades are active, 30% of the base-fee portion is burned from that share
+  (`gossip/blockproc/drivermodule/driver_txs.go:183-219`).
 
-As a result, a zero-balance wallet cannot send a transaction on VinuChain. It
-has no balance to pass `buyGas`, and with no stake it has no payback quota.
-Even with quota, the refund happens only after the sender has paid.
+As a result, a zero-balance wallet cannot send a transaction on VinuChain.
+`buyGas` needs liquid VC before execution. Payback cannot help: a fresh wallet
+normally has no quota stake, and even a wallet with quota (for example through
+`stakeFor`) is refunded only after it has paid.
 
 ---
 
 ## 4. Design options and the no-sponsorship rule
 
-Every option needs somebody to bear the gas cost of a transaction whose sender
-pays nothing. The options differ only in who that is.
+Options A and B let a sender with no balance pay nothing, so somebody else
+bears the gas cost. They differ in who that is. Option C keeps today's model,
+where the sender pays. Neither A nor B lets a zero-balance sender transfer a
+positive amount of VC, because the value itself still has to come from the
+sender's balance (as in Sonic, section 2.2).
 
 ### Option A: port Sonic's fund-backed registry
 
@@ -199,16 +232,31 @@ bootstrap fund would cover nonces below N.
 - **Rule fit:** it does not fit. Funding the registry *is* a sponsorship
   budget. With nobody funding it, the feature works for no one, as the empty
   Sonic bootstrap fund shows (section 2.4).
+- **Risks:** the fund caps how much sponsored gas is spent, but not who spends
+  it. Fresh keys cost nothing to generate, so one actor can drain a shared
+  bootstrap fund and leave real new users with nothing. The fund also does not
+  bound admission work. Every zero-price candidate costs the pool an EVM call
+  to `chooseFund`, whether or not it is covered. Sonic had to reduce
+  transaction-pool overhead for sponsored transactions "under heavy load"
+  (section 2.1). Option A would still need resource limits on admission and on
+  bootstrap gas per block.
 
 ### Option B: network-absorbed bootstrap (no fund)
 
-Let a zero-gas-price transaction with nonce below N run with its fee waived.
-This is Sonic's "network-sponsored" mode: validators simply collect no fee for
-it.
+A proposed VinuChain policy: let a zero-gas-price transaction with nonce below
+N run with its fee waived. It borrows only the settlement behaviour of Sonic's
+"network-sponsored" mode, where no fee is charged and nothing is appended. It
+does not copy that mode's eligibility model. In Sonic, a governed registry
+decides who qualifies and applies rate limits (section 2.2), and Sonic's
+deployed registry cannot express that mode at all (section 2.3). A purely
+nonce-based rule has neither safeguard.
 
-- **Who pays:** validators and stakers, through forgone fees and through block
-  space that paying users cannot use. Nobody deposits money and no relayer is
-  involved.
+- **Who pays:** the network, in four ways. The transactions use execution,
+  storage and block space. When blocks are full, they displace paying
+  transactions. The originating validator gets no fee for them. And no base-fee
+  portion is burned for them. The last two are real losses only to the extent
+  that the transactions would otherwise have been sent and paid for. Nobody
+  deposits money and no relayer is involved.
 - **Rule fit:** it arguably fits the letter of the rule, since there is no
   sponsor budget and no relayer. It is still a subsidy, paid by the network
   instead of by a named sponsor. The owner must decide whether that counts as
@@ -220,8 +268,9 @@ it.
   transaction, and possibly a whitelist of allowed targets. With tight caps,
   spammers can still fill the bootstrap budget and crowd out real new users.
   Loose caps make the free lane a cheap way to load the network.
-- **Interaction with payback.** The waived fee must never also count as
-  payback-quota usage, or be refunded through `refundGas`. That accounting is
+- **Interaction with payback and rewards.** A waived fee must not count as
+  payback-quota usage, must not be refunded through `refundGas`, and must
+  credit and burn nothing in the receipt accounting. That accounting is
   consensus-critical and is computed in every block, so the change needs the
   same determinism testing the payback path has (restart and replay included).
 
@@ -237,11 +286,11 @@ problem stays, and the network does nothing to solve it.
 
 | | A: fund-backed | B: network-absorbed | C: no change |
 |---|---|---|---|
-| Zero-balance first tx works | only while funded | yes, within caps | no |
+| Zero-balance first tx works (gas only) | only while funded and not drained | yes, within caps | no |
 | Fits no-sponsorship rule | no | owner's interpretation | yes |
 | Consensus change / network upgrade | yes | yes | no |
-| Ongoing cost | sponsor deposits | forgone validator fees and block space | none |
-| Sybil / spam exposure | bounded by fund size | bounded only by protocol caps | none added |
+| Ongoing cost | sponsor deposits (burned) | block space, displaced paying txs, forgone validator fees and burn | none |
+| Sybil / spam exposure | spending capped by the fund; fund drain and admission load need separate limits | bounded only by protocol caps | none added |
 
 ---
 
@@ -252,11 +301,22 @@ problem stays, and the network does nothing to solve it.
 - `evmcore/tx_pool.go`: admitting zero-price transactions;
 - `eventcheck/epochcheck`: relaxing the `MinGasPrice` check for eligible
   transactions;
-- `evmcore/state_transition.go` and the block processor: skipping `buyGas` and
-  waiving or settling the fee;
-- emitter ordering: the emitter sorts pending transactions by price
-  (`gossip/emitter/emitter.go:250`), so zero-price transactions would sort
-  last;
+- emitter selection and ordering. Today the emitter takes `Pending(true)`
+  (`gossip/emitter/emitter.go:239`), which drops transactions whose effective
+  tip is too low (`evmcore/tx_pool.go:542-565`). It then builds the
+  price-ordered set with the minimum gas price as base fee
+  (`gossip/emitter/emitter.go:250`), and the pinned go-vinu
+  `NewTransactionsByPriceAndNonce` drops any account whose head transaction's
+  fee cap is below that base fee
+  ([`core/types/transaction.go:566-576`](https://github.com/VinuChain/go-vinu/blob/v1.20.26-quota/core/types/transaction.go#L566-L576)).
+  Eligible zero-price transactions would need a path past both filters and an
+  explicit place in the order;
+- `evmcore/state_transition.go` and the block processor: waive or redirect only
+  the sender's fee debit. `buyGas`'s block gas-pool reservation, gas metering,
+  block gas and size limits, and the balance check for any value transfer must
+  all stay in force;
+- `gossip/blockproc/drivermodule/driver_txs.go`: receipt and reward accounting,
+  so a waived fee credits no validator fee and burns nothing;
 - `payback`: excluding waived fees from quota accounting;
 - `ethapi`: so `eth_estimateGas`, `eth_call` and tracing report the same result
   as block processing;
@@ -272,10 +332,15 @@ the new transactions. That calls for the existing coordinated-upgrade process
 (see [`mainnet-upgrade-runbook.md`](mainnet-upgrade-runbook.md)), fakenet and
 testnet soak time, and an independent review of the consensus change.
 
-**Cash cost.** Under the project's zero-cost rule, design and implementation
-work by agents costs no cash. An external security audit of a consensus change
-would normally cost money. Without one, the change would rely on internal
-review and testnet soak time only. That is a further risk the owner must weigh.
+**Cash cost.** The project's zero-budget rule limits what may be spent. It does
+not prove that a future implementation would cost nothing. This note assumes
+that implementation and validation would use only tooling and infrastructure
+that already cost nothing extra: agent-written code, GitHub-hosted CI in this
+public repository, and the existing fakenet and testnet. An external security
+audit of a consensus change would normally cost money. Without one, the change
+would rely on internal review and testnet soak time only, a further risk the
+owner must weigh. Any implementation ticket would have to confirm its own
+incremental cost before work starts.
 
 **Operational risk.** A free lane in the transaction pool is a denial-of-service
 target. Sonic shipped a follow-up release to cut the pool's overhead for
@@ -285,33 +350,43 @@ eligibility check before admission.
 
 ---
 
-## 6. Owner decision (acceptance criterion)
+## 6. Sources
 
-The owner records one of the following as their own comment on issue #27.
-This note does not choose for them.
+- Sonic client, tag v2.2.8 (commit `5ae49e1`):
+  <https://github.com/0xsoniclabs/sonic/tree/v2.2.8> (files cited inline).
+- Sonic changelog: <https://github.com/0xsoniclabs/sonic/blob/v2.2.8/changelog.md>
+- Sonic network sponsorship design:
+  <https://github.com/0xsoniclabs/sonic/blob/v2.2.8/gossip/blockproc/subsidies/network_sponsorships.md>
+- Deployed registry implementation, verified source:
+  <https://sonicscan.org/address/0xb10a2d5292cd19ad4fc729939d368c032c5a8998#code>
+- Sonic docs, fee subsidies (ERC-4337 route):
+  <https://docs.soniclabs.com/technology/pectra-compatibility/fee-subsidies>
+- Sonic public RPC (`https://rpc.soniclabs.com`), read-only calls on
+  25 Dec 2026:
+  - at `latest`: `eth_getRules`, `eth_getCode` and `eth_getStorageAt` on the
+    proxy (ERC-1967 implementation slot), and `eth_call` of `getGasConfig()`;
+  - pinned to block 84,582,689: `eth_call` of `paused()` and `chooseFund(...)`.
+- VinuChain node, this repository at `elemont` `183d158` (files cited inline),
+  and its pinned go-vinu dependency at
+  [`v1.20.26-quota`](https://github.com/VinuChain/go-vinu/tree/v1.20.26-quota).
 
-- [ ] **Pursue.** Choose option A or B, and for B confirm that a
-      network-absorbed fee waiver is acceptable under the no-sponsorship rule.
-      An implementation ticket and its upgrade plan follow.
+---
+
+## 7. Owner decision (acceptance criterion)
+
+The owner records one of the following as their own comment on
+[issue #27](https://github.com/VinuChain/VinuChain/issues/27). This note does
+not choose for them, and every box below stays unticked.
+
+- [ ] **Pursue.** Choose option A or B.
+  - Option A conflicts with the no-sponsorship rule, so choosing it also
+    requires the owner to authorise a change to that rule first.
+  - Option B requires the owner to confirm that a network-absorbed fee waiver
+    is acceptable under the rule.
+
+  An implementation ticket, with its own cost check and upgrade plan, follows.
 - [ ] **Defer.** Revisit later, for example once the chain has a spam-resistant
       way to bound a free lane, or once usage data shows how many new users
       fail at the first transaction.
 - [ ] **Reject.** Keep option C. The first transaction stays paid by the user,
       and onboarding is left to wallets and exchanges.
-
----
-
-## Sources
-
-- Sonic client, tag v2.2.8: <https://github.com/0xsoniclabs/sonic/tree/v2.2.8>
-  (files cited inline).
-- Sonic changelog: <https://github.com/0xsoniclabs/sonic/blob/v2.2.8/changelog.md>
-- Deployed registry implementation, verified source:
-  <https://sonicscan.org/address/0xb10a2d5292cd19ad4fc729939d368c032c5a8998#code>
-- Sonic docs, fee subsidies (ERC-4337 route):
-  <https://docs.soniclabs.com/technology/pectra-compatibility/fee-subsidies>
-- Sonic public RPC (`https://rpc.soniclabs.com`), read-only calls: `eth_getRules`,
-  `eth_getCode` and `eth_getStorageAt` on the proxy (ERC-1967 implementation
-  slot), `eth_call` of `getGasConfig()`, `paused()` and `chooseFund(...)` at
-  block 84,582,689.
-- VinuChain node, this repository at `elemont` `183d158` (files cited inline).
