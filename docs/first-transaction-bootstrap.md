@@ -103,11 +103,14 @@ commit
    network-sponsored, the code comment says "No post-execution call is
    appended; the cost is absorbed by block producers"
    ([`subsidies.go:318-319`](https://github.com/0xsoniclabs/sonic/blob/v2.2.8/gossip/blockproc/subsidies/subsidies.go#L318-L319)).
-   Sonic's design document for these modes puts access control and rate
-   limiting in the registry, which is governed so that it returns the
-   network-sponsored answer "only for permitted senders, recipients, or call
-   patterns"
+   Sonic's design document for these modes describes two safeguard models
    ([`network_sponsorships.md:14-26`](https://github.com/0xsoniclabs/sonic/blob/v2.2.8/gossip/blockproc/subsidies/network_sponsorships.md#L14-L26)).
+   Without tracking, "Access control and rate limiting are handled entirely
+   off-chain": the registry is governed so that it returns the
+   network-sponsored answer "only for permitted senders, recipients, or call
+   patterns". With tracking, the node reports each sponsored fee to the
+   registry, which can then enforce on-chain rate limits and quotas and reject
+   later requests.
    A registry that returns a bare 32-byte fund ID (the older format) can only
    express "not covered" or "fund-backed"
    (`parseChooseFundResult`,
@@ -204,7 +207,8 @@ References are to this repository at `elemont` commit `183d158`.
   `stakeFor(address)`, so a third party can stake on a wallet's behalf.
 - **Fee distribution.** For each receipt, the originating validator is
   credited the fee minus any payback refund. When the `SfcV2` and `London`
-  upgrades are active, 30% of the base-fee portion is burned from that share
+  upgrades are active, up to 30% of the base-fee portion is burned from that
+  share. The burn is capped at the fee left after the payback refund
   (`gossip/blockproc/drivermodule/driver_txs.go:183-219`).
 
 As a result, a zero-balance wallet cannot send a transaction on VinuChain.
@@ -235,8 +239,10 @@ bootstrap fund would cover nonces below N.
 - **Risks:** the fund caps how much sponsored gas is spent, but not who spends
   it. Fresh keys cost nothing to generate, so one actor can drain a shared
   bootstrap fund and leave real new users with nothing. The fund also does not
-  bound admission work. Every zero-price candidate costs the pool an EVM call
-  to `chooseFund`, whether or not it is covered. Sonic had to reduce
+  bound admission work. Every sponsorship request that passes the pool's
+  basic checks and reaches the eligibility check costs EVM calls to the
+  registry (`getGasConfig()` and `chooseFund()`), whether or not it is
+  covered. Sonic had to reduce
   transaction-pool overhead for sponsored transactions "under heavy load"
   (section 2.1). Option A would still need resource limits on admission and on
   bootstrap gas per block.
@@ -247,7 +253,8 @@ A proposed VinuChain policy: let a zero-gas-price transaction with nonce below
 N run with its fee waived. It borrows only the settlement behaviour of Sonic's
 "network-sponsored" mode, where no fee is charged and nothing is appended. It
 does not copy that mode's eligibility model. In Sonic, a governed registry
-decides who qualifies and applies rate limits (section 2.2), and Sonic's
+decides who qualifies, with rate limits enforced off-chain or, with tracking,
+on-chain by the registry (section 2.2), and Sonic's
 deployed registry cannot express that mode at all (section 2.3). A purely
 nonce-based rule has neither safeguard.
 
@@ -302,7 +309,8 @@ problem stays, and the network does nothing to solve it.
 - `eventcheck/epochcheck`: relaxing the `MinGasPrice` check for eligible
   transactions;
 - emitter selection and ordering. Today the emitter takes `Pending(true)`
-  (`gossip/emitter/emitter.go:239`), which drops transactions whose effective
+  (`gossip/emitter/emitter.go:239`). For non-local accounts this truncates
+  each sender's nonce-ordered list at the first transaction whose effective
   tip is too low (`evmcore/tx_pool.go:542-565`). It then builds the
   price-ordered set with the minimum gas price as base fee
   (`gossip/emitter/emitter.go:250`), and the pinned go-vinu
@@ -344,9 +352,11 @@ incremental cost before work starts.
 
 **Operational risk.** A free lane in the transaction pool is a denial-of-service
 target. Sonic shipped a follow-up release to cut the pool's overhead for
-sponsored transactions "under heavy load" (section 2.1). Each zero-price
-candidate also costs the node an extra EVM call (`chooseFund`) or an
-eligibility check before admission.
+sponsored transactions "under heavy load" (section 2.1). Each sponsorship
+request that reaches the eligibility check also costs the node extra work
+before admission: EVM calls to the registry (`getGasConfig()` and
+`chooseFund()`) under option A, or the protocol eligibility check under
+option B.
 
 ---
 
