@@ -521,8 +521,8 @@ func (pool *TxPool) Content() (map[common.Address]types.Transactions, map[common
 // ContentFrom retrieves the data content of the transaction pool, returning the
 // pending as well as queued transactions of this address, grouped by nonce.
 func (pool *TxPool) ContentFrom(addr common.Address) (types.Transactions, types.Transactions) {
-	pool.mu.RLock()
-	defer pool.mu.RUnlock()
+	pool.mu.Lock() // Flatten caches the sorted list
+	defer pool.mu.Unlock()
 
 	var pending types.Transactions
 	if list, ok := pool.pending[addr]; ok {
