@@ -3,6 +3,7 @@ package valkeystore
 import (
 	"bytes"
 	"crypto/ecdsa"
+	"errors"
 	"math/big"
 	"testing"
 
@@ -18,10 +19,11 @@ import (
 type stubKeystore struct {
 	KeystoreI
 	key *encryption.PrivateKey
+	err error
 }
 
 func (s stubKeystore) GetUnlocked(validatorpk.PubKey) (*encryption.PrivateKey, error) {
-	return s.key, nil
+	return s.key, s.err
 }
 
 // newSignerTestKey derives a throwaway key from a public string. It must never
@@ -121,4 +123,53 @@ func TestClearingKeyCopyLeavesUnlockedKeyUsable(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSignErrors(t *testing.T) {
+	digest := crypto.Keccak256([]byte("message"))
+
+	t.Run("unsupported key type", func(t *testing.T) {
+		pubkey, key := newSignerTestKey(t)
+		pubkey.Type++
+		sig, err := NewSigner(stubKeystore{key: key}).Sign(pubkey, digest)
+		require.ErrorIs(t, err, encryption.ErrNotSupportedType)
+		require.Nil(t, sig)
+	})
+
+	t.Run("keystore error", func(t *testing.T) {
+		pubkey, _ := newSignerTestKey(t)
+		errBackend := errors.New("backend failure")
+		sig, err := NewSigner(stubKeystore{err: errBackend}).Sign(pubkey, digest)
+		require.ErrorIs(t, err, errBackend)
+		require.Nil(t, sig)
+	})
+
+	t.Run("locked key", func(t *testing.T) {
+		pubkey, key := newSignerTestKey(t)
+		ks := NewDefaultMemKeystore()
+		require.NoError(t, ks.Add(pubkey, key.Bytes, "auth"))
+		require.NoError(t, ks.Unlock(pubkey, "auth"))
+		ks.Lock(pubkey)
+		sig, err := NewSigner(ks).Sign(pubkey, digest)
+		require.ErrorIs(t, err, ErrLocked)
+		require.Nil(t, sig)
+	})
+
+	t.Run("decoded key of another type", func(t *testing.T) {
+		pubkey, key := newSignerTestKey(t)
+		key.Decoded = "not an ECDSA key"
+		sig, err := NewSigner(stubKeystore{key: key}).Sign(pubkey, digest)
+		require.EqualError(t, err, "decoded key is not *ecdsa.PrivateKey")
+		require.Nil(t, sig)
+		requireCleared(t, key, nil)
+	})
+
+	t.Run("invalid digest length", func(t *testing.T) {
+		pubkey, key := newSignerTestKey(t)
+		words := scalarWords(t, key)
+		sig, err := NewSigner(stubKeystore{key: key}).Sign(pubkey, digest[:31])
+		require.Error(t, err)
+		require.Nil(t, sig)
+		requireCleared(t, key, words)
+	})
 }
