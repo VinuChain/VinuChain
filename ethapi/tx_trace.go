@@ -208,6 +208,10 @@ func (s *PublicTxTraceAPI) traceBlock(ctx context.Context, block *evmcore.EvmBlo
 					}
 				} else {
 					txTraces, err := s.traceTx(ctx, blockCtx, msg, stateDB, block, tx, index, receipts[i].Status, s.b.ChainConfig())
+					// the state treats a failed read as empty, so the traces would be wrong
+					if stateErr := stateDB.Error(); stateErr != nil {
+						return nil, fmt.Errorf("cannot replay tx %s: %w", tx.Hash().String(), stateErr)
+					}
 					if err != nil {
 						log.Debug("Cannot get transaction trace", "txHash", tx.Hash().String(), "err", err.Error())
 						callTrace.AddTrace(txtrace.GetErrorTraceFromMsg(&msg, block.Hash, *block.Number, tx.Hash(), index, err))
@@ -245,6 +249,9 @@ func (s *PublicTxTraceAPI) traceBlock(ctx context.Context, block *evmcore.EvmBlo
 					log.Debug("Error replaying transaction", "txHash", tx.Hash().String(), "err", res.Err.Error())
 				}
 				stateDB.Finalise(true)
+				if stateErr := stateDB.Error(); stateErr != nil {
+					return nil, fmt.Errorf("cannot replay tx %s: %w", tx.Hash().String(), stateErr)
+				}
 				if (failed && receipts[i].Status == 1) || (!failed && receipts[i].Status == 0) {
 					log.Error("State mismatch replaying tx without trace", "txHash", tx.Hash().String())
 					return nil, fmt.Errorf("state mismatch replaying tx %s", tx.Hash().String())
@@ -445,6 +452,11 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 				defer func() {
 					if r := recover(); r != nil {
 						log.Error("filterWorker panicked", "worker", wId, "recover", r)
+						// the worker's blocks are missing from the result
+						select {
+						case workerErrCh <- errors.New("trace_filter worker crashed"):
+						default:
+						}
 					}
 				}()
 				filterWorker(wId, s, ctx, blocks, results, fromAddresses, toAddresses, workerErrCh)
@@ -596,6 +608,10 @@ func filterWorker(_ int,
 					select {
 					case results <- trace:
 					case <-ctx.Done():
+						select {
+						case errCh <- ctx.Err():
+						default:
+						}
 						return
 					}
 				}
