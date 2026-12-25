@@ -148,9 +148,8 @@ func (pc *PaybackCache) AddTransaction(tx *types.Transaction, receipt *types.Rec
 		return nil
 	}
 
-	// tx.From() relies on go-vinu's fork which caches the sender
-	// recovered during signature verification. For internal txs the
-	// sender is set explicitly by internaltx package.
+	// tx.From() returns the sender that types.Sender cached (go-vinu). Internal txs have
+	// no cached sender, so they are skipped here.
 	sender := tx.From()
 	if sender == (common.Address{}) {
 		return nil

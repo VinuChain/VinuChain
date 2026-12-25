@@ -138,93 +138,22 @@ func (s *Service) RecoverEVM() {
 	}
 }
 
-// warmUpProgressInterval bounds how often WarmUpPaybackCache emits a progress
-// log during a long replay (e.g. a genesis-imported node with a large
-// trailing window). Keeps the fallback path observable without spamming logs.
+// warmUpProgressInterval is how many blocks the payback warm-up handles between two logs.
 const warmUpProgressInterval = 10000
 
-// WarmUpPaybackCache rebuilds s.paybackCache (PaybackUsedMap for the current
-// epoch E, and StakesMap for the previous epoch E-1 and the current epoch E) to
-// the exact accumulated state a never-restarted node carries at head, by
-// replaying the already-sealed blocks of epochs E-1 and E through the live cache.
+// WarmUpPaybackCache fills s.paybackCache from the sealed blocks of the previous epoch
+// (E-1) and the current epoch (E). The cache exists only in memory, and the fee refunds
+// in new blocks depend on it. Without this, a restarted node could seal a different
+// block.Root than its peers.
 //
-// CONSENSUS-CRITICAL (audit A1/T2): PaybackCache.PaybackUsedMap and
-// PaybackCache.StakesMap are volatile, in-memory, and never persisted.
-// PaybackUsedMap is reset at every epoch boundary; StakesMap retains entries for
-// the current epoch E, the previous epoch E-1, and E-2 (cleanupOldEpochsLocked
-// deletes only epochs < E-2). On restart s.paybackCache is constructed empty
-// (service.go) and RecoverEVM only re-derives trailing EVM state into a LOCAL
-// reexecCache — it never installs quotaUsed/stakes back into s.paybackCache.
+// It stops the node if data is missing, for example receipts that were never stored
+// because TxIndex was off. Only data at the start of the range may be missing, because
+// pruned and genesis-imported nodes don't have all old data. Those blocks are skipped
+// with a warning. If no block is readable, the cache stays empty.
 //
-// Two consensus-relevant maps must be reconstructed:
-//   - PaybackUsedMap[E] (A1): the first NEW block sealed after a mid-epoch
-//     restart reads quotaUsed=0 for addresses that used FeeRefund earlier in
-//     epoch E, yielding a larger availablePayback → larger FeeRefund → larger
-//     AddBalance → a different block.Root than non-restarted peers.
-//   - StakesMap[E-1] and StakesMap[E]: calculateFullDurationLocked branches on
-//     getSumStakeByAddressSplitLocked(addr, E, E-1) — only epochs E and E-1 feed
-//     consensus (E-2 is retained by cleanup but never read by the duration math,
-//     so it need not be reconstructed). An address that staked in BOTH E-1 and E
-//     would take a different duration branch if StakesMap[E-1] were empty →
-//     different fullDuration → different paybackSum → different FeeRefund → split.
-//
-// The replay starts at the FIRST BLOCK OF EPOCH E-1 (so StakesMap[E-1] is
-// reconstructed) and runs to head. PrepareForBlock's per-epoch cleanup zeroes
-// PaybackUsedMap at the E-1→E boundary during the replay while StakesMap[E-1]
-// survives, reproducing exactly the consensus-relevant state a live node holds at
-// head: PaybackUsedMap for E only, StakesMap for E-1 and E.
-//
-// NOTE on the start block: the original fix already started here. The audit
-// rework finding P1 (claiming the start was the first block of epoch E, leaving
-// StakesMap[E-1] empty) was REFUTED — GetHistoryBlockEpochState(E-1).LastBlock.Idx
-// + 1 is the first block of E-1, not E (see paybackWarmUpFirstBlock and
-// docs/payback-cache-restart-determinism.md). The genuine reworks below are the
-// raw-receipt read (P2a/P2b) and the bounded fallback + progress logs (P3).
-//
-// The replay mirrors the live forward-sealing derivation exactly:
-//   - the per-block epoch is GetHistoryEpochState(FindBlockEpoch(b)).Epoch, the
-//     same derivation ReexecuteBlocks uses;
-//   - PrepareForBlock/AddTransaction/FinishBlock are driven in the same order as
-//     OperaEVMProcessor.Execute/Finalize and evmcore.StateProcessor.Process.
-//
-// Receipts are read from RAW storage (GetRawReceipts) and the minimal fields
-// AddTransaction needs — Status, FeeRefund, and per-tx GasUsed (derived from the
-// stored CumulativeGasUsed deltas, exactly as DeriveFields does) — are computed
-// locally. The warm-up deliberately does NOT call evmstore.GetReceipts: that
-// path runs DeriveFields with a zero BlockHash and POISONS the shared receipts
-// LRU served by RPC (GetReceiptsByNumber). The raw path touches no shared cache,
-// so RPC output is never corrupted, and it never derives through DeriveFields, so
-// it never trips the cryptic "transaction and receipt count mismatch" Crit on a
-// normally-configured (TxIndex-enabled) node.
-//
-// FAIL CLOSED on missing consensus material: if a tx-bearing block's receipts
-// cannot be read (the dominant cause is running with TxIndex DISABLED, under which
-// receipts are never persisted — block_processor.go gates SetReceipts on
-// bp.txIndex), the payback cache would be reconstructed INCOMPLETELY, and sealing
-// forward from it would produce a different FeeRefund / block.Root than peers (a
-// consensus split). Rather than warn-and-continue into a divergent state, the
-// warm-up calls s.Log.Crit with an actionable message: validators MUST run with
-// TxIndex enabled. (This is strictly safer than the pre-rework behaviour, which
-// crashed via the receipt/tx count mismatch with a confusing message and, on the
-// way, polluted the RPC receipts LRU.)
-//
-// AddTransaction relies on tx.From() returning the cached sender. Store-loaded
-// txs are RLP-decoded with an empty sender cache, so the sender is recovered and
-// cached here for non-internal txs via types.Sender — exactly as the live path's
-// tx.AsMessage does. Internal txs are left uncached so AddTransaction skips them,
-// matching the live path (TxAsMessage builds internal-tx messages without caching
-// tx.from, so AddTransaction's tx.From()==zero short-circuit drops them).
-//
-// KNOWN LIMITATION (epoch-seal rules drift): on an epoch-sealing block the live
-// processor refreshes rules MID-BLOCK (sealEpochIfNeeded → SetRules), so txs in
-// the post-seal portion of a block whose seal changes Economy.QuotaCacheAddress
-// are classified against the NEW quota address live, while this replay processes
-// the whole block under the OLD epoch's rules. If the replay window contains such
-// an activation block AND that block carries stake/unstake txs to either address
-// post-seal, the reconstructed StakesMap can differ from a never-restarted peer's.
-// This is at most one block per QuotaCacheAddress-changing upgrade. Operational
-// rule: do NOT restart validators within the two-epoch window after such an
-// upgrade activates (see docs/payback-cache-restart-determinism.md).
+// Known limit: PaybackV2 and PaybackV2Patch change Economy.QuotaCacheAddress inside a
+// block. The warm-up uses the old rules for that whole block, so it can miss stakes in
+// it or add wrong ones. See docs/payback-cache-restart-determinism.md.
 func (s *Service) WarmUpPaybackCache() {
 	if s.paybackCache == nil {
 		return
@@ -240,12 +169,6 @@ func (s *Service) WarmUpPaybackCache() {
 		return
 	}
 
-	// Replay from the first block of epoch E-1 so StakesMap[E-1] is reconstructed.
-	// See paybackWarmUpFirstBlock for the epoch-index convention and the bounded
-	// fallback used on pruned / genesis-imported nodes. PrepareForBlock self-resets
-	// PaybackUsedMap at each epoch boundary, so an earlier start still converges to
-	// the correct accumulation — at the cost of extra per-tx ECDSA recovery, which
-	// the fallback bounds and logs.
 	firstBlock := s.paybackWarmUpFirstBlock(currentEpoch, head)
 	if firstBlock < 1 {
 		firstBlock = 1
@@ -257,12 +180,6 @@ func (s *Service) WarmUpPaybackCache() {
 	signer := types.LatestSignerForChainID(s.store.GetEvmChainConfig().ChainID)
 
 	warmed := 0
-	// Leading-gap tolerance: on genesis-imported or pruned nodes the replay
-	// window can begin before the earliest block the store actually holds
-	// (the bounded fallback may select block 1). Blocks absent BEFORE the
-	// first readable block are a well-understood leading gap and are skipped
-	// (with a Warn below); any hole AFTER replay material has started is
-	// structural corruption and fails closed.
 	seenAny := false
 	leadingGap := 0
 	for b := firstBlock; b <= head; b++ {
@@ -271,14 +188,6 @@ func (s *Service) WarmUpPaybackCache() {
 				"block", b, "fromBlock", firstBlock, "toBlock", head)
 		}
 
-		// FAIL CLOSED on structurally missing chain data once replay material
-		// has started, mirroring ReexecuteBlocks (which Crits on the same
-		// conditions): a hole in the middle of the window means the cache
-		// would be reconstructed incompletely and forward sealing would
-		// diverge — the exact failure mode the missing-receipts path below
-		// refuses to start under. Blocks absent before the first readable
-		// block are a leading gap (genesis import / pruning) and are
-		// tolerated; see seenAny/leadingGap above.
 		block := s.store.GetBlock(b)
 		if block == nil {
 			if !seenAny {
@@ -291,9 +200,6 @@ func (s *Service) WarmUpPaybackCache() {
 				"block", b, "fromBlock", firstBlock, "toBlock", head)
 		}
 
-		// Mirror ReexecuteBlocks / the live block processor: the epoch the cache
-		// sees for this block is GetHistoryEpochState(FindBlockEpoch(b)).Epoch
-		// with that epoch's rules.
 		epoch := s.store.FindBlockEpoch(b)
 		if epoch == 0 {
 			if !seenAny {
@@ -323,22 +229,9 @@ func (s *Service) WarmUpPaybackCache() {
 
 		txs := s.store.GetBlockTxs(b, block)
 
-		// Read RAW stored receipts (no LRU pollution; never derives through
-		// DeriveFields, so no cryptic count-mismatch Crit). receipts is nil when
-		// this block's receipts were never persisted (e.g. TxIndex=false) or their
-		// count does not match the tx count.
 		receipts := s.rawWarmUpReceipts(b, len(txs))
 		if receipts == nil {
 			if len(txs) > 0 {
-				// FAIL CLOSED: this block carried txs but its receipts cannot be
-				// read, so PaybackUsedMap[E] / StakesMap would be reconstructed
-				// incompletely. Sealing forward from an incomplete payback cache
-				// produces a different FeeRefund (and block.Root) than peers — a
-				// consensus split. Refuse to start rather than diverge silently.
-				//
-				// The dominant cause is running with TxIndex disabled, under which
-				// receipts are not persisted (block_processor.go gates SetReceipts
-				// on bp.txIndex). Validators MUST run with TxIndex enabled.
 				if !s.config.TxIndex {
 					s.Log.Crit("WarmUpPaybackCache: cannot warm payback cache because TxIndex is disabled — "+
 						"receipts for the replay window (epochs E-1..E) were never persisted, so this node "+
@@ -362,10 +255,8 @@ func (s *Service) WarmUpPaybackCache() {
 			if i >= len(receipts) || receipts[i] == nil {
 				continue
 			}
-			// Populate the sender cache exactly as the live tx.AsMessage path
-			// does for non-internal txs. Internal txs are intentionally left
-			// uncached so AddTransaction's tx.From()==zero guard drops them,
-			// matching live behaviour.
+			// AddTransaction reads the cached sender and skips a tx without one. As in
+			// the block processor, internal txs get no cached sender.
 			if !internaltx.IsInternal(tx) {
 				if _, err := types.Sender(signer, tx); err != nil {
 					continue
@@ -381,10 +272,6 @@ func (s *Service) WarmUpPaybackCache() {
 	}
 
 	if !seenAny {
-		// The entire window was a leading gap (no readable block at all):
-		// inherent to a genesis cut / pruning shape that predates this node's
-		// data, not introduced here — but it must not pass silently, because
-		// the node proceeds with an unwarmed (empty) cache.
 		s.Log.Warn("WarmUpPaybackCache: no readable block in the replay window; payback cache NOT warmed",
 			"skipped", leadingGap, "fromBlock", firstBlock, "toBlock", head, "epoch", currentEpoch)
 		return
@@ -394,41 +281,21 @@ func (s *Service) WarmUpPaybackCache() {
 		"epoch", currentEpoch, "fromBlock", firstBlock, "toBlock", head, "blocks", warmed)
 }
 
-// paybackWarmUpFirstBlock returns the first block of epoch E-1 — the earliest
-// block the warm-up must replay so the consensus-relevant maps a never-restarted
-// node holds at head (PaybackUsedMap for E; StakesMap for E-1 and E) are
-// reconstructed exactly. It bounds the fallback when epoch-boundary history is
-// unavailable. See WarmUpPaybackCache.
-//
-// Epoch-index convention (verified against block_processor.go sealing +
-// store_block.go FindBlockEpoch): GetHistoryBlockEpochState(N) is written when
-// epoch N-1 is sealed, with LastBlock.Idx = the last block of the blocks whose
-// FindBlockEpoch == N-1. Therefore GetHistoryBlockEpochState(N).LastBlock.Idx + 1
-// == the FIRST block whose FindBlockEpoch == N. With currentEpoch == E ==
-// FindBlockEpoch(head), GetHistoryBlockEpochState(E-1).LastBlock.Idx + 1 is the
-// first block of epoch E-1 — NOT epoch E. (This is why the original
-// `currentEpoch - 1` lookup already covered StakesMap[E-1]; see the refuted
-// audit finding P1 in docs/payback-cache-restart-determinism.md.)
+// paybackWarmUpFirstBlock returns the first block of the epoch before currentEpoch, or
+// block 1 if it can't find that block. It must not return a later block: the cache would
+// then miss refunds or stakes.
 func (s *Service) paybackWarmUpFirstBlock(currentEpoch idx.Epoch, head idx.Block) idx.Block {
-	// First block of epoch E-1 = (last block of E-2) + 1 =
-	// GetHistoryBlockEpochState(E-1).LastBlock.Idx + 1.
+	// The state of epoch N is written when epoch N-1 is sealed, so its LastBlock is the
+	// last block of epoch N-1.
 	if currentEpoch > 1 {
 		if prevBs, _ := s.store.GetHistoryBlockEpochState(currentEpoch - 1); prevBs != nil {
 			return prevBs.LastBlock.Idx + 1
 		}
 	} else if currentEpoch == 1 {
-		// Epoch 1: no previous epoch exists; the whole chain is epoch 1.
 		return 1
 	}
 
-	// Fallback (pruned / genesis-imported node, or epoch-boundary state missing):
-	// walk FindBlockEpoch backwards from head to find the first block of E-1. This
-	// scan only reads per-block epoch mappings (no ECDSA recovery), so it is cheap;
-	// it is naturally bounded by the length of epochs E-1 and E (epochs are time-
-	// and gas-bounded). We MUST find the true start of E-1 or fall back to block 1:
-	// returning a mid-epoch block would replay only a suffix of epoch E, leaving
-	// PaybackUsedMap[E] incomplete → excess FeeRefund → consensus split. A progress
-	// log every warmUpProgressInterval blocks keeps a long scan observable.
+	// Pruned and genesis-imported nodes may not have that state. Search back from head.
 	targetEpoch := currentEpoch - 1
 	firstOfPrev := idx.Block(0)
 	scanned := 0
@@ -437,8 +304,6 @@ func (s *Service) paybackWarmUpFirstBlock(currentEpoch idx.Epoch, head idx.Block
 		if e == targetEpoch {
 			firstOfPrev = b
 		} else if e != 0 && e < targetEpoch && firstOfPrev != 0 {
-			// Walked past the start of E-1 into an older epoch: firstOfPrev now
-			// holds the first block of E-1.
 			break
 		}
 		scanned++
@@ -450,26 +315,16 @@ func (s *Service) paybackWarmUpFirstBlock(currentEpoch idx.Epoch, head idx.Block
 	if firstOfPrev > 0 {
 		return firstOfPrev
 	}
-	// No block maps to epoch E-1 (e.g. the whole available history is a single
-	// epoch, or FindBlockEpoch returns 0 throughout). Replay from block 1: complete
-	// and deterministic. PrepareForBlock self-resets PaybackUsedMap per boundary so
-	// the final accumulation is still exactly the current epoch's.
 	s.Log.Warn("WarmUpPaybackCache: epoch-boundary history unavailable and no E-1 block found; replaying from block 1",
 		"currentEpoch", currentEpoch, "head", head)
 	return 1
 }
 
-// rawWarmUpReceipts loads the RAW stored receipts for block b and projects each
-// into a minimal *types.Receipt carrying only the fields AddTransaction reads:
-// Status, FeeRefund, and per-tx GasUsed. GasUsed is derived from the stored
-// CumulativeGasUsed deltas exactly as Receipts.DeriveFields computes it
-// (GasUsed[0] = CumulativeGasUsed[0]; GasUsed[i] = Cum[i] - Cum[i-1]). This
-// avoids evmstore.GetReceipts entirely so the shared receipts LRU is never
-// poisoned with zero-BlockHash receipts, and it never derives through
-// DeriveFields so a normally-configured node never hits the cryptic count-mismatch
-// Crit. Returns nil when the block's receipts are absent (e.g. TxIndex=false) or
-// their count does not match the tx count; the caller fails closed on a nil result
-// for a tx-bearing block (see WarmUpPaybackCache).
+// rawWarmUpReceipts returns the receipts of block b with only the fields that
+// AddTransaction reads, or nil if they are missing or don't match the number of txs.
+//
+// It does not use evmstore.GetReceipts, which puts its result in the receipts cache that
+// the RPC reads, and stops the node with an unclear error if receipts are missing.
 func (s *Service) rawWarmUpReceipts(b idx.Block, txCount int) types.Receipts {
 	if txCount == 0 {
 		return types.Receipts{}
@@ -479,9 +334,6 @@ func (s *Service) rawWarmUpReceipts(b idx.Block, txCount int) types.Receipts {
 		return nil
 	}
 	if len(stored) != txCount {
-		// Mismatch — do not guess; the caller fails closed rather than
-		// misattribute FeeRefund (a wrong-but-converging warm-up is still a
-		// consensus risk).
 		s.Log.Warn("WarmUpPaybackCache: stored receipt count does not match tx count",
 			"block", b, "receipts", len(stored), "txs", txCount)
 		return nil
