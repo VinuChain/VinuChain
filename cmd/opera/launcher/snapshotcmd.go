@@ -92,7 +92,8 @@ The default pruning target is the HEAD state.
 
 WARNING: It's necessary to delete the trie clean cache after the pruning.
 If you set TrieCleanJournal in the config file, delete that path yourself after
-pruning. opera does not delete it.
+pruning. opera does not delete it. The --cache.trie.journal option has no
+effect.
 `,
 			},
 			{
