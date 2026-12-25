@@ -13,22 +13,14 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
-        with: {fetch-depth: 0}
       - uses: actions/setup-go@v6
         with: {go-version-file: go.mod, cache: false}
-      - run: go vet ./integration ./cmd/opera/launcher && go mod tidy -diff
-      - run: bash scripts/create-chaindata-snapshot.sh --help || true
-      - if: always()
-        run: go test -vet=off -count=1 -v -timeout=20m -run 'Transform|CopyAndVerify|CopyComponent|MakeEngine' ./integration ./cmd/opera/launcher > /tmp/new.txt 2>&1; rc=$?; grep -aE -A12 '^\s*--- |Error:|^ok|^FAIL|^panic|\.go:[0-9]+:[0-9]+' /tmp/new.txt | grep -av 'lvl=\|INFO \|DEBUG' | cut -c1-300 | head -300; exit $rc
-      - name: the review's tests on the new code
-        if: always()
+      - name: each test on its own, four at a time
         run: |
-          cp tmpci/review96_test.go /tmp/
-          sed 's/newTransformTest(t, nil)/newTransformTest(t, "ldb-1", nil)/; s|^\treplaced := .*|\treplaced := dbPath(test.chaindata, multidb.DBLocator{Type: "leveldb-fsh", Name: "main"})|' tmpci/review96_test.go > cmd/opera/launcher/review96_test.go
-          go test -vet=off -count=1 -v -run TestReview ./cmd/opera/launcher 2>&1 | grep -aE -A6 '^\s*--- |Error:|^ok|^FAIL|\.go:[0-9]+:[0-9]+' | grep -av 'lvl=\|INFO ' | cut -c1-300 | head -80
-          rm cmd/opera/launcher/review96_test.go
-      - name: the review's tests on the old code
-        if: always()
-        run: |
-          rm -rf tmpci; git fetch -q origin bc334fd7d6cecf56478d4f03d9ec8524f74487cf; git checkout -qf --detach bc334fd7d6cecf56478d4f03d9ec8524f74487cf; cp /tmp/review96_test.go cmd/opera/launcher/
-          go test -vet=off -count=1 -v -run TestReview ./cmd/opera/launcher 2>&1 | grep -aE -A6 '^\s*--- |Error:|^ok|^FAIL|\.go:[0-9]+:[0-9]+' | grep -av 'lvl=\|INFO ' | cut -c1-300 | head -80
+          go test -vet=off -c -o /tmp/launcher.test ./cmd/opera/launcher; go test -vet=off -c -o /tmp/integration.test ./integration
+          run() { cd $1; s=$(date +%s); timeout 1200 /tmp/$2.test -test.v -test.count=1 -test.timeout 19m -test.run "^$3\$" > /tmp/out-$3.txt 2>&1; rc=$?; echo "$rc $3 $(( $(date +%s)-s ))s" >> /tmp/sum.txt; }
+          export -f run
+          { for t in $(/tmp/launcher.test -test.list 'Transform|CopyAndVerify|CopyComponent'); do echo "cmd/opera/launcher launcher $t"; done; for t in $(/tmp/integration.test -test.list 'Transform|MakeEngine|Lock'); do echo "integration integration $t"; done; } | xargs -P 4 -I{} bash -c 'run {}'
+          sort -n /tmp/sum.txt
+          for f in $(awk '$1!=0{print $2}' /tmp/sum.txt); do echo "##### $f"; grep -aE -A14 '^\s*--- FAIL|Error Trace:|^panic|test timed out' /tmp/out-$f.txt | grep -av 'lvl=\|INFO \|DEBUG\|WARN ' | cut -c1-400 | head -150; done
+          ! grep -v '^0 ' /tmp/sum.txt
