@@ -255,6 +255,8 @@ type TxPool struct {
 	pendingNonces *txNoncer      // Pending state tracking virtual nonces
 	currentMaxGas uint64         // Current gas limit for transaction caps
 
+	reopenState func() (*state.StateDB, error) // Opens the current state again
+
 	locals  *accountSet // Set of local transaction to exempt from eviction rules
 	journal *txJournal  // Journal of local transaction to back up to disk
 
@@ -462,8 +464,9 @@ func (pool *TxPool) SetGasPrice(price *big.Int) {
 }
 
 // Nonce returns the next nonce of an account, with all transactions executable
-// by the pool already applied on top.
-func (pool *TxPool) Nonce(addr common.Address) uint64 {
+// by the pool already applied on top. It returns an error if the state of the
+// account cannot be read.
+func (pool *TxPool) Nonce(addr common.Address) (uint64, error) {
 	pool.mu.RLock()
 	defer pool.mu.RUnlock()
 
@@ -676,8 +679,12 @@ func (pool *TxPool) validateTx(tx *types.Transaction, local bool) error {
 			return ErrUnderpriced
 		}
 	}
+	nonce, balance, err := pool.readAccount(from)
+	if err != nil {
+		return err
+	}
 	// Ensure the transaction adheres to nonce ordering
-	if pool.currentState.GetNonce(from) > tx.Nonce() {
+	if nonce > tx.Nonce() {
 		return ErrNonceTooLow
 	}
 	if err := pool.validateSetCodePoolPolicy(from, tx); err != nil {
@@ -685,7 +692,7 @@ func (pool *TxPool) validateTx(tx *types.Transaction, local bool) error {
 	}
 	// Transactor should have enough funds to cover the costs
 	// cost == V + GP * GL
-	if pool.currentState.GetBalance(from).Cmp(tx.Cost()) < 0 {
+	if balance.Cmp(tx.Cost()) < 0 {
 		return ErrInsufficientFunds
 	}
 	if err := pool.validateTxIntrinsic(tx); err != nil {
@@ -694,12 +701,30 @@ func (pool *TxPool) validateTx(tx *types.Transaction, local bool) error {
 	return nil
 }
 
+// readAccount returns the nonce and balance of an account in the current state.
+// The state treats an account that cannot be read as empty, so the values must
+// not be used after an error. The pool lock must be held.
+func (pool *TxPool) readAccount(addr common.Address) (uint64, *big.Int, error) {
+	statedb, err := usableState(pool.currentState, pool.reopenState)
+	if err != nil {
+		return 0, nil, err
+	}
+	pool.currentState = statedb
+
+	nonce, balance := statedb.GetNonce(addr), statedb.GetBalance(addr)
+	return nonce, balance, statedb.Error()
+}
+
 func (pool *TxPool) validateSetCodePoolPolicy(from common.Address, tx *types.Transaction) error {
 	if codeHash := pool.currentState.GetCodeHash(from); codeHash != emptyCodeHash && codeHash != (common.Hash{}) {
 		if !pool.prague {
 			return ErrSenderNoEOA
 		}
-		if _, ok := types.ParseDelegation(pool.currentState.GetCode(from)); !ok {
+		code := pool.currentState.GetCode(from)
+		if err := pool.currentState.Error(); err != nil {
+			return err
+		}
+		if _, ok := types.ParseDelegation(code); !ok {
 			return ErrSenderNoEOA
 		}
 		if tx.Nonce() > pool.currentState.GetNonce(from) {
@@ -1273,7 +1298,11 @@ func (pool *TxPool) runReorg(done chan struct{}, reset *txpoolResetRequest, dirt
 
 		// Nonces were reset, discard any events that became stale
 		for addr := range events {
-			events[addr].Forward(pool.pendingNonces.get(addr))
+			nonce, err := pool.pendingNonces.get(addr)
+			if err != nil {
+				continue // the transactions stay in the pool too
+			}
+			events[addr].Forward(nonce)
 			if events[addr].Len() == 0 {
 				delete(events, addr)
 			}
@@ -1405,17 +1434,20 @@ func (pool *TxPool) reset(oldHead, newHead *EvmHeader) {
 	if newHead == nil {
 		newHead = pool.chain.CurrentBlock().Header() // Special case during testing
 	}
-	statedb, err := pool.chain.StateAt(newHead.Root)
+	root := newHead.Root
+	statedb, err := pool.chain.StateAt(root)
 	if err != nil && pool.currentState == nil {
 		log.Debug("Failed to access EVM state", "block", newHead.Number, "root", newHead.Root, "err", err)
-		statedb, err = pool.chain.StateAt(common.Hash{})
+		root = common.Hash{}
+		statedb, err = pool.chain.StateAt(root)
 	}
 	if err != nil {
 		log.Error("Failed to reset txpool state", "block", newHead.Number, "root", newHead.Root, "err", err)
 		return
 	}
 	pool.currentState = statedb
-	pool.pendingNonces = newTxNoncer(statedb)
+	pool.reopenState = func() (*state.StateDB, error) { return pool.chain.StateAt(root) }
+	pool.pendingNonces = newTxNoncer(statedb, pool.reopenState)
 	pool.currentMaxGas = pool.chain.MaxGasLimit()
 
 	// Inject any transactions discarded due to reorgs
@@ -1489,21 +1521,37 @@ func (pool *TxPool) promoteExecutables(accounts []common.Address) []*types.Trans
 	// Track the promoted transactions to broadcast them at once
 	var promoted []*types.Transaction
 
+	// Accounts that could not be read keep their transactions until the next reset
+	var (
+		unread  int
+		readErr error
+	)
+	defer func() {
+		if unread > 0 {
+			log.Warn("Failed to read accounts of queued transactions", "accounts", unread, "err", readErr)
+		}
+	}()
+
 	// Iterate over all accounts and promote any executable transactions
 	for _, addr := range accounts {
 		list := pool.queue[addr]
 		if list == nil {
 			continue // Just in case someone calls with a non existing account
 		}
+		nonce, balance, err := pool.readAccount(addr)
+		if err != nil {
+			unread, readErr = unread+1, err
+			continue
+		}
 		// Drop all transactions that are deemed too old (low nonce)
-		forwards := list.Forward(pool.currentState.GetNonce(addr))
+		forwards := list.Forward(nonce)
 		for _, tx := range forwards {
 			hash := tx.Hash()
 			pool.all.Remove(hash)
 		}
 		log.Trace("Removed old queued transactions", "count", len(forwards))
 		// Drop all transactions that are too costly (low balance or out of gas)
-		drops, _ := list.Filter(pool.currentState.GetBalance(addr), pool.currentMaxGas)
+		drops, _ := list.Filter(balance, pool.currentMaxGas)
 		for _, tx := range drops {
 			hash := tx.Hash()
 			pool.all.Remove(hash)
@@ -1512,7 +1560,13 @@ func (pool *TxPool) promoteExecutables(accounts []common.Address) []*types.Trans
 		queuedNofundsMeter.Mark(int64(len(drops)))
 
 		// Gather all executable transactions and promote them
-		readies := list.Ready(pool.pendingNonces.get(addr))
+		var readies types.Transactions
+		pendingNonce, err := pool.pendingNonces.get(addr)
+		if err != nil {
+			unread, readErr = unread+1, err
+		} else {
+			readies = list.Ready(pendingNonce)
+		}
 		for _, tx := range readies {
 			hash := tx.Hash()
 			if pool.promoteTx(addr, hash, tx) {
@@ -1522,9 +1576,10 @@ func (pool *TxPool) promoteExecutables(accounts []common.Address) []*types.Trans
 		log.Trace("Promoted queued transactions", "count", len(promoted))
 		queuedGauge.Dec(int64(len(readies)))
 
-		// Drop all transactions over the allowed limit
+		// Drop all transactions over the allowed limit, unless some of them may
+		// be executable
 		var caps types.Transactions
-		if !pool.locals.contains(addr) {
+		if err == nil && !pool.locals.contains(addr) {
 			caps = list.Cap(int(pool.config.AccountQueue))
 			for _, tx := range caps {
 				hash := tx.Hash()
@@ -1688,10 +1743,24 @@ func (pool *TxPool) truncateQueue() {
 // is always explicitly triggered by SetBaseFee and it would be unnecessary and wasteful
 // to trigger a re-heap is this function
 func (pool *TxPool) demoteUnexecutables() {
+	// Accounts that could not be read keep their transactions until the next reset
+	var (
+		unread  int
+		readErr error
+	)
+	defer func() {
+		if unread > 0 {
+			log.Warn("Failed to read accounts of pending transactions", "accounts", unread, "err", readErr)
+		}
+	}()
+
 	// Iterate over all accounts and demote any non-executable transactions
 	for addr, list := range pool.pending {
-		nonce := pool.currentState.GetNonce(addr)
-
+		nonce, balance, err := pool.readAccount(addr)
+		if err != nil {
+			unread, readErr = unread+1, err
+			continue
+		}
 		// Drop all transactions that are deemed too old (low nonce)
 		olds := list.Forward(nonce)
 		for _, tx := range olds {
@@ -1700,7 +1769,7 @@ func (pool *TxPool) demoteUnexecutables() {
 			log.Trace("Removed old pending transaction", "hash", hash)
 		}
 		// Drop all transactions that are too costly (low balance or out of gas), and queue any invalids back for later
-		drops, invalids := list.Filter(pool.currentState.GetBalance(addr), pool.currentMaxGas)
+		drops, invalids := list.Filter(balance, pool.currentMaxGas)
 		for _, tx := range drops {
 			hash := tx.Hash()
 			log.Trace("Removed unpayable pending transaction", "hash", hash)

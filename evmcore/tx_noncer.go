@@ -28,30 +28,59 @@ import (
 // an account is unknown.
 type txNoncer struct {
 	fallback *state.StateDB
+	reopen   func() (*state.StateDB, error) // opens the fallback state again
 	nonces   map[common.Address]uint64
 	lock     sync.Mutex
 }
 
 // newTxNoncer creates a new virtual state database to track the pool nonces.
-func newTxNoncer(statedb *state.StateDB) *txNoncer {
+// reopen must return a new instance of the same state.
+func newTxNoncer(statedb *state.StateDB, reopen func() (*state.StateDB, error)) *txNoncer {
 	return &txNoncer{
 		fallback: statedb.Copy(),
+		reopen:   reopen,
 		nonces:   make(map[common.Address]uint64),
 	}
 }
 
 // get returns the current nonce of an account, falling back to a real state
 // database if the account is unknown.
-func (txn *txNoncer) get(addr common.Address) uint64 {
+func (txn *txNoncer) get(addr common.Address) (uint64, error) {
 	// We use mutex for get operation is the underlying
 	// state will mutate db even for read access.
 	txn.lock.Lock()
 	defer txn.lock.Unlock()
 
-	if _, ok := txn.nonces[addr]; !ok {
-		txn.nonces[addr] = txn.fallback.GetNonce(addr)
+	return txn.load(addr)
+}
+
+// load returns the current nonce of an account and remembers it. A failed read
+// is not remembered. The lock must be held.
+func (txn *txNoncer) load(addr common.Address) (uint64, error) {
+	if nonce, ok := txn.nonces[addr]; ok {
+		return nonce, nil
 	}
-	return txn.nonces[addr]
+	statedb, err := usableState(txn.fallback, txn.reopen)
+	if err != nil {
+		return 0, err
+	}
+	txn.fallback = statedb
+
+	nonce := statedb.GetNonce(addr)
+	if err := statedb.Error(); err != nil {
+		return 0, err
+	}
+	txn.nonces[addr] = nonce
+	return nonce, nil
+}
+
+// usableState returns statedb, or the state opened again if a read from statedb
+// has failed: a state keeps its first error forever.
+func usableState(statedb *state.StateDB, reopen func() (*state.StateDB, error)) (*state.StateDB, error) {
+	if statedb.Error() == nil {
+		return statedb, nil
+	}
+	return reopen()
 }
 
 // set inserts a new virtual nonce into the virtual state database to be returned
@@ -64,15 +93,12 @@ func (txn *txNoncer) set(addr common.Address, nonce uint64) {
 }
 
 // setIfLower updates a new virtual nonce into the virtual state database if the
-// the new one is lower.
+// the new one is lower. If the current one cannot be read, it stays unknown.
 func (txn *txNoncer) setIfLower(addr common.Address, nonce uint64) {
 	txn.lock.Lock()
 	defer txn.lock.Unlock()
 
-	if _, ok := txn.nonces[addr]; !ok {
-		txn.nonces[addr] = txn.fallback.GetNonce(addr)
-	}
-	if txn.nonces[addr] <= nonce {
+	if current, err := txn.load(addr); err != nil || current <= nonce {
 		return
 	}
 	txn.nonces[addr] = nonce
