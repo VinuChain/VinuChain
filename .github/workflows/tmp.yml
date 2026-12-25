@@ -1,0 +1,34 @@
+name: tmp-transform
+on:
+  push:
+    branches: [ci/tmp-transform]
+defaults:
+  run:
+    shell: bash
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with: {fetch-depth: 0}
+      - uses: actions/setup-go@v6
+        with: {go-version-file: go.mod, cache: false}
+      - run: go vet ./integration ./cmd/opera/launcher && go mod tidy -diff
+      - run: bash scripts/create-chaindata-snapshot.sh --help || true
+      - if: always()
+        run: go test -vet=off -count=1 -v -timeout=20m -run 'Transform|CopyAndVerify|CopyComponent|MakeEngine' ./integration ./cmd/opera/launcher > /tmp/new.txt 2>&1; rc=$?; grep -aE -A12 '^\s*--- |Error:|^ok|^FAIL|^panic|\.go:[0-9]+:[0-9]+' /tmp/new.txt | grep -av 'lvl=\|INFO \|DEBUG' | cut -c1-300 | head -300; exit $rc
+      - name: the review's tests on the new code
+        if: always()
+        run: |
+          cp tmpci/review96_test.go /tmp/
+          sed 's/newTransformTest(t, nil)/newTransformTest(t, "ldb-1", nil)/; s|^\treplaced := .*|\treplaced := dbPath(test.chaindata, multidb.DBLocator{Type: "leveldb-fsh", Name: "main"})|' tmpci/review96_test.go > cmd/opera/launcher/review96_test.go
+          go test -vet=off -count=1 -v -run TestReview ./cmd/opera/launcher 2>&1 | grep -aE -A6 '^\s*--- |Error:|^ok|^FAIL|\.go:[0-9]+:[0-9]+' | grep -av 'lvl=\|INFO ' | cut -c1-300 | head -80
+          rm cmd/opera/launcher/review96_test.go
+      - name: the review's tests on the old code
+        if: always()
+        run: |
+          rm -rf tmpci; git fetch -q origin bc334fd7d6cecf56478d4f03d9ec8524f74487cf; git checkout -qf --detach bc334fd7d6cecf56478d4f03d9ec8524f74487cf; cp /tmp/review96_test.go cmd/opera/launcher/
+          go test -vet=off -count=1 -v -run TestReview ./cmd/opera/launcher 2>&1 | grep -aE -A6 '^\s*--- |Error:|^ok|^FAIL|\.go:[0-9]+:[0-9]+' | grep -av 'lvl=\|INFO ' | cut -c1-300 | head -80
