@@ -98,17 +98,7 @@ func (c *CachedKeystore) Lock(pubkey validatorpk.PubKey) {
 	idx := c.idxOf(pubkey)
 	if key, ok := c.cache[idx]; ok {
 		if key != nil {
-			for i := range key.Bytes {
-				key.Bytes[i] = 0
-			}
-			if ecKey, ok := key.Decoded.(*ecdsa.PrivateKey); ok && ecKey != nil {
-				limbs := ecKey.D.Bits()
-				for i := range limbs {
-					limbs[i] = 0
-				}
-				ecKey.D.SetInt64(0)
-			}
-			key.Decoded = nil
+			zeroPrivateKey(key)
 		}
 		delete(c.cache, idx)
 	}
