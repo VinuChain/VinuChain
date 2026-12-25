@@ -19,12 +19,11 @@ package evmpruner
 import (
 	"bytes"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
-	"strings"
+	"regexp"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -41,15 +40,9 @@ import (
 )
 
 const (
-	// stateBloomFilePrefix is the filename prefix of state bloom filter.
-	stateBloomFilePrefix = "statebloom"
-
-	// stateBloomFilePrefix is the filename suffix of state bloom filter.
-	stateBloomFileSuffix = "bf.gz"
-
-	// stateBloomFileTempSuffix is the filename suffix of state bloom filter
-	// while it is being written out to detect write aborts.
-	stateBloomFileTempSuffix = ".tmp"
+	// ExactSetName is the folder that `prune-state --prune.exact` uses for the
+	// keys of the state that it keeps.
+	ExactSetName = "keys-in-use"
 
 	// rangeCompactionThreshold is the minimal deleted entry number for
 	// triggering range compaction. It's a quite arbitrary number but just
@@ -63,6 +56,9 @@ const (
 	// dangling trie nodes to survive pruning.
 	snapshotsCount = 128
 )
+
+// oldBloomFile matches the files in which earlier releases saved the bloom filter.
+var oldBloomFile = regexp.MustCompile(`^statebloom\.(0x)?[0-9a-fA-F]{64}\.bf\.gz(\.tmp)?$`)
 
 // Pruner is an offline tool to prune the stale state with the
 // help of the snapshot. The workflow of pruner is very simple:
@@ -78,7 +74,6 @@ const (
 type Pruner struct {
 	db          ethdb.Database
 	stateBloom  StateBloom
-	datadir     string
 	root        common.Hash
 	genesisRoot common.Hash
 	snaptree    *snapshot.Tree
@@ -87,7 +82,6 @@ type Pruner struct {
 type StateBloom interface {
 	ethdb.KeyValueWriter
 	Contain(key []byte) (bool, error)
-	Commit(filename, tempname string) error
 }
 
 func NewProbabilisticSet(bloomSize uint64) (StateBloom, error) {
@@ -99,8 +93,27 @@ func NewProbabilisticSet(bloomSize uint64) (StateBloom, error) {
 	return newStateBloomWithSize(bloomSize)
 }
 
+// RemoveUnfinished removes what an interrupted prune left in the folder. The next
+// one starts from the beginning. That is safe, because a prune only deletes what
+// the head state doesn't need, so it can build its set of keys again.
+func RemoveUnfinished(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if name := entry.Name(); name == ExactSetName || oldBloomFile.MatchString(name) {
+			log.Info("Removing the keys of an interrupted prune", "name", name)
+			if err := os.RemoveAll(filepath.Join(dir, name)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // NewPruner creates the pruner instance.
-func NewPruner(db ethdb.Database, genesisRoot, root common.Hash, datadir string, stateBloom StateBloom) (*Pruner, error) {
+func NewPruner(db ethdb.Database, genesisRoot, root common.Hash, stateBloom StateBloom) (*Pruner, error) {
 	snaptree, err := snapshot.New(db, trie.NewDatabase(db), 256, root, false, false, false)
 	if err != nil {
 		return nil, err // The relevant snapshot(s) might not exist
@@ -108,14 +121,13 @@ func NewPruner(db ethdb.Database, genesisRoot, root common.Hash, datadir string,
 	return &Pruner{
 		db:          db,
 		stateBloom:  stateBloom,
-		datadir:     datadir,
 		root:        root,
 		genesisRoot: genesisRoot,
 		snaptree:    snaptree,
 	}, nil
 }
 
-func prune(snaptree *snapshot.Tree, root common.Hash, maindb ethdb.Database, stateBloom StateBloom, bloomPath string, middleStateRoots map[common.Hash]struct{}, start time.Time) error {
+func prune(snaptree *snapshot.Tree, root common.Hash, maindb ethdb.Database, stateBloom StateBloom, middleStateRoots map[common.Hash]struct{}, start time.Time) error {
 	// Delete all stale trie nodes in the disk. With the help of state bloom
 	// the trie nodes(and codes) belong to the active state will be filtered
 	// out. A very small part of stale tries will also be filtered because of
@@ -199,11 +211,6 @@ func prune(snaptree *snapshot.Tree, root common.Hash, maindb ethdb.Database, sta
 	if _, err := snaptree.Journal(root); err != nil {
 		return err
 	}
-	// Delete the state bloom, it marks the entire pruning procedure is
-	// finished. If any crashes or manual exit happens before this,
-	// `RecoverPruning` will pick it up in the next restarts to redo all
-	// the things.
-	_ = os.RemoveAll(bloomPath)
 
 	// Start compactions, will remove the deleted data from the disk immediately.
 	// Note for small pruning, the compaction is skipped.
@@ -233,17 +240,6 @@ func prune(snaptree *snapshot.Tree, root common.Hash, maindb ethdb.Database, sta
 // specified state version. If user doesn't specify the state version, use
 // the bottom-most snapshot diff layer as the target.
 func (p *Pruner) Prune(root common.Hash) error {
-	// If the state bloom filter is already committed previously,
-	// reuse it for pruning instead of generating a new one. It's
-	// mandatory because a part of state may already be deleted,
-	// the recovery procedure is necessary.
-	_, stateBloomRoot, err := findBloomFilter(p.datadir)
-	if err != nil {
-		return err
-	}
-	if stateBloomRoot != (common.Hash{}) {
-		return RecoverPruning(p.datadir, p.db, p.root)
-	}
 	// If the target state root is not specified, use the HEAD-127 as the
 	// target. The reason for picking it is:
 	// - in most of the normal cases, the related state is available
@@ -284,66 +280,7 @@ func (p *Pruner) Prune(root common.Hash) error {
 	if err := extractGenesis(p.db, p.genesisRoot, p.stateBloom); err != nil {
 		return err
 	}
-	filterName := bloomFilterName(p.datadir, root)
-
-	if err := p.stateBloom.Commit(filterName, filterName+stateBloomFileTempSuffix); err != nil {
-		return err
-	}
-	return prune(p.snaptree, root, p.db, p.stateBloom, filterName, middleRoots, start)
-}
-
-// RecoverPruning will resume the pruning procedure during the system restart.
-// This function is used in this case: user tries to prune state data, but the
-// system was interrupted midway because of crash or manual-kill. In this case
-// if the bloom filter for filtering active state is already constructed, the
-// pruning can be resumed. What's more if the bloom filter is constructed, the
-// pruning **has to be resumed**. Otherwise a lot of dangling nodes may be left
-// in the disk.
-func RecoverPruning(datadir string, db ethdb.Database, root common.Hash) error {
-	stateBloomPath, stateBloomRoot, err := findBloomFilter(datadir)
-	if err != nil {
-		return err
-	}
-	if stateBloomPath == "" {
-		return nil // nothing to recover
-	}
-	// Initialize the snapshot tree in recovery mode to handle this special case:
-	// - Users run the `prune-state` command multiple times
-	// - Neither these `prune-state` running is finished(e.g. interrupted manually)
-	// - The state bloom filter is already generated, a part of state is deleted,
-	//   so that resuming the pruning here is mandatory
-	// - The state HEAD is rewound already because of multiple incomplete `prune-state`
-	// In this case, even the state HEAD is not exactly matched with snapshot, it
-	// still feasible to recover the pruning correctly.
-	snaptree, err := snapshot.New(db, trie.NewDatabase(db), 256, root, false, false, true)
-	if err != nil {
-		return err // The relevant snapshot(s) might not exist
-	}
-	stateBloom, err := NewStateBloomFromDisk(stateBloomPath)
-	if err != nil {
-		return err
-	}
-	log.Info("Loaded state bloom filter", "path", stateBloomPath)
-
-	// All the state roots of the middle layers should be forcibly pruned,
-	// otherwise the dangling state will be left.
-	var (
-		found       bool
-		layers      = snaptree.Snapshots(root, 1, true)
-		middleRoots = make(map[common.Hash]struct{})
-	)
-	for _, layer := range layers {
-		if layer.Root() == stateBloomRoot {
-			found = true
-			break
-		}
-		middleRoots[layer.Root()] = struct{}{}
-	}
-	if !found {
-		log.Error("Pruning target state is not existent")
-		return errors.New("non-existent target state")
-	}
-	return prune(snaptree, stateBloomRoot, db, stateBloom, stateBloomPath, middleRoots, time.Now())
+	return prune(p.snaptree, root, p.db, p.stateBloom, middleRoots, start)
 }
 
 // extractGenesis loads the genesis state and commits all the state entries
@@ -393,39 +330,4 @@ func extractGenesis(db ethdb.Database, root common.Hash, stateBloom ethdb.KeyVal
 		}
 	}
 	return accIter.Error()
-}
-
-func bloomFilterName(datadir string, hash common.Hash) string {
-	return filepath.Join(datadir, fmt.Sprintf("%s.%s.%s", stateBloomFilePrefix, hash.Hex(), stateBloomFileSuffix))
-}
-
-func isBloomFilter(filename string) (bool, common.Hash) {
-	filename = filepath.Base(filename)
-	if strings.HasPrefix(filename, stateBloomFilePrefix) && strings.HasSuffix(filename, stateBloomFileSuffix) {
-		return true, common.HexToHash(filename[len(stateBloomFilePrefix)+1 : len(filename)-len(stateBloomFileSuffix)-1])
-	}
-	return false, common.Hash{}
-}
-
-func findBloomFilter(datadir string) (string, common.Hash, error) {
-	var (
-		stateBloomPath string
-		stateBloomRoot common.Hash
-	)
-	if err := filepath.Walk(datadir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		if info != nil && !info.IsDir() {
-			ok, root := isBloomFilter(path)
-			if ok {
-				stateBloomPath = path
-				stateBloomRoot = root
-			}
-		}
-		return nil
-	}); err != nil {
-		return "", common.Hash{}, err
-	}
-	return stateBloomPath, stateBloomRoot, nil
 }

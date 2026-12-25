@@ -90,6 +90,9 @@ two version states are available: genesis and the specific one.
 
 The default pruning target is the HEAD state.
 
+If this is interrupted, the node can still start. Run prune-state again to
+finish. Do that before using "opera db heal".
+
 WARNING: It's necessary to delete the trie clean cache after the pruning.
 If you set TrieCleanJournal in the config file, delete that path yourself after
 pruning. opera does not delete it. The --cache.trie.journal option has no
@@ -212,6 +215,9 @@ func pruneState(ctx *cli.Context) error {
 	tmpDir := path.Join(cfg.Node.DataDir, "tmp")
 	_ = os.MkdirAll(tmpDir, 0700)
 	defer func() { _ = os.RemoveAll(tmpDir) }()
+	if err := evmpruner.RemoveUnfinished(tmpDir); err != nil {
+		return fmt.Errorf("failed to remove the files of an interrupted prune: %w", err)
+	}
 
 	genesisBlock := gdb.GetBlock(*gdb.GetGenesisBlockIndex())
 	genesisRoot := common.Hash{}
@@ -226,7 +232,7 @@ func pruneState(ctx *cli.Context) error {
 	var err error
 	if ctx.Bool(PruneExactCommand.Name) {
 		log.Info("Initializing LevelDB storage of in-use-keys")
-		lset, closer, err := evmpruner.NewLevelDBSet(path.Join(tmpDir, "keys-in-use"))
+		lset, closer, err := evmpruner.NewLevelDBSet(path.Join(tmpDir, evmpruner.ExactSetName))
 		if err != nil {
 			log.Error("Failed to create state bloom", "err", err)
 			return err
@@ -242,7 +248,7 @@ func pruneState(ctx *cli.Context) error {
 			return err
 		}
 	}
-	pruner, err := evmpruner.NewPruner(gdb.EvmStore().EvmDb, genesisRoot, root, tmpDir, bloom)
+	pruner, err := evmpruner.NewPruner(gdb.EvmStore().EvmDb, genesisRoot, root, bloom)
 	if err != nil {
 		log.Error("Failed to open snapshot tree", "err", err)
 		return err
