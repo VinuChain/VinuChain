@@ -82,11 +82,8 @@ jobs:
       - name: go test ./...
         run: go test -count=1 ./...
 
-      - name: TEMP report Go cache size
-        run: du -sh "${{ steps.gocache.outputs.mod }}" "${{ steps.gocache.outputs.build }}" || true
-
       - name: Save Go caches (elemont pushes only)
-        if: github.event_name == 'push' && (github.ref == 'refs/heads/elemont' || github.ref == 'refs/heads/ci/faster-ci')
+        if: github.event_name == 'push' && github.ref == 'refs/heads/elemont'
         uses: actions/cache/save@v6
         with:
           path: |
@@ -143,11 +140,8 @@ jobs:
       - name: go test -race (fork delta)
         run: go test -count=1 -race ./payback/... ./opera/... ./evmcore/... ./gossip/...
 
-      - name: TEMP report Go cache size
-        run: du -sh "${{ steps.gocache.outputs.mod }}" "${{ steps.gocache.outputs.build }}" || true
-
       - name: Save Go caches (elemont pushes only)
-        if: github.event_name == 'push' && (github.ref == 'refs/heads/elemont' || github.ref == 'refs/heads/ci/faster-ci')
+        if: github.event_name == 'push' && github.ref == 'refs/heads/elemont'
         uses: actions/cache/save@v6
         with:
           path: |
@@ -204,11 +198,8 @@ jobs:
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.3.0 ./...
 
-      - name: TEMP report Go cache size
-        run: du -sh "${{ steps.gocache.outputs.mod }}" "${{ steps.gocache.outputs.build }}" || true
-
       - name: Save Go caches (elemont pushes only)
-        if: github.event_name == 'push' && (github.ref == 'refs/heads/elemont' || github.ref == 'refs/heads/ci/faster-ci')
+        if: github.event_name == 'push' && github.ref == 'refs/heads/elemont'
         uses: actions/cache/save@v6
         with:
           path: |
@@ -266,11 +257,8 @@ jobs:
         with:
           version: v2.12.2
 
-      - name: TEMP report Go cache size
-        run: du -sh "${{ steps.gocache.outputs.mod }}" "${{ steps.gocache.outputs.build }}" || true
-
       - name: Save Go caches (elemont pushes only)
-        if: github.event_name == 'push' && (github.ref == 'refs/heads/elemont' || github.ref == 'refs/heads/ci/faster-ci')
+        if: github.event_name == 'push' && github.ref == 'refs/heads/elemont'
         uses: actions/cache/save@v6
         with:
           path: |
@@ -341,11 +329,8 @@ jobs:
       - name: Enforce coverage floor
         run: bash scripts/check-coverage.sh cover.prof
 
-      - name: TEMP report Go cache size
-        run: du -sh "${{ steps.gocache.outputs.mod }}" "${{ steps.gocache.outputs.build }}" || true
-
       - name: Save Go caches (elemont pushes only)
-        if: github.event_name == 'push' && (github.ref == 'refs/heads/elemont' || github.ref == 'refs/heads/ci/faster-ci')
+        if: github.event_name == 'push' && github.ref == 'refs/heads/elemont'
         uses: actions/cache/save@v6
         with:
           path: |
@@ -411,11 +396,8 @@ jobs:
       - name: Fuzz P2P handleMsg
         run: go test -run=^$ -fuzz='^FuzzHandleMsg$' -fuzztime=120s ./gossip/
 
-      - name: TEMP report Go cache size
-        run: du -sh "${{ steps.gocache.outputs.mod }}" "${{ steps.gocache.outputs.build }}" || true
-
       - name: Save Go caches (elemont pushes only)
-        if: github.event_name == 'push' && (github.ref == 'refs/heads/elemont' || github.ref == 'refs/heads/ci/faster-ci')
+        if: github.event_name == 'push' && github.ref == 'refs/heads/elemont'
         uses: actions/cache/save@v6
         with:
           path: |
