@@ -6,12 +6,15 @@ import (
 	"os"
 	"strings"
 
+	"github.com/ethereum/go-ethereum/accounts"
+	"github.com/ethereum/go-ethereum/accounts/keystore"
 	"github.com/ethereum/go-ethereum/cmd/utils"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/node"
 	cli "gopkg.in/urfave/cli.v1"
 
+	"github.com/Fantom-foundation/go-opera/integration"
 	"github.com/Fantom-foundation/go-opera/inter/validatorpk"
 	"github.com/Fantom-foundation/go-opera/valkeystore"
 	"github.com/Fantom-foundation/go-opera/valkeystore/encryption"
@@ -51,6 +54,15 @@ func storeValidatorKey(valKeystore valkeystore.RawKeystoreI, key *ecdsa.PrivateK
 	}
 	readBack.Zero()
 	return pubkey, nil
+}
+
+// storeValidatorAccount adds the key to the account keystore and unlocks it once
+// to check the password. It leaves the account locked, because an unlocked one
+// keeps a decoded copy of the key until the process exits.
+func storeValidatorAccount(am *accounts.Manager, key *ecdsa.PrivateKey, password string) (accounts.Account, error) {
+	acct := integration.SetAccountKey(am, key, password)
+	ks := am.Backends(keystore.KeyStoreType)[0].(*keystore.KeyStore)
+	return acct, ks.Lock(acct.Address)
 }
 
 func getValKeystoreDir(cfg node.Config) string {

@@ -9,12 +9,12 @@ import (
 	"strconv"
 
 	"github.com/Fantom-foundation/go-opera/gossip/emitter"
-	"github.com/Fantom-foundation/go-opera/integration"
 	"github.com/Fantom-foundation/go-opera/integration/makefakegenesis"
 	"github.com/Fantom-foundation/go-opera/opera"
 	"github.com/Fantom-foundation/go-opera/opera/genesis/gpos"
 	futils "github.com/Fantom-foundation/go-opera/utils"
 	"github.com/Fantom-foundation/go-opera/valkeystore"
+	"github.com/Fantom-foundation/go-opera/valkeystore/encryption"
 	"github.com/Fantom-foundation/lachesis-base/inter/idx"
 	"github.com/ethereum/go-ethereum/cmd/utils"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -78,13 +78,18 @@ func ValidatorCreate(ctx *cli.Context, valId int) (*gpos.Validator, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to create account: %w", err)
 	}
+	defer (&encryption.PrivateKey{Decoded: privateKeyECDSA}).Zero()
 	addr := crypto.PubkeyToAddress(privateKeyECDSA.PublicKey)
 
 	fmt.Println("Account address: ", addr.String())
 
 	//
 	stack := makeConfigNode(ctx, &cfg.Node)
-	coinbase := integration.SetAccountKey(stack.AccountManager(), privateKeyECDSA, password)
+	defer func() { _ = stack.Close() }()
+	coinbase, err := storeValidatorAccount(stack.AccountManager(), privateKeyECDSA, password)
+	if err != nil {
+		return nil, fmt.Errorf("failed to lock account: %w", err)
+	}
 	fmt.Println("Unlocked validator account", "address", coinbase.Address.Hex())
 
 	//

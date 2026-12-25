@@ -18,9 +18,9 @@ linters:
       - gossip/contract
       - payback/contract
     rules:
-      # Go 1.26 deprecates ecdsa.PrivateKey.D (SA1019). valkeystore and the
-      # launcher wipe and copy the scalar in place for key material handling, and
-      # ecdsa has no replacement for in-place zeroing, so these uses are intentional.
+      # Go 1.26 deprecates ecdsa.PrivateKey.D (SA1019). valkeystore copies and
+      # clears the scalar in place, and the launcher's tests check that it is
+      # cleared. ecdsa has no replacement for either, so these uses are intentional.
       - linters:
           - staticcheck
         path: '^(valkeystore|cmd/opera/launcher)/'

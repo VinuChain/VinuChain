@@ -22,6 +22,7 @@ package ethapi
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"errors"
 	"fmt"
 	"math/big"
@@ -57,6 +58,7 @@ import (
 	"github.com/Fantom-foundation/go-opera/utils/compactdb"
 	"github.com/Fantom-foundation/go-opera/utils/signers/gsignercache"
 	"github.com/Fantom-foundation/go-opera/utils/signers/internaltx"
+	"github.com/Fantom-foundation/go-opera/valkeystore/encryption"
 )
 
 var (
@@ -477,6 +479,13 @@ func (s *PrivateAccountAPI) ImportRawKey(privkey string, password string) (commo
 	if err != nil {
 		return common.Address{}, err
 	}
+	return s.importKey(key, password)
+}
+
+// importKey adds the key to the keystore. It always clears the key, so the
+// caller must not use it afterwards.
+func (s *PrivateAccountAPI) importKey(key *ecdsa.PrivateKey, password string) (common.Address, error) {
+	defer (&encryption.PrivateKey{Decoded: key}).Zero()
 	ks, err := fetchKeystore(s.am)
 	if err != nil {
 		return common.Address{}, err

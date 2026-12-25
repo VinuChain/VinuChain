@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/accounts"
 	"github.com/ethereum/go-ethereum/accounts/keystore"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/stretchr/testify/require"
@@ -100,6 +101,26 @@ func TestStoreValidatorKey(t *testing.T) {
 	}
 }
 
+func TestStoreValidatorAccount(t *testing.T) {
+	// a throwaway key derived from a public string, never a real key
+	key, err := crypto.ToECDSA(crypto.Keccak256([]byte("launcher unit test")))
+	require.NoError(t, err)
+	ks := keystore.NewKeyStore(t.TempDir(), keystore.LightScryptN, keystore.LightScryptP)
+	am := accounts.NewManager(&accounts.Config{}, ks)
+	defer func() { _ = am.Close() }()
+
+	acct, err := storeValidatorAccount(am, key, "password")
+	require.NoError(t, err)
+	require.Equal(t, crypto.PubkeyToAddress(key.PublicKey), acct.Address)
+
+	digest := crypto.Keccak256([]byte("message"))
+	_, err = ks.SignHash(acct, digest)
+	require.ErrorIs(t, err, keystore.ErrLocked, "the account must be locked again")
+	sig, err := ks.SignHashWithPassphrase(acct, "password", digest)
+	require.NoError(t, err)
+	require.True(t, crypto.VerifySignature(crypto.FromECDSAPub(&key.PublicKey), digest, sig[:64]))
+}
+
 func TestImportAccountKey(t *testing.T) {
 	// a throwaway key derived from a public string, never a real key
 	seed := crypto.Keccak256([]byte("launcher unit test"))
@@ -145,6 +166,7 @@ Path of the secret key file: .*
 - You must REMEMBER your password! Without the password, it's impossible to decrypt the key!
 `)
 	cli.ExpectExit()
+	require.Zero(t, cli.ExitStatus())
 	require.Len(t, matches, 2)
 
 	pubkey, err := validatorpk.FromString(matches[1])
