@@ -23,8 +23,9 @@ import (
 //   PrepareForBlock/AddTransaction/FinishBlock, mirroring the live derivation (the
 //   per-block epoch comes from GetHistoryEpochState(FindBlockEpoch(b)).Epoch,
 //   exactly as ReexecuteBlocks).
-//   The warmed PaybackUsedMap therefore matches a never-restarted peer at head, so
-//   the first new block seals an identical FeeRefund / block.Root.
+//   The warmed PaybackUsedMap and StakesMap therefore match a never-restarted peer
+//   for these epochs, so the first new block seals an identical FeeRefund /
+//   block.Root.
 //
 // WHAT THESE TESTS PIN:
 //   Group A (fix wiring): Start() warms the live cache after RecoverEVM and before
@@ -119,9 +120,10 @@ func TestWarmUpReplaysCurrentEpochIntoLiveCache(t *testing.T) {
 }
 
 // TestGetConsensusCallbacksPassesLiveWarmedCache pins that GetConsensusCallbacks
-// passes s.paybackCache (the live cache that Start() has warmed) into the block
-// processor. Combined with the warm-up tests above, this establishes the complete
-// FIXED path: warmed live cache → GetConsensusCallbacks → block processor →
+// passes s.paybackCache itself (not a copy) into the block processor. This happens
+// before Start(), while the cache is still empty; Start() then warms the same cache
+// in place. Combined with the warm-up tests above, this establishes the complete
+// FIXED path: block processor holds the live cache → Start() warms it →
 // GetAvailablePaybackByAddress returns the correct quotaUsed → matching AddBalance
 // → matching state root.
 func TestGetConsensusCallbacksPassesLiveWarmedCache(t *testing.T) {
@@ -210,9 +212,9 @@ func TestReexecutionDoesNotReseal(t *testing.T) {
 }
 
 // TestRecoverEVMOnlyReexecutesTrailingUnpersistedBlocks pins that recovery is
-// bounded to the not-yet-persisted trailing window. The A1 bug therefore cannot
-// affect blocks whose EVM state was already flushed to disk; it is limited to
-// blocks in the trailing in-memory window within the current epoch.
+// bounded to the not-yet-persisted trailing window: blocks whose EVM state was
+// already flushed to disk are not re-executed. The A1 bug was in forward sealing of
+// new blocks after the restart.
 func TestRecoverEVMOnlyReexecutesTrailingUnpersistedBlocks(t *testing.T) {
 	src, err := os.ReadFile("c_block_callbacks.go")
 	require.NoError(t, err)
