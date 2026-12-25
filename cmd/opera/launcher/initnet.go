@@ -148,6 +148,7 @@ func newVinuChainNetwork(ctx *cli.Context) error {
 
 	// Create genesisStore
 	genesisStore := makefakegenesis.VinuChainTestGenesisStoreWithRulesAndStart(futils.ToVC(200000000), futils.ToVC(1000000), netrules, epoch, block, validators)
+	defer func() { _ = genesisStore.Close() }()
 
 	// Save validators to file for future use
 	if ctx.GlobalIsSet(ValidatorsFileFlag.Name) {
@@ -169,7 +170,7 @@ func newVinuChainNetwork(ctx *cli.Context) error {
 		}
 
 		log.Debug("creating node", "validator", val.ID)
-		node, _, nodeCloser := makeNode(ctx, tmpCfg, genesisStore)
+		node, _, nodeCloser := makeNodeFromGenesis(ctx, tmpCfg, genesisStore)
 
 		defer nodeCloser()
 		fmt.Printf("Node %s created (validator %d)\n", node.Config().P2P.ListenAddr, val.ID)

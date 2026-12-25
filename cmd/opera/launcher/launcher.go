@@ -317,7 +317,17 @@ func vinuChainMain(ctx *cli.Context) error {
 	return nil
 }
 
+// makeNode creates a node and then closes genesisStore, if there is one.
 func makeNode(ctx *cli.Context, cfg *config, genesisStore *genesisstore.Store) (*node.Node, *gossip.Service, func()) {
+	if genesisStore != nil {
+		defer func() { _ = genesisStore.Close() }()
+	}
+	return makeNodeFromGenesis(ctx, cfg, genesisStore)
+}
+
+// makeNodeFromGenesis is like makeNode, but leaves genesisStore open, so the
+// caller can create several nodes from it.
+func makeNodeFromGenesis(ctx *cli.Context, cfg *config, genesisStore *genesisstore.Store) (*node.Node, *gossip.Service, func()) {
 	// This is the first point at which the data directory is settled and about
 	// to be opened, so it is where its provenance is worth reporting.
 	LogDefaultDataDirNote(cfg.Node.DataDir)
@@ -333,9 +343,6 @@ func makeNode(ctx *cli.Context, cfg *config, genesisStore *genesisstore.Store) (
 	}
 
 	engine, dagIndex, gdb, cdb, blockProc, closeDBs := integration.MakeEngine(path.Join(cfg.Node.DataDir, "chaindata"), g, cfg.AppConfigs())
-	if genesisStore != nil {
-		_ = genesisStore.Close()
-	}
 	// Refuse a datadir of a known public network that has not genuinely
 	// crossed this binary's hardcoded upgrade activation seals — it would
 	// re-stage them at a wrong local seal and fork. Keyed on the persisted
