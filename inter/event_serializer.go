@@ -539,9 +539,8 @@ func RPCUnmarshalEvent(fields map[string]interface{}) EventI {
 	return &e.Build().Event
 }
 
-// RPCMarshalEventPayload converts the given event to the RPC output which depends on fullTx. If inclTx is true transactions are
-// returned. When fullTx is true the returned block contains full transaction details, otherwise it will only contain
-// transaction hashes.
+// RPCMarshalEventPayload converts the given event to the RPC output. If inclTx is true, transaction hashes are
+// returned. fullTx is not implemented and has no effect.
 func RPCMarshalEventPayload(event EventPayloadI, inclTx bool, fullTx bool) (map[string]interface{}, error) {
 	fields := RPCMarshalEvent(event)
 	fields["size"] = hexutil.Uint64(event.Size())
@@ -549,10 +548,6 @@ func RPCMarshalEventPayload(event EventPayloadI, inclTx bool, fullTx bool) (map[
 	if inclTx {
 		formatTx := func(tx *types.Transaction) (interface{}, error) {
 			return tx.Hash(), nil
-		}
-		if fullTx { //nolint:staticcheck // SA9003: intentional documented placeholder; fullTx not yet implemented, see comment below
-			// fullTx=true is not yet implemented; fall back to returning
-			// transaction hashes so callers are not disrupted.
 		}
 		txs := event.Txs()
 		transactions := make([]interface{}, len(txs))
