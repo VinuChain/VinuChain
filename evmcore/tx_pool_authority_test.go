@@ -16,7 +16,6 @@ import (
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
-	"github.com/ethereum/go-ethereum/event"
 	"github.com/ethereum/go-ethereum/metrics"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/stretchr/testify/require"
@@ -97,7 +96,7 @@ func configuredPool(t testing.TB, configure func(*TxPoolConfig)) *TxPool {
 	require.NoError(t, err)
 	config := testTxPoolConfig
 	configure(&config)
-	pool := NewTxPool(config, pragueTxPoolConfig(), &testBlockChain{statedb, 10_000_000, new(event.Feed)})
+	pool := NewTxPool(config, pragueTxPoolConfig(), newTestBlockChain(statedb, 10_000_000))
 	t.Cleanup(pool.Stop)
 	return pool
 }
