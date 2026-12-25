@@ -373,6 +373,9 @@ func NewPrivateAccountAPI(b Backend, nonceLock *AddrLocker) *PrivateAccountAPI {
 
 // ListAccounts will return a list of addresses for accounts this node manages.
 func (s *PrivateAccountAPI) ListAccounts() []common.Address {
+	if s.b.ExtRPCEnabled() {
+		return []common.Address{}
+	}
 	return s.am.Accounts()
 }
 
@@ -429,6 +432,9 @@ func (s *PrivateAccountAPI) OpenWallet(url string, passphrase *string) error {
 // DeriveAccount requests a HD wallet to derive a new account, optionally pinning
 // it for later reuse.
 func (s *PrivateAccountAPI) DeriveAccount(url string, path string, pin *bool) (accounts.Account, error) {
+	if s.b.ExtRPCEnabled() {
+		return accounts.Account{}, errors.New("personal_deriveAccount is not available over external RPC")
+	}
 	wallet, err := s.am.Wallet(url)
 	if err != nil {
 		return accounts.Account{}, err
@@ -445,6 +451,9 @@ func (s *PrivateAccountAPI) DeriveAccount(url string, path string, pin *bool) (a
 
 // NewAccount will create a new account and returns the address for the new account.
 func (s *PrivateAccountAPI) NewAccount(password string) (common.Address, error) {
+	if s.b.ExtRPCEnabled() {
+		return common.Address{}, errors.New("personal_newAccount is not available over external RPC")
+	}
 	ks, err := fetchKeystore(s.am)
 	if err != nil {
 		return common.Address{}, err
@@ -673,6 +682,9 @@ func (s *PrivateAccountAPI) SignAndSendTransaction(ctx context.Context, args Tra
 
 // InitializeWallet initializes a new wallet at the provided URL, by generating and returning a new private key.
 func (s *PrivateAccountAPI) InitializeWallet(ctx context.Context, url string) (string, error) {
+	if s.b.ExtRPCEnabled() {
+		return "", errors.New("personal_initializeWallet is not available over external RPC")
+	}
 	wallet, err := s.am.Wallet(url)
 	if err != nil {
 		return "", err
@@ -700,6 +712,9 @@ func (s *PrivateAccountAPI) InitializeWallet(ctx context.Context, url string) (s
 
 // Unpair deletes a pairing between wallet and geth.
 func (s *PrivateAccountAPI) Unpair(ctx context.Context, url string, pin string) error {
+	if s.b.ExtRPCEnabled() {
+		return errors.New("personal_unpair is not available over external RPC")
+	}
 	wallet, err := s.am.Wallet(url)
 	if err != nil {
 		return err

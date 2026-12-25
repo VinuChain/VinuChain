@@ -1,6 +1,7 @@
 package ethapi
 
 import (
+	"context"
 	"strings"
 	"testing"
 )
@@ -39,5 +40,27 @@ func TestListWallets_EmptyOnExtRPC(t *testing.T) {
 	}
 	if len(wallets) != 0 {
 		t.Fatalf("expected empty slice, got %d wallets", len(wallets))
+	}
+}
+
+func TestAccountCalls_BlockedOnExtRPC(t *testing.T) {
+	api := newExtRPCGuardedAPI()
+	ctx := context.Background()
+
+	if accounts := api.ListAccounts(); accounts == nil || len(accounts) != 0 {
+		t.Fatalf("expected non-nil empty slice, got %v", accounts)
+	}
+	_, deriveErr := api.DeriveAccount("http://example.com", "m/0", nil)
+	_, newErr := api.NewAccount("password")
+	_, initErr := api.InitializeWallet(ctx, "http://example.com")
+	for name, err := range map[string]error{
+		"deriveAccount":    deriveErr,
+		"newAccount":       newErr,
+		"initializeWallet": initErr,
+		"unpair":           api.Unpair(ctx, "http://example.com", "1234"),
+	} {
+		if err == nil || !strings.Contains(err.Error(), "personal_"+name+" is not available over external RPC") {
+			t.Errorf("%s: unexpected error: %v", name, err)
+		}
 	}
 }
