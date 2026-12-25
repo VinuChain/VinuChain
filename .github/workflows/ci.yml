@@ -2,18 +2,41 @@ name: CI
 
 # Consensus node quality gate: build, vet, and the full test suite (including
 # the ~40 payback / PaybackV2 tests) must pass on every push and pull request.
-# Deliberately no actions/cache: GitHub cache API is billing-blocked on this
-# account's self-hosted infra, and the warm local Go module store on a persistent
-# runner already covers it. Runs on ubuntu-latest per the audit's Task 1.
+# Runs on ubuntu-latest per the audit's Task 1.
+#
+# Go caches: every Go job restores its own GOMODCACHE + GOCACHE (keyed per job,
+# because -race, -cover and -fuzz builds produce different objects), but caches
+# are SAVED only by successful pushes to the default branch (elemont). Pull
+# requests, other branches and forks only read them, so no PR can write a cache
+# that elemont or another PR later trusts. Cache hits skip module downloads,
+# compilation and `go vet` analysis of unchanged inputs (only successful vet
+# results are cached). Test results are never replayed: the test, race and
+# coverage runs use -count=1, and `go test -fuzz` is never cached. The fuzz job
+# still fuzzes for the full -fuzztime.
+#
+# Release-tag runs restore no Go cache: a release is always checked from freshly
+# downloaded modules and a clean build, because Go does not re-verify the
+# contents of a restored GOMODCACHE or GOCACHE. (golangci-lint-action keeps its
+# own small analysis cache, which is separate from these.)
+#
+# GitHub evicts caches unused for 7 days (and the oldest ones over the repo
+# limit), so runs after an idle spell start cold. So do runs after a Go version
+# bump or a new runner image, which change the key. Each save contains what it
+# restored: Go trims old build objects, but old module versions and fuzz corpus
+# entries accumulate until one of these starts a fresh cache.
 
 on:
   push:
   pull_request:
 
-# Cancel superseded runs on the same ref to avoid wasting runner time.
+# Cancel superseded runs on the same PR or feature branch to avoid wasting
+# runner time. elemont and release-tag runs are never cancelled: each gets its
+# own group (the SHA suffix), because cancel-in-progress: false alone would still
+# let a newer push cancel an older run that is waiting in the same group. So
+# every push to the default branch gets a complete run (passing jobs save caches).
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.ref }}${{ (github.ref == 'refs/heads/elemont' || startsWith(github.ref, 'refs/tags/')) && format('-{0}', github.sha) || '' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/elemont' && !startsWith(github.ref, 'refs/tags/') }}
 
 permissions:
   contents: read
@@ -33,6 +56,38 @@ jobs:
           go-version-file: go.mod
           cache: false
 
+      # setup-go's built-in cache is off: it uses one key for every job (so the
+      # -race/-cover/-fuzz jobs would share whichever job saved first) and saves
+      # from PR runs. See the header comment for the cache policy. The key holds
+      # the architecture and runner image (ImageOS, set by GitHub's images), as
+      # Go does not notice changes to the system C headers used through cgo.
+      - name: Locate Go caches
+        id: gocache
+        env:
+          JOB: ${{ github.job }}
+          GOSUM_HASH: ${{ hashFiles('go.sum') }}
+        run: |
+          base="go-${RUNNER_OS}-${RUNNER_ARCH}-${ImageOS}-$(go env GOVERSION)-${JOB}"
+          {
+            echo "mod=$(go env GOMODCACHE)"
+            echo "build=$(go env GOCACHE)"
+            echo "base=${base}"
+            echo "prefix=${base}-${GOSUM_HASH}"
+            echo "key=${base}-${GOSUM_HASH}-${GITHUB_SHA}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Restore Go caches (never on release tags)
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ${{ steps.gocache.outputs.mod }}
+            ${{ steps.gocache.outputs.build }}
+          key: ${{ steps.gocache.outputs.key }}
+          restore-keys: |
+            ${{ steps.gocache.outputs.prefix }}-
+            ${{ steps.gocache.outputs.base }}-
+
       - name: go build ./...
         run: go build ./...
 
@@ -43,7 +98,16 @@ jobs:
         run: make opera
 
       - name: go test ./...
-        run: go test ./...
+        run: go test -count=1 ./...
+
+      - name: Save Go caches (elemont pushes only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/elemont'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ${{ steps.gocache.outputs.mod }}
+            ${{ steps.gocache.outputs.build }}
+          key: ${{ steps.gocache.outputs.key }}
 
   race:
     name: test -race
@@ -58,12 +122,53 @@ jobs:
           go-version-file: go.mod
           cache: false
 
+      # setup-go's built-in cache is off: it uses one key for every job (so the
+      # -race/-cover/-fuzz jobs would share whichever job saved first) and saves
+      # from PR runs. See the header comment for the cache policy. The key holds
+      # the architecture and runner image (ImageOS, set by GitHub's images), as
+      # Go does not notice changes to the system C headers used through cgo.
+      - name: Locate Go caches
+        id: gocache
+        env:
+          JOB: ${{ github.job }}
+          GOSUM_HASH: ${{ hashFiles('go.sum') }}
+        run: |
+          base="go-${RUNNER_OS}-${RUNNER_ARCH}-${ImageOS}-$(go env GOVERSION)-${JOB}"
+          {
+            echo "mod=$(go env GOMODCACHE)"
+            echo "build=$(go env GOCACHE)"
+            echo "base=${base}"
+            echo "prefix=${base}-${GOSUM_HASH}"
+            echo "key=${base}-${GOSUM_HASH}-${GITHUB_SHA}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Restore Go caches (never on release tags)
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ${{ steps.gocache.outputs.mod }}
+            ${{ steps.gocache.outputs.build }}
+          key: ${{ steps.gocache.outputs.key }}
+          restore-keys: |
+            ${{ steps.gocache.outputs.prefix }}-
+            ${{ steps.gocache.outputs.base }}-
+
       # The race detector is slow; it runs in a separate job so it parallelizes
       # with build-test. Scoped to the VinuChain fork-delta packages so the
       # consensus-critical paths are always race-checked even if the full
       # -race run is ever trimmed for time.
       - name: go test -race (fork delta)
-        run: go test -race ./payback/... ./opera/... ./evmcore/... ./gossip/...
+        run: go test -count=1 -race ./payback/... ./opera/... ./evmcore/... ./gossip/...
+
+      - name: Save Go caches (elemont pushes only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/elemont'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ${{ steps.gocache.outputs.mod }}
+            ${{ steps.gocache.outputs.build }}
+          key: ${{ steps.gocache.outputs.key }}
 
   vulncheck:
     name: govulncheck
@@ -78,12 +183,53 @@ jobs:
           go-version-file: go.mod
           cache: false
 
+      # setup-go's built-in cache is off: it uses one key for every job (so the
+      # -race/-cover/-fuzz jobs would share whichever job saved first) and saves
+      # from PR runs. See the header comment for the cache policy. The key holds
+      # the architecture and runner image (ImageOS, set by GitHub's images), as
+      # Go does not notice changes to the system C headers used through cgo.
+      - name: Locate Go caches
+        id: gocache
+        env:
+          JOB: ${{ github.job }}
+          GOSUM_HASH: ${{ hashFiles('go.sum') }}
+        run: |
+          base="go-${RUNNER_OS}-${RUNNER_ARCH}-${ImageOS}-$(go env GOVERSION)-${JOB}"
+          {
+            echo "mod=$(go env GOMODCACHE)"
+            echo "build=$(go env GOCACHE)"
+            echo "base=${base}"
+            echo "prefix=${base}-${GOSUM_HASH}"
+            echo "key=${base}-${GOSUM_HASH}-${GITHUB_SHA}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Restore Go caches (never on release tags)
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ${{ steps.gocache.outputs.mod }}
+            ${{ steps.gocache.outputs.build }}
+          key: ${{ steps.gocache.outputs.key }}
+          restore-keys: |
+            ${{ steps.gocache.outputs.prefix }}-
+            ${{ steps.gocache.outputs.base }}-
+
       # Call-path-aware vulnerability scan. Fails ONLY when a known-vulnerable
       # symbol is actually reachable from this module's code — not merely
       # present in the dependency graph. This automates the manual CVE triage
       # documented by the logrus replace directive in go.mod.
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.3.0 ./...
+
+      - name: Save Go caches (elemont pushes only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/elemont'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ${{ steps.gocache.outputs.mod }}
+            ${{ steps.gocache.outputs.build }}
+          key: ${{ steps.gocache.outputs.key }}
 
   lint:
     name: golangci-lint
@@ -98,6 +244,38 @@ jobs:
           go-version-file: go.mod
           cache: false
 
+      # setup-go's built-in cache is off: it uses one key for every job (so the
+      # -race/-cover/-fuzz jobs would share whichever job saved first) and saves
+      # from PR runs. See the header comment for the cache policy. The key holds
+      # the architecture and runner image (ImageOS, set by GitHub's images), as
+      # Go does not notice changes to the system C headers used through cgo.
+      - name: Locate Go caches
+        id: gocache
+        env:
+          JOB: ${{ github.job }}
+          GOSUM_HASH: ${{ hashFiles('go.sum') }}
+        run: |
+          base="go-${RUNNER_OS}-${RUNNER_ARCH}-${ImageOS}-$(go env GOVERSION)-${JOB}"
+          {
+            echo "mod=$(go env GOMODCACHE)"
+            echo "build=$(go env GOCACHE)"
+            echo "base=${base}"
+            echo "prefix=${base}-${GOSUM_HASH}"
+            echo "key=${base}-${GOSUM_HASH}-${GITHUB_SHA}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Restore Go caches (never on release tags)
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ${{ steps.gocache.outputs.mod }}
+            ${{ steps.gocache.outputs.build }}
+          key: ${{ steps.gocache.outputs.key }}
+          restore-keys: |
+            ${{ steps.gocache.outputs.prefix }}-
+            ${{ steps.gocache.outputs.base }}-
+
       # Full-tree BLOCKING gate: the inherited go-ethereum backlog was burned
       # down (every finding fixed or //nolint-with-rationale), so golangci-lint
       # now runs on the whole repo on every push and PR and must stay at zero.
@@ -105,6 +283,15 @@ jobs:
         uses: golangci/golangci-lint-action@v9
         with:
           version: v2.12.2
+
+      - name: Save Go caches (elemont pushes only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/elemont'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ${{ steps.gocache.outputs.mod }}
+            ${{ steps.gocache.outputs.build }}
+          key: ${{ steps.gocache.outputs.key }}
 
   coverage:
     name: coverage (gate)
@@ -119,7 +306,44 @@ jobs:
           go-version-file: go.mod
           cache: false
 
+      # setup-go's built-in cache is off: it uses one key for every job (so the
+      # -race/-cover/-fuzz jobs would share whichever job saved first) and saves
+      # from PR runs. See the header comment for the cache policy. The key holds
+      # the architecture and runner image (ImageOS, set by GitHub's images), as
+      # Go does not notice changes to the system C headers used through cgo.
+      - name: Locate Go caches
+        id: gocache
+        env:
+          JOB: ${{ github.job }}
+          GOSUM_HASH: ${{ hashFiles('go.sum') }}
+        run: |
+          base="go-${RUNNER_OS}-${RUNNER_ARCH}-${ImageOS}-$(go env GOVERSION)-${JOB}"
+          {
+            echo "mod=$(go env GOMODCACHE)"
+            echo "build=$(go env GOCACHE)"
+            echo "base=${base}"
+            echo "prefix=${base}-${GOSUM_HASH}"
+            echo "key=${base}-${GOSUM_HASH}-${GITHUB_SHA}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Restore Go caches (never on release tags)
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ${{ steps.gocache.outputs.mod }}
+            ${{ steps.gocache.outputs.build }}
+          key: ${{ steps.gocache.outputs.key }}
+          restore-keys: |
+            ${{ steps.gocache.outputs.prefix }}-
+            ${{ steps.gocache.outputs.base }}-
+
       - name: Compute coverage
+        env:
+          # The Makefile's `go test -coverprofile` must really run, never
+          # replay a cached result (GOFLAGS entries apply only to go commands
+          # that know the flag, so `go list` / `go tool cover` ignore it).
+          GOFLAGS: -count=1
         run: make coverage
 
       - name: Publish total to job summary
@@ -134,6 +358,15 @@ jobs:
       # scripts/check-coverage.sh deliberately as coverage climbs.
       - name: Enforce coverage floor
         run: bash scripts/check-coverage.sh cover.prof
+
+      - name: Save Go caches (elemont pushes only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/elemont'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ${{ steps.gocache.outputs.mod }}
+            ${{ steps.gocache.outputs.build }}
+          key: ${{ steps.gocache.outputs.key }}
 
       - name: Upload coverage profile
         if: always()
@@ -156,11 +389,55 @@ jobs:
           go-version-file: go.mod
           cache: false
 
+      # setup-go's built-in cache is off: it uses one key for every job (so the
+      # -race/-cover/-fuzz jobs would share whichever job saved first) and saves
+      # from PR runs. See the header comment for the cache policy. The key holds
+      # the architecture and runner image (ImageOS, set by GitHub's images), as
+      # Go does not notice changes to the system C headers used through cgo.
+      - name: Locate Go caches
+        id: gocache
+        env:
+          JOB: ${{ github.job }}
+          GOSUM_HASH: ${{ hashFiles('go.sum') }}
+        run: |
+          base="go-${RUNNER_OS}-${RUNNER_ARCH}-${ImageOS}-$(go env GOVERSION)-${JOB}"
+          {
+            echo "mod=$(go env GOMODCACHE)"
+            echo "build=$(go env GOCACHE)"
+            echo "base=${base}"
+            echo "prefix=${base}-${GOSUM_HASH}"
+            echo "key=${base}-${GOSUM_HASH}-${GITHUB_SHA}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Restore Go caches (never on release tags)
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ${{ steps.gocache.outputs.mod }}
+            ${{ steps.gocache.outputs.build }}
+          key: ${{ steps.gocache.outputs.key }}
+          restore-keys: |
+            ${{ steps.gocache.outputs.prefix }}-
+            ${{ steps.gocache.outputs.base }}-
+
       # Native Go fuzzing of the untrusted P2P message-decode path, bounded so it
       # fits a normal CI run. Any crash the fuzzer finds fails the job (fail-closed)
-      # and is saved under testdata/fuzz/ for reproduction.
+      # and is saved under testdata/fuzz/ for reproduction. The generated corpus
+      # lives in $GOCACHE/fuzz, so the restored cache also resumes from the corpus
+      # that earlier elemont runs accumulated, until the cache is evicted (the
+      # fuzz budget is unchanged).
       - name: Fuzz P2P handleMsg
         run: go test -run=^$ -fuzz='^FuzzHandleMsg$' -fuzztime=120s ./gossip/
+
+      - name: Save Go caches (elemont pushes only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/elemont'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ${{ steps.gocache.outputs.mod }}
+            ${{ steps.gocache.outputs.build }}
+          key: ${{ steps.gocache.outputs.key }}
 
       # On a crash, the failing seed written under testdata/fuzz/ is the
       # reproducer. CI is ephemeral, so upload it (the job has already failed).
