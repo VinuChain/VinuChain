@@ -607,10 +607,7 @@ func TestSfcV2PatchesActivateOnTestnet(t *testing.T) {
 			require.NoError(t, err)
 			require.False(t, bytes.Equal(code, patchBin), "the SFC must not have the patch bytecode before the seal")
 
-			for i := 0; i < 2; i++ {
-				_, err = env.ApplyTxs(nextEpoch, env.Transfer(1, 2, utils.ToVC(1)))
-				require.NoError(t, err)
-			}
+			sealTestEpoch(t, env)
 
 			require.Equal(t, int64(1), atomic.LoadInt64(&reflashLogCount), "the patch must be applied exactly once")
 			code, err = env.CodeAt(context.TODO(), sfc.ContractAddress, nil)

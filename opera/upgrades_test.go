@@ -51,6 +51,12 @@ func upgradesWith(names ...string) Upgrades {
 func TestUpgradesRLP(t *testing.T) {
 	require.Len(t, upgradeBits, reflect.TypeOf(Upgrades{}).NumField(), "add the new flag to upgradeBits")
 
+	// The checks below build their expected bytes with the rlp library. This one
+	// is a literal, so it also fails if the library's output changes.
+	prague, err := rlp.EncodeToBytes(upgradesWith("Prague"))
+	require.NoError(t, err)
+	require.Equal(t, []byte{0xc4, 0x83, 0x02, 0x00, 0x00}, prague)
+
 	check := func(t *testing.T, u Upgrades, bitmap uint64) {
 		want, err := rlp.EncodeToBytes(struct{ V uint64 }{bitmap})
 		require.NoError(t, err)
@@ -94,7 +100,9 @@ func TestNetworkRulesRLP(t *testing.T) {
 	}
 }
 
-// TestDefaultUpgrades checks which upgrades each network's rules turn on.
+// TestDefaultUpgrades checks which upgrades each network's rules turn on. The
+// fakenets may turn on other flags for tests, so for them it checks only the EVM
+// forks and SFC patches 7 to 10.
 // TestVinuChainMainNetRulesUpgradeFlags lists the mainnet flags one by one.
 func TestDefaultUpgrades(t *testing.T) {
 	require.Equal(t, Upgrades{}, MainNetRules().Upgrades)
