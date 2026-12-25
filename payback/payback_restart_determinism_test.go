@@ -14,10 +14,10 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 )
 
-// The tests in this file check that a restarted node, after replaying sealed blocks
-// into an empty PaybackCache, has the same values as a node that never restarted.
-// Otherwise it would refund a different fee in its next block and leave the chain.
-// See docs/payback-cache-restart-determinism.md.
+// The tests in this file check what a restarted node has in its new PaybackCache:
+// nothing until sealed blocks are replayed into it, then the same values as a node
+// that never restarted. With other values it could refund a different fee in a new
+// block and split from its peers. See docs/payback-cache-restart-determinism.md.
 
 // makeRefundTx builds a signed tx and a successful receipt carrying feeRefund
 // wei, with the sender cached so tx.From() returns the signer address — exactly
@@ -224,16 +224,17 @@ func TestWarmUpReconstructsStakesMapForPreviousEpoch(t *testing.T) {
 	}
 }
 
-// TestForwardSealingConvergesAfterMidEpochRestart checks that both caches give the
-// same quotaUsed for the next block after the restarted one replays the epoch.
+// TestForwardSealingConvergesAfterMidEpochRestart checks that a restarted cache,
+// after replaying the sealed blocks of the epoch, has the same quotaUsed for the
+// next block as a cache that never restarted.
 func TestForwardSealingConvergesAfterMidEpochRestart(t *testing.T) {
 	const epoch = idx.Epoch(5)
 	rules := opera.Rules{}
 	blockTime := time.Now()
 
 	// Two already-sealed blocks earlier in the epoch, each consuming quota for a
-	// different sender. PaybackUsedMap is keyed per address, so per-address
-	// convergence is the exact consensus property the fix must guarantee.
+	// different sender. PaybackUsedMap is keyed per address, so the two caches must
+	// agree for each address.
 	tx1, rcpt1, addr1 := makeRefundTx(t, big.NewInt(300))
 	tx2, rcpt2, addr2 := makeRefundTx(t, big.NewInt(200))
 	txs := []*types.Transaction{tx1, tx2}

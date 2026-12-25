@@ -143,8 +143,8 @@ func TestReexecCacheIsLocalAndNotInstalledIntoLiveCache(t *testing.T) {
 	}
 }
 
-// TestReexecutionDoesNotReseal pins that ReexecuteBlocks never overwrites sealed
-// receipts.
+// TestReexecutionDoesNotReseal pins that ReexecuteBlocks does not call SetReceipts,
+// so sealed receipts stay as they are, and commits under the sealed block.Root.
 func TestReexecutionDoesNotReseal(t *testing.T) {
 	src, err := os.ReadFile("c_block_callbacks.go")
 	require.NoError(t, err)
@@ -176,9 +176,9 @@ func TestRecoverEVMOnlyReexecutesTrailingUnpersistedBlocks(t *testing.T) {
 		"RecoverEVM must re-derive only the trailing [anchor, head] window")
 }
 
-// TestLiveBlockPathSealsReceiptsExactlyOnce pins that the live block processor
-// stores the receipts.
-func TestLiveBlockPathSealsReceiptsExactlyOnce(t *testing.T) {
+// TestLiveBlockPathStoresReceipts pins that the live block processor stores the
+// receipts.
+func TestLiveBlockPathStoresReceipts(t *testing.T) {
 	src, err := os.ReadFile("block_processor.go")
 	require.NoError(t, err)
 	s := string(src)

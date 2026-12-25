@@ -24,6 +24,8 @@ import (
 // The fakenet has no quota contract, so real fee refunds are always 0. The test
 // writes refunds into the stored receipts, because comparing two empty maps would
 // prove nothing.
+//
+// See docs/payback-cache-restart-determinism.md for the reasons.
 func TestWarmUpPaybackCacheConvergesWithNeverRestartedNode(t *testing.T) {
 	const validators = idx.Validator(3)
 	env := newTestEnv(2, validators)
@@ -128,7 +130,7 @@ func TestWarmUpPaybackCacheConvergesWithNeverRestartedNode(t *testing.T) {
 // TestWarmUpReconstructsStakesMapForPreviousEpochEndToEnd checks that the warm-up
 // also rebuilds the stakes of the previous epoch, E-1. calculateFullDurationLocked
 // takes a different branch when an address has stakes in both epochs, so a warm-up
-// that started at epoch E would give that address a different refund.
+// that started at epoch E could give that address a different refund.
 func TestWarmUpReconstructsStakesMapForPreviousEpochEndToEnd(t *testing.T) {
 	const validators = idx.Validator(3)
 	env := newTestEnv(2, validators)
