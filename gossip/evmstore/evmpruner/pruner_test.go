@@ -2,10 +2,12 @@ package evmpruner
 
 import (
 	"errors"
+	"math"
 	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -16,7 +18,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-var errInterrupted = errors.New("interrupted")
+var (
+	errInterrupted = errors.New("interrupted")
+	errFullDisk    = errors.New("disk is full")
+)
 
 // interruptedDB fails after some batches.
 type interruptedDB struct {
@@ -37,6 +42,26 @@ func (b *interruptedBatch) Write() error {
 	}
 	b.db.batches--
 	return b.Batch.Write()
+}
+
+// failingSet fails after some writes, like a full disk. Codes don't fail here,
+// because rawdb.WriteCode ends the process then.
+type failingSet struct {
+	StateBloom
+	mu   sync.Mutex
+	puts int
+}
+
+func (s *failingSet) Put(key, value []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.puts == 0 && len(key) == common.HashLength {
+		return errFullDisk
+	}
+	if s.puts > 0 {
+		s.puts--
+	}
+	return s.StateBloom.Put(key, value)
 }
 
 // A prune can be interrupted before it deletes anything, or later. The head state
@@ -90,13 +115,21 @@ func TestPruneAfterInterruption(t *testing.T) {
 	all := stale()
 	require.Greater(t, all, 5000)
 
-	prune := func(db ethdb.Database) error {
+	pruneWith := func(db ethdb.Database, genesis common.Hash, puts int) error {
 		bloom, err := NewProbabilisticSet(256)
 		require.NoError(t, err)
-		p, err := NewPruner(db, common.Hash{}, root, bloom)
+		p, err := NewPruner(db, genesis, root, &failingSet{StateBloom: bloom, puts: puts})
 		require.NoError(t, err)
 		return p.Prune(common.Hash{})
 	}
+	prune := func(db ethdb.Database) error { return pruneWith(db, common.Hash{}, math.MaxInt) }
+
+	// if a key of a state to keep can't be saved, nothing is deleted
+	require.ErrorIs(t, pruneWith(db, common.Hash{}, 0), errFullDisk)
+	require.ErrorIs(t, pruneWith(db, common.Hash{}, 1000), errFullDisk)
+	require.ErrorIs(t, pruneWith(db, old, len(keys)+1000), errFullDisk)
+	require.Equal(t, all, stale())
+	require.Equal(t, keys, stateKeys(t, db, root))
 	for batches := 0; batches < 2; batches++ {
 		require.ErrorIs(t, prune(&interruptedDB{db, batches}), errInterrupted)
 		require.Equal(t, keys, stateKeys(t, db, root), "the head state")

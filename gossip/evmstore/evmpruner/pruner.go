@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sync"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -84,6 +85,32 @@ type StateBloom interface {
 	Contain(key []byte) (bool, error)
 }
 
+// keySet is a StateBloom that remembers the first failed write. The code that
+// fills it with the keys of a state ignores such errors.
+type keySet struct {
+	StateBloom
+	mu  sync.Mutex
+	err error
+}
+
+func (s *keySet) Put(key, value []byte) error {
+	err := s.StateBloom.Put(key, value)
+	if err != nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.err == nil {
+			s.err = err
+		}
+	}
+	return err
+}
+
+func (s *keySet) writeError() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.err
+}
+
 func NewProbabilisticSet(bloomSize uint64) (StateBloom, error) {
 	// Sanitize the bloom filter size if it's too small.
 	if bloomSize < 256 {
@@ -93,8 +120,8 @@ func NewProbabilisticSet(bloomSize uint64) (StateBloom, error) {
 	return newStateBloomWithSize(bloomSize)
 }
 
-// RemoveUnfinished removes what an interrupted prune left in the folder. The next
-// one starts from the beginning. That is safe, because a prune only deletes what
+// RemoveUnfinished removes the files of a prune from the folder. After an
+// interruption, the next prune starts from the beginning. That is safe, because a prune only deletes what
 // the head state doesn't need, so it can build its set of keys again.
 func RemoveUnfinished(dir string) error {
 	entries, err := os.ReadDir(dir)
@@ -103,7 +130,7 @@ func RemoveUnfinished(dir string) error {
 	}
 	for _, entry := range entries {
 		if name := entry.Name(); name == ExactSetName || oldBloomFile.MatchString(name) {
-			log.Info("Removing the keys of an interrupted prune", "name", name)
+			log.Info("Removing the temporary keys of a prune", "name", name)
 			if err := os.RemoveAll(filepath.Join(dir, name)); err != nil {
 				return err
 			}
@@ -272,15 +299,21 @@ func (p *Pruner) Prune(root common.Hash) error {
 	// Traverse the target state, re-construct the whole state trie and
 	// commit to the given bloom filter.
 	start := time.Now()
-	if err := snapshot.GenerateTrie(p.snaptree, root, p.db, p.stateBloom); err != nil {
+	inUse := &keySet{StateBloom: p.stateBloom}
+	if err := snapshot.GenerateTrie(p.snaptree, root, p.db, inUse); err != nil {
 		return err
 	}
 	// Traverse the genesis, put all genesis state entries into the
 	// bloom filter too.
-	if err := extractGenesis(p.db, p.genesisRoot, p.stateBloom); err != nil {
+	if err := extractGenesis(p.db, p.genesisRoot, inUse); err != nil {
 		return err
 	}
-	return prune(p.snaptree, root, p.db, p.stateBloom, middleRoots, start)
+	// A key that is missing here would be deleted below.
+	if err := inUse.writeError(); err != nil {
+		return fmt.Errorf("failed to save the keys of the state to keep: %w", err)
+	}
+	log.Warn("Deleting old states. If this is interrupted, run prune-state again before you start the node")
+	return prune(p.snaptree, root, p.db, inUse, middleRoots, start)
 }
 
 // extractGenesis loads the genesis state and commits all the state entries

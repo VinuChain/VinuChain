@@ -86,12 +86,14 @@ opera snapshot prune-state <state-root>
 will prune historical state data with the help of the state snapshot.
 All trie nodes and contract codes that do not belong to the specified
 version state will be deleted from the database. After pruning, only
-two version states are available: genesis and the specific one.
+the specified state is available, and the genesis state if you use
+--prune.genesis=false.
 
 The default pruning target is the HEAD state.
 
-If this is interrupted, the node can still start. Run prune-state again to
-finish. Do that before using "opera db heal".
+If this is interrupted, run prune-state again before you start the node. The
+node can start without that, but "opera db heal" could then select an incomplete
+state, and prune-state doesn't run on databases that need "opera db heal".
 
 WARNING: It's necessary to delete the trie clean cache after the pruning.
 If you set TrieCleanJournal in the config file, delete that path yourself after
@@ -214,10 +216,17 @@ func pruneState(ctx *cli.Context) error {
 
 	tmpDir := path.Join(cfg.Node.DataDir, "tmp")
 	_ = os.MkdirAll(tmpDir, 0700)
-	defer func() { _ = os.RemoveAll(tmpDir) }()
 	if err := evmpruner.RemoveUnfinished(tmpDir); err != nil {
 		return fmt.Errorf("failed to remove the files of an interrupted prune: %w", err)
 	}
+	// Other commands use this folder too, and it can hold the only copy of a
+	// database after an interrupted one. So remove only the files of the prune.
+	defer func() {
+		if err := evmpruner.RemoveUnfinished(tmpDir); err != nil {
+			log.Warn("Failed to remove the temporary files of the prune", "err", err)
+		}
+		_ = os.Remove(tmpDir) // works only if it's empty
+	}()
 
 	genesisBlock := gdb.GetBlock(*gdb.GetGenesisBlockIndex())
 	genesisRoot := common.Hash{}
