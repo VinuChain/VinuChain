@@ -47,18 +47,6 @@ var (
 	unstakeForSelector = methodSelector("unstakeFor(address,uint256)")
 )
 
-type TxInfo struct {
-	Tx      *types.Transaction
-	Receipt *types.Receipt
-	Type    TxType
-}
-
-type BlockInfo struct {
-	BlockNumber   uint64
-	Txs           []TxInfo
-	BaseFeePerGas *big.Int
-}
-
 type StakeInfo struct {
 	Amount    *big.Int
 	Timestamp time.Time
