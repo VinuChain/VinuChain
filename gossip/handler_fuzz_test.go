@@ -69,8 +69,8 @@ func FuzzHandleMsgDeep(f *testing.F) {
 }
 
 // FuzzHandleMsgDeepLLR fuzzes a handler that is not synced yet. Only then does the
-// handler decode the BVs, BRs and EPs stream responses. It ignores txs and events in
-// this stage, so their codes are left out.
+// handler decode the BVs, BRs and EPs stream responses. FuzzHandleMsgDeep covers the tx
+// and event codes, because the handler ignores incoming txs and events in this stage.
 func FuzzHandleMsgDeepLLR(f *testing.F) {
 	f.Add([]byte{0x00})             // HandshakeMsg
 	f.Add([]byte{0x03, 0x01})       // BVsStreamResponse
@@ -102,13 +102,15 @@ func fuzzHandleMsg(f *testing.F, stage syncStage, startSeeders bool, codes []uin
 	env := newTestEnv(1, 3)
 	defer env.Close()
 	h := env.handler
+	// In the wrong stage, the handler drops txs, events or stream responses before it
+	// decodes them, without an error. Txs also need MarkMaybeSynced.
 	h.syncStatus.MarkMaybeSynced()
 	h.syncStatus.Set(stage)
 
-	// Start the components that the messages go to. Without a running reader, handleMsg
-	// would block once a component's channel is full. The leechers stay off, because they
-	// send requests to peers. No stream session is active without them, so the handler
-	// drops stream responses after it decodes them.
+	// Start the components that handleMsg can send work to. Without a running reader, it
+	// would block once a component's channel is full. The leechers stay off: no peer is
+	// registered with them, so they would have nothing to do. No stream session is active
+	// either, so the handler drops every stream response before a processor gets it.
 	components := []interface {
 		Start()
 		Stop()
