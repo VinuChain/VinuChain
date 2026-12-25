@@ -1,6 +1,8 @@
 package launcher
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -21,15 +23,30 @@ import (
 )
 
 func dbTransform(ctx *cli.Context) error {
-	cfg := makeAllConfigs(ctx)
+	return transformDBs(makeAllConfigs(ctx))
+}
 
-	tmpPath := path.Join(cfg.Node.DataDir, "tmp")
-	integration.MakeDBDirs(tmpPath)
-	_ = os.RemoveAll(tmpPath)
-	defer func() { _ = os.RemoveAll(tmpPath) }()
+func transformDBs(cfg *config) error {
+	chaindataDir := path.Join(cfg.Node.DataDir, "chaindata")
+	if err := integration.CheckTransformFinished(chaindataDir); err != nil {
+		return err
+	}
+	if err := checkOldTransformDir(path.Join(cfg.Node.DataDir, "tmp")); err != nil {
+		return err
+	}
+	// without original databases in it, the working folder has only copies
+	workDir := integration.TransformDir(chaindataDir)
+	if err := os.RemoveAll(workDir); err != nil {
+		return err
+	}
+	defer func() {
+		if integration.CheckTransformFinished(chaindataDir) == nil {
+			_ = os.RemoveAll(workDir)
+		}
+	}()
 
 	// get supported DB producers
-	dbTypes := makeUncheckedCachedDBsProducers(path.Join(cfg.Node.DataDir, "chaindata"))
+	dbTypes := makeUncheckedCachedDBsProducers(chaindataDir)
 
 	byReq, err := readRoutes(cfg, dbTypes)
 	if err != nil {
@@ -100,9 +117,20 @@ func dbTransform(ctx *cli.Context) error {
 		byComponents = append(byComponents, component)
 	}
 
-	tmpDbTypes := makeUncheckedCachedDBsProducers(path.Join(cfg.Node.DataDir, "tmp"))
+	integration.MakeDBDirs(copiesDir(chaindataDir))
+	types := make(map[multidb.TypeName]bool)
 	for _, component := range byComponents {
-		err := transformComponent(cfg.Node.DataDir, dbTypes, tmpDbTypes, component)
+		for _, e := range component {
+			types[e.Old.Type] = true
+			types[e.New.Type] = true
+		}
+	}
+	if err := checkMovable(chaindataDir, types); err != nil {
+		return err
+	}
+	tmpDbTypes := makeUncheckedCachedDBsProducers(copiesDir(chaindataDir))
+	for _, component := range byComponents {
+		err := transformComponent(chaindataDir, dbTypes, tmpDbTypes, component)
 		if err != nil {
 			return fmt.Errorf("failed to transform component: %v", err)
 		}
@@ -196,9 +224,8 @@ func writeCleanTableRecords(dbTypes map[multidb.TypeName]kvdb.FullDBProducer, by
 		if err != nil {
 			return err
 		}
-		defer func() { _ = db.Close() }()
 		err = multidb.WriteTablesList(db, integration.TablesKey, records[dbLocatorOf(e.New)])
-		if err != nil {
+		if err := errors.Join(err, db.Close()); err != nil {
 			return err
 		}
 	}
@@ -218,7 +245,7 @@ func interchangeableType(a_, b_ multidb.TypeName, types map[multidb.TypeName]kvd
 	return false
 }
 
-func transformComponent(datadir string, dbTypes, tmpDbTypes map[multidb.TypeName]kvdb.FullDBProducer, byReq map[string]dbMigrationEntry) error {
+func transformComponent(chaindataDir string, dbTypes, tmpDbTypes map[multidb.TypeName]kvdb.FullDBProducer, byReq map[string]dbMigrationEntry) error {
 	byDB := separateIntoDBs(byReq)
 	// if it can be transformed just by DB renaming
 	if len(byDB) == 2 {
@@ -237,104 +264,146 @@ func transformComponent(datadir string, dbTypes, tmpDbTypes map[multidb.TypeName
 			}
 		}
 		if ok {
-			oldPath := path.Join(datadir, "chaindata", string(oldDB.Type), oldDB.Name)
-			newPath := path.Join(datadir, "chaindata", string(newDB.Type), newDB.Name)
+			oldPath := dbPath(chaindataDir, oldDB)
+			newPath := dbPath(chaindataDir, newDB)
 			log.Info("Renaming DB", "old", oldPath, "new", newPath)
-			return os.Rename(oldPath, newPath)
-		}
-	}
-
-	toMove := make(map[multidb.DBLocator]bool)
-	{
-		const batchKeys = 100000
-		keys := make([][]byte, 0, batchKeys)
-		values := make([][]byte, 0, batchKeys)
-		for _, e := range byReq {
-			err := func() error {
-				oldDB, err := dbTypes[e.Old.Type].OpenDB(e.Old.Name)
-				if err != nil {
-					return err
-				}
-				oldDB = batched.Wrap(oldDB)
-				defer func() { _ = oldDB.Close() }()
-				oldHumanName := path.Join(string(e.Old.Type), e.Old.Name)
-				newDB, err := tmpDbTypes[e.New.Type].OpenDB(e.New.Name)
-				if err != nil {
-					return err
-				}
-				toMove[dbLocatorOf(e.New)] = true
-				newDB = batched.Wrap(newDB)
-				defer func() { _ = newDB.Close() }()
-				newHumanName := path.Join("tmp", string(e.New.Type), e.New.Name)
-				log.Info("Copying DB table", "req", e.Req, "old_db", oldHumanName, "old_table", e.Old.Table,
-					"new_db", newHumanName, "new_table", e.New.Table)
-				oldTable := table.New(oldDB, []byte(e.Old.Table))
-				newTable := table.New(newDB, []byte(e.New.Table))
-				it := oldTable.NewIterator(nil, nil)
-				defer it.Release()
-
-				for next := true; next; {
-					for len(keys) < batchKeys {
-						next = it.Next()
-						if !next {
-							break
-						}
-						keys = append(keys, common.CopyBytes(it.Key()))
-						values = append(values, common.CopyBytes(it.Value()))
-					}
-					for i := 0; i < len(keys); i++ {
-						err = newTable.Put(keys[i], values[i])
-						if err != nil {
-							return err
-						}
-					}
-					keys = keys[:0]
-					values = values[:0]
-				}
-				err = compactdb.Compact(newTable, newHumanName)
-				if err != nil {
-					log.Error("Database compaction failed", "err", err)
-					return err
-				}
-				return nil
-			}()
-			if err != nil {
+			if err := os.MkdirAll(path.Dir(newPath), 0700); err != nil {
 				return err
 			}
+			return renameDB(oldPath, newPath)
 		}
 	}
 
-	// finalize tmp DBs
-	err := writeCleanTableRecords(tmpDbTypes, byReq)
-	if err != nil {
+	// copy all tables, and compare the copies with the originals
+	for _, e := range byReq {
+		if err := copyDBTable(dbTypes, tmpDbTypes, e); err != nil {
+			return fmt.Errorf("failed to copy %s: %w", e.Req, err)
+		}
+	}
+	for _, e := range byReq {
+		if err := verifyDBTable(dbTypes, tmpDbTypes, e); err != nil {
+			return fmt.Errorf("failed to verify the copy of %s: %w", e.Req, err)
+		}
+	}
+	if err := writeCleanTableRecords(tmpDbTypes, byReq); err != nil {
+		return err
+	}
+	if err := syncFiles(copiesDir(chaindataDir)); err != nil {
 		return err
 	}
 
-	// drop unused DBs
-	dropped := make(map[multidb.DBLocator]bool)
+	originals := make(map[multidb.DBLocator]bool)
+	copies := make(map[multidb.DBLocator]bool)
 	for _, e := range byReq {
-		if dropped[dbLocatorOf(e.Old)] {
-			continue
-		}
-		dropped[dbLocatorOf(e.Old)] = true
-		log.Info("Dropping old DB", "db_type", e.Old.Type, "db_name", e.Old.Name)
-		deletePath := path.Join(datadir, "chaindata", string(e.Old.Type), e.Old.Name)
-		err := os.RemoveAll(deletePath)
-		if err != nil {
-			return err
-		}
+		originals[dbLocatorOf(e.Old)] = true
+		copies[dbLocatorOf(e.New)] = true
 	}
-	// move tmp DBs
-	for e := range toMove {
-		oldPath := path.Join(datadir, "tmp", string(e.Type), e.Name)
-		newPath := path.Join(datadir, "chaindata", string(e.Type), e.Name)
-		log.Info("Moving tmp DB to clean dir", "old", oldPath, "new", newPath)
-		err := os.Rename(oldPath, newPath)
-		if err != nil {
-			return err
-		}
+	return replaceDBs(chaindataDir, originals, copies)
+}
+
+// openTables opens the original and the new table of an entry. The caller must
+// call closeAll and check its error.
+func openTables(dbTypes, tmpDbTypes map[multidb.TypeName]kvdb.FullDBProducer, e dbMigrationEntry) (oldTable, newTable *table.Table, newDB *batched.Store, closeAll func() error, err error) {
+	oldDB, err := dbTypes[e.Old.Type].OpenDB(e.Old.Name)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	tmpDB, err := tmpDbTypes[e.New.Type].OpenDB(e.New.Name)
+	if err != nil {
+		return nil, nil, nil, nil, errors.Join(err, oldDB.Close())
+	}
+	newDB = batched.Wrap(tmpDB)
+	return table.New(oldDB, []byte(e.Old.Table)), table.New(newDB, []byte(e.New.Table)), newDB,
+		func() error { return errors.Join(newDB.Close(), oldDB.Close()) }, nil
+}
+
+func copyDBTable(dbTypes, tmpDbTypes map[multidb.TypeName]kvdb.FullDBProducer, e dbMigrationEntry) (err error) {
+	oldTable, newTable, newDB, closeAll, err := openTables(dbTypes, tmpDbTypes, e)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, closeAll()) }()
+
+	newHumanName := path.Join("transform", string(e.New.Type), e.New.Name)
+	log.Info("Copying DB table", "req", e.Req, "old_db", path.Join(string(e.Old.Type), e.Old.Name), "old_table", e.Old.Table,
+		"new_db", newHumanName, "new_table", e.New.Table)
+	if err := copyTable(oldTable, newTable); err != nil {
+		return err
+	}
+	if err := newDB.Flush(); err != nil {
+		return err
+	}
+	if err := compactdb.Compact(newTable, newHumanName); err != nil {
+		return fmt.Errorf("compaction failed: %w", err)
 	}
 	return nil
+}
+
+func verifyDBTable(dbTypes, tmpDbTypes map[multidb.TypeName]kvdb.FullDBProducer, e dbMigrationEntry) (err error) {
+	oldTable, newTable, _, closeAll, err := openTables(dbTypes, tmpDbTypes, e)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, closeAll()) }()
+	log.Info("Verifying DB table", "req", e.Req)
+	return verifyTable(oldTable, newTable)
+}
+
+func copyTable(from kvdb.Iteratee, to kvdb.Writer) error {
+	const batchKeys = 100000
+	keys := make([][]byte, 0, batchKeys)
+	values := make([][]byte, 0, batchKeys)
+	it := from.NewIterator(nil, nil)
+	defer it.Release()
+
+	for next := true; next; {
+		for len(keys) < batchKeys {
+			next = it.Next()
+			if !next {
+				break
+			}
+			keys = append(keys, common.CopyBytes(it.Key()))
+			values = append(values, common.CopyBytes(it.Value()))
+		}
+		for i := range keys {
+			if err := to.Put(keys[i], values[i]); err != nil {
+				return err
+			}
+		}
+		keys = keys[:0]
+		values = values[:0]
+	}
+	return it.Error()
+}
+
+// verifyTable checks that the copy has all records of the original. It can have
+// more, because a table without a prefix includes the other tables of its DB.
+func verifyTable(original, copied kvdb.Iteratee) error {
+	want := original.NewIterator(nil, nil)
+	defer want.Release()
+	got := copied.NewIterator(nil, nil)
+	defer got.Release()
+
+	for want.Next() {
+		found := false
+		for !found && got.Next() {
+			order := bytes.Compare(got.Key(), want.Key())
+			if order > 0 {
+				break
+			}
+			found = order == 0
+		}
+		if err := got.Error(); err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("the copy doesn't have the key %x", want.Key())
+		}
+		if !bytes.Equal(got.Value(), want.Value()) {
+			return fmt.Errorf("the copy has another value for the key %x", want.Key())
+		}
+	}
+	return want.Error()
 }
 
 func separateIntoDBs(byReq map[string]dbMigrationEntry) map[multidb.DBLocator]map[string]dbMigrationEntry {

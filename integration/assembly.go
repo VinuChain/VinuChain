@@ -135,6 +135,9 @@ func migrate(dbs kvdb.FlushableDBProducer, cfg Configs) error {
 }
 
 func CheckStateInitialized(chaindataDir string, cfg DBsConfig) error {
+	if err := CheckTransformFinished(chaindataDir); err != nil {
+		return err
+	}
 	if isInterrupted(chaindataDir) {
 		return errors.New("genesis processing isn't finished")
 	}
