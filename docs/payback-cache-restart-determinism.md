@@ -11,9 +11,8 @@
 >
 > **Fix note.** The forward-sealing divergence described below is now fixed by a
 > startup cache warm-up (`gossip/service.go` → `gossip/c_block_callbacks.go`
-> `WarmUpPaybackCache`). See **Resolution** at the bottom. The fix is committed on
-> branch `audit-impl` but **not pushed**; it requires owner fakenet/testnet
-> validation and a coordinated upgrade before any deploy.
+> `WarmUpPaybackCache`). See **Resolution** at the bottom. The fix is commit
+> `a253958`, first released in `v2.0.39-elemont`.
 
 ---
 
@@ -32,7 +31,7 @@ The question: does a mid-epoch restart cause a validator to compute different
 
 ## Confirmed bug — exact causal chain
 
-All file:line citations are to the `audit-impl` worktree.
+All file:line citations are to commit `6ed2591`, the one just before the fix.
 
 ### Step 1 — Live cache is constructed empty on startup
 
@@ -174,7 +173,7 @@ fakenet/testnet validation** — this is consensus-path code.
 
 ## Resolution
 
-**Status: RESOLVED on branch `audit-impl` (committed, not pushed).**
+**Status: RESOLVED in commit `a253958`, released since `v2.0.39-elemont`.**
 
 ### The seam
 
