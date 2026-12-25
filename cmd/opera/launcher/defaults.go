@@ -59,17 +59,6 @@ func DefaultDataDir() string {
 	return dir
 }
 
-// DefaultDataDirNote returns a human-readable diagnostic about how the default
-// data directory was resolved, or "" when there is nothing to report. It is
-// deliberately not logged at resolution time: the default is frequently
-// computed on runs that then override it with --datadir, and logging there
-// reports a directory the node never opens. It is surfaced only once the node
-// is about to open that directory — see LogDefaultDataDirNote.
-func DefaultDataDirNote() string {
-	_, note := defaultDataDir()
-	return note
-}
-
 var (
 	defaultDataDirOnce sync.Once
 	defaultDataDirVal  string

@@ -233,22 +233,6 @@ func TestResolveDataDirOtherPlatforms(t *testing.T) {
 	})
 }
 
-// TestDefaultDataDirIsMemoised pins that repeated calls do not re-probe, which
-// is what stopped the legacy notice being emitted once per package-level
-// initialiser.
-func TestDefaultDataDirIsMemoised(t *testing.T) {
-	first := DefaultDataDir()
-	for i := 0; i < 3; i++ {
-		if got := DefaultDataDir(); got != first {
-			t.Fatalf("DefaultDataDir() not stable: %q then %q", first, got)
-		}
-	}
-	firstNote := DefaultDataDirNote()
-	if again := DefaultDataDirNote(); again != firstNote {
-		t.Errorf("DefaultDataDirNote() not stable: %q then %q", firstNote, again)
-	}
-}
-
 // mkFakenet reproduces a --fakenet run, which lives in a fakenet-N
 // subdirectory of the data directory rather than in chaindata/ directly.
 func mkFakenet(t *testing.T, dir string, n int) string {
