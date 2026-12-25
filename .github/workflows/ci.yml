@@ -8,9 +8,16 @@ name: CI
 # because -race, -cover and -fuzz builds produce different objects), but caches
 # are SAVED only by successful pushes to the default branch (elemont). Pull
 # requests, other branches and forks only read them, so no PR can write a cache
-# that elemont or another PR later trusts. Cache hits only skip compilation and
-# module downloads: every `go test` runs with -count=1 so test results are never
-# served from the cache, and the fuzz job still fuzzes for the full -fuzztime.
+# that elemont or another PR later trusts. Cache hits skip module downloads,
+# compilation and `go vet` analysis of unchanged inputs (only successful vet
+# results are cached). Test results are never replayed: the test, race and
+# coverage runs use -count=1, and `go test -fuzz` is never cached. The fuzz job
+# still fuzzes for the full -fuzztime.
+#
+# GitHub evicts caches unused for 7 days (and the oldest ones over the repo
+# limit), so runs after an idle spell start cold. Each save contains what it
+# restored: Go trims old build objects, but old module versions and fuzz corpus
+# entries accumulate until an eviction or a Go version bump starts a fresh cache.
 
 on:
   push:
@@ -20,7 +27,7 @@ on:
 # runner time. elemont and release-tag runs are never cancelled: each gets its
 # own group (the SHA suffix), because cancel-in-progress: false alone would still
 # let a newer push cancel an older run that is waiting in the same group. So
-# every commit on the default branch gets a complete run (and saves the caches).
+# every push to the default branch gets a complete run (passing jobs save caches).
 concurrency:
   group: ci-${{ github.ref }}${{ (github.ref == 'refs/heads/elemont' || startsWith(github.ref, 'refs/tags/')) && format('-{0}', github.sha) || '' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/elemont' && !startsWith(github.ref, 'refs/tags/') }}
@@ -394,7 +401,8 @@ jobs:
       # fits a normal CI run. Any crash the fuzzer finds fails the job (fail-closed)
       # and is saved under testdata/fuzz/ for reproduction. The generated corpus
       # lives in $GOCACHE/fuzz, so the restored cache also resumes from the corpus
-      # that earlier elemont runs accumulated (the fuzz budget is unchanged).
+      # that earlier elemont runs accumulated, until the cache is evicted (the
+      # fuzz budget is unchanged).
       - name: Fuzz P2P handleMsg
         run: go test -run=^$ -fuzz='^FuzzHandleMsg$' -fuzztime=120s ./gossip/
 
