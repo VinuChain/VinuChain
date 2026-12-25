@@ -25,7 +25,6 @@ require (
 	github.com/uber/jaeger-lib v2.2.0+incompatible
 	golang.org/x/crypto v0.60.0
 	golang.org/x/sys v0.50.0
-	golang.org/x/text v0.44.0
 	gopkg.in/urfave/cli.v1 v1.20.0
 )
 
@@ -91,6 +90,7 @@ require (
 	golang.org/x/lint v0.0.0-20191125180803-fdd1cda4f05f // indirect
 	golang.org/x/net v0.64.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
+	golang.org/x/text v0.44.0 // indirect
 	golang.org/x/time v0.9.0 // indirect
 	golang.org/x/tools v0.52.0 // indirect
 	google.golang.org/protobuf v1.33.0 // indirect
@@ -104,8 +104,6 @@ require (
 replace github.com/ethereum/go-ethereum => github.com/VinuChain/go-vinu v1.20.26-quota
 
 replace github.com/Fantom-foundation/lachesis-base => github.com/VinuChain/lachesis-base v0.1.6-elemont
-
-replace github.com/dvyukov/go-fuzz => github.com/guzenok/go-fuzz v0.0.0-20210103140116-f9104dfb626f
 
 // btcd is transitive-only and absent from the opera binary; pin its advisory metadata to a fixed release.
 replace github.com/btcsuite/btcd v0.20.1-beta => github.com/btcsuite/btcd v0.24.2

@@ -5,9 +5,6 @@ import (
 	"os"
 	"runtime"
 
-	"golang.org/x/text/cases"
-	"golang.org/x/text/language"
-
 	"github.com/ethereum/go-ethereum/cmd/utils"
 	"github.com/ethereum/go-ethereum/params"
 	"gopkg.in/urfave/cli.v1"
@@ -37,7 +34,7 @@ The output of this command is supposed to be machine-readable.
 )
 
 func version(ctx *cli.Context) error {
-	fmt.Println(cases.Title(language.Und).String(clientIdentifier))
+	fmt.Println("Go-Opera")
 	fmt.Println("Version:", params.VersionWithMeta())
 	if gitCommit != "" {
 		fmt.Println("Git Commit:", gitCommit)
