@@ -463,6 +463,7 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 		Actions: make([]txtrace.ActionTrace, 0),
 	}
 
+	errTooMany := fmt.Errorf("more than %d traces match the filter, use a smaller block range, or a smaller count with after", maxFilterResultCount)
 	if args.Count == 0 {
 		workerCount := runtime.NumCPU() / 2
 		if workerCount < 1 {
@@ -499,18 +500,20 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 		var stopOnce sync.Once
 		stopAll := func() { stopOnce.Do(func() { close(stopProducer) }) }
 
+		tooMany := false
 		var wgResult sync.WaitGroup
 		wgResult.Add(1)
 		go func() {
 			defer wgResult.Done()
 			for trace := range results {
-				callTrace.AddTrace(&trace)
-				if len(callTrace.Actions) >= maxFilterResultCount {
+				if len(callTrace.Actions) == maxFilterResultCount {
+					tooMany = true
 					stopAll()
 					for range results {
 					}
 					return
 				}
+				callTrace.AddTrace(&trace)
 			}
 		}()
 
@@ -519,6 +522,9 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 		close(results)
 		wgResult.Wait()
 		close(workerErrCh)
+		if tooMany {
+			return nil, errTooMany
+		}
 		for err := range workerErrCh {
 			if mainErr == nil {
 				mainErr = err
@@ -574,6 +580,9 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 						}
 						if addTrace {
 							if traceCount >= args.After {
+								if traceAdded == maxFilterResultCount {
+									return nil, errTooMany
+								}
 								callTrace.AddTrace(&trace)
 								traceAdded++
 							}

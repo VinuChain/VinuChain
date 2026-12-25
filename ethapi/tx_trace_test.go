@@ -209,3 +209,74 @@ func TestFilterArgs_AddressCap(t *testing.T) {
 		})
 	}
 }
+
+// savedTracesBackend has two blocks with saved traces, and a third empty one.
+type savedTracesBackend struct {
+	Backend // nil — panics on any uncovered method
+	blocks  [3]*evmcore.EvmBlock
+	traces  map[common.Hash]*[]txtrace.ActionTrace
+}
+
+func newSavedTracesBackend(first, second int) *savedTracesBackend {
+	b := &savedTracesBackend{traces: make(map[common.Hash]*[]txtrace.ActionTrace)}
+	for i := range b.blocks {
+		number := big.NewInt(int64(i + 1))
+		b.blocks[i] = &evmcore.EvmBlock{EvmHeader: evmcore.EvmHeader{Number: number}}
+		if i == 2 {
+			break
+		}
+		tx := types.NewTransaction(uint64(i), common.Address{}, new(big.Int), 0, new(big.Int), nil)
+		b.blocks[i].Transactions = types.Transactions{tx}
+		traces := make([]txtrace.ActionTrace, []int{first, second}[i])
+		for j := range traces {
+			traces[j].BlockNumber = *number
+		}
+		b.traces[tx.Hash()] = &traces
+	}
+	return b
+}
+
+func (b *savedTracesBackend) CurrentBlock() *evmcore.EvmBlock  { return b.blocks[2] }
+func (b *savedTracesBackend) ChainConfig() *params.ChainConfig { return params.TestChainConfig }
+func (b *savedTracesBackend) GetBlockContext(*evmcore.EvmHeader) vm.BlockContext {
+	return vm.BlockContext{}
+}
+func (b *savedTracesBackend) BlockByNumber(_ context.Context, n rpc.BlockNumber) (*evmcore.EvmBlock, error) {
+	return b.blocks[n-1], nil
+}
+func (b *savedTracesBackend) TxTraceByHash(_ context.Context, hash common.Hash) (*[]txtrace.ActionTrace, error) {
+	return b.traces[hash], nil
+}
+
+// trace_filter must return all matching traces or an error, never a part of
+// them. With count, the caller asks for a part, of up to 10,000 traces.
+func TestFilterResultCount(t *testing.T) {
+	from, to := rpc.BlockNumberOrHashWithNumber(1), rpc.BlockNumberOrHashWithNumber(3)
+	for _, test := range []struct {
+		name          string
+		first, second int
+		count, after  uint
+		want          int // -1 for an error
+	}{
+		{"at the limit", 6000, 4000, 0, 0, 10000},
+		{"over the limit", 6000, 4001, 0, 0, -1},
+		{"one block over the limit", 10001, 1, 0, 0, -1},
+		{"with count", 6000, 4001, 7000, 0, 7000},
+		{"count at the limit", 6000, 4001, 10000, 0, 10000},
+		{"count over the limit", 6000, 4001, 10001, 0, -1},
+		{"large count, few traces", 6000, 4000, 1000000, 0, 10000},
+		{"large count with after", 6000, 4001, 1000000, 1, 10000},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			api := NewPublicTxTraceAPI(newSavedTracesBackend(test.first, test.second))
+			traces, err := api.Filter(context.Background(), FilterArgs{FromBlock: &from, ToBlock: &to, Count: test.count, After: test.after})
+			if test.want < 0 {
+				require.EqualError(t, err, "more than 10000 traces match the filter, use a smaller block range, or a smaller count with after")
+				require.Nil(t, traces)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, *traces, test.want)
+		})
+	}
+}
