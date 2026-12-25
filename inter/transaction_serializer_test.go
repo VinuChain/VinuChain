@@ -163,8 +163,8 @@ func TestTransactionUnmarshalCSER_RoundTrip(t *testing.T) {
 	})
 }
 
-// TestTransactionUnmarshalCSER_AccessListCap checks that the decoder rejects an
-// oversized access list by its length, before it allocates memory for it.
+// TestTransactionUnmarshalCSER_AccessListCap checks that the decoder returns
+// ErrTooLargeAlloc when the access list length is one over the cap.
 func TestTransactionUnmarshalCSER_AccessListCap(t *testing.T) {
 	raw, err := cser.MarshalBinaryAdapter(func(w *cser.Writer) error {
 		w.BitsW.Write(6, 0) // not a legacy tx

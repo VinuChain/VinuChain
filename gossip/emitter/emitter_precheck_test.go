@@ -62,7 +62,7 @@ func TestIsAllowedToEmit_IdleGate_OptimisticPreCheck(t *testing.T) {
 
 // TestCreateEvent_PreCheckUsesOptimisticETxs pins that createEvent calls
 // isAllowedToEmit with eTxs=true before it adds txs. It reads the source code,
-// because running createEvent needs a real quorum indexer and DAG index.
+// because the tests in this package stop createEvent in Build, before that call.
 func TestCreateEvent_PreCheckUsesOptimisticETxs(t *testing.T) {
 	src, err := os.ReadFile("emitter.go")
 	require.NoError(t, err, "must be able to read emitter.go from package dir")
