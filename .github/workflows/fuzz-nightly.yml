@@ -3,8 +3,8 @@ name: fuzz-nightly
 # Nightly DEEP fuzzing of the untrusted P2P message-decode path with the seeders
 # started, so it also exercises the Request*Stream codes the per-PR `fuzz` job in
 # ci.yml deliberately excludes. The generated corpus is persisted across runs as
-# a workflow artifact (the GitHub Actions cache API is billing-blocked on this
-# account, so artifacts are used instead of actions/cache).
+# a workflow artifact (30-day retention, independent of actions/cache eviction,
+# which drops entries unused for 7 days).
 
 on:
   schedule:
