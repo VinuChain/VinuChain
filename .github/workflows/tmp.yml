@@ -1,0 +1,46 @@
+name: tmp-replay
+on:
+  push:
+    branches: [ci/tmp-replay]
+defaults:
+  run:
+    shell: bash
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with: {go-version-file: go.mod, cache: false}
+      - run: go vet ./ethapi ./gossip ./payback ./txtrace
+      - run: go test -race -count=1 -v -timeout=20m -run 'Trace|Replay|Filter|Upgrade|Stake' ./ethapi ./gossip ./payback ./txtrace 2>&1 | grep -v 'lvl=' | grep -aE '^\s*--- |^(ok|FAIL|PASS|panic)|Error|expected|actual|Messages|\.go:[0-9]+' | cut -c1-600 | head -400; exit ${PIPESTATUS[0]}
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with: {fetch-depth: 0}
+      - uses: actions/setup-go@v6
+        with: {go-version-file: go.mod, cache: false}
+      - run: |
+          cp tmpci/zz_measure_test.go /tmp/m_test.go; rm -rf tmpci
+          for r in 1 2; do for x in before:35a6b3a8be0c533ab1d968fd115b6cce3356f0d2 after:7a1fc6f11d8c1c76f154eae6f09cdc365a53923b; do
+            git checkout -qf --detach ${x#*:}; cp /tmp/m_test.go gossip/zz_measure_test.go
+            SIDE=${x%%:*} go test -vet=off -count=1 -v -timeout=10m -run TestZZMeasure ./gossip > out.txt 2>&1 || true
+            grep -aE 'MEASURE|--- |Error|panic|\.go:[0-9]+:[0-9]+|^ok|^FAIL' out.txt | cut -c1-500 | head -40
+            rm gossip/zz_measure_test.go out.txt
+          done; done
+  mutants:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: {k: [0, 1, 2, 3, 4]}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with: {go-version-file: go.mod, cache: false}
+      - run: python3 tmpci/m.py ${{ matrix.k }}
