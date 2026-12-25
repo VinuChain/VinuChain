@@ -211,8 +211,8 @@ func validateTxPoolInternals(pool *TxPool) error {
 				last = nonce
 			}
 		}
-		if nonce := pool.pendingNonces.get(addr); nonce != last+1 {
-			return fmt.Errorf("pending nonce mismatch: have %v, want %v", nonce, last+1)
+		if nonce, err := pool.pendingNonces.get(addr); err != nil || nonce != last+1 {
+			return fmt.Errorf("pending nonce mismatch: have %v, want %v, error %v", nonce, last+1, err)
 		}
 	}
 	return nil
@@ -297,29 +297,29 @@ func TestStateChangeDuringTransactionPoolReset(t *testing.T) {
 	pool := NewTxPool(testTxPoolConfig, params.TestChainConfig, blockchain)
 	defer pool.Stop()
 
-	nonce := pool.Nonce(address)
-	if nonce != 0 {
-		t.Fatalf("Invalid nonce, want 0, got %d", nonce)
+	nonce, err := pool.Nonce(address)
+	if err != nil || nonce != 0 {
+		t.Fatalf("Invalid nonce, want 0, got %d, %v", nonce, err)
 	}
 
 	pool.AddRemotesSync([]*types.Transaction{tx0, tx1})
 
-	nonce = pool.Nonce(address)
-	if nonce != 2 {
-		t.Fatalf("Invalid nonce, want 2, got %d", nonce)
+	nonce, err = pool.Nonce(address)
+	if err != nil || nonce != 2 {
+		t.Fatalf("Invalid nonce, want 2, got %d, %v", nonce, err)
 	}
 
 	// trigger state change in the background
 	trigger = true
 	<-pool.requestReset(nil, nil)
 
-	_, err := pool.Pending(false)
+	_, err = pool.Pending(false)
 	if err != nil {
 		t.Fatalf("Could not fetch pending transactions: %v", err)
 	}
-	nonce = pool.Nonce(address)
-	if nonce != 2 {
-		t.Fatalf("Invalid nonce, want 2, got %d", nonce)
+	nonce, err = pool.Nonce(address)
+	if err != nil || nonce != 2 {
+		t.Fatalf("Invalid nonce, want 2, got %d, %v", nonce, err)
 	}
 }
 
@@ -932,8 +932,8 @@ func TestTransactionNonceRecovery(t *testing.T) {
 	// simulate some weird re-order of transactions and missing nonce(s)
 	testSetNonce(pool, addr, n-1)
 	<-pool.requestReset(nil, nil)
-	if fn := pool.Nonce(addr); fn != n-1 {
-		t.Errorf("expected nonce to be %d, got %d", n-1, fn)
+	if fn, err := pool.Nonce(addr); err != nil || fn != n-1 {
+		t.Errorf("expected nonce to be %d, got %d, %v", n-1, fn, err)
 	}
 }
 
