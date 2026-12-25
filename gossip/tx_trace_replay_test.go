@@ -196,9 +196,10 @@ func (env *replayEnv) processBlock(t *testing.T, spent time.Duration, txs ...*ty
 
 // processEvents puts the transactions of each list in an event of its own, one
 // after the other. It returns the block with the last transaction.
-func (env *replayEnv) processEvents(t *testing.T, events ...types.Transactions) (*evmcore.EvmBlock, *txtrace.Store) {
+func (env *replayEnv) processEvents(t *testing.T, spent time.Duration, events ...types.Transactions) (*evmcore.EvmBlock, *txtrace.Store) {
 	env.store.txtraceStore = newTraceStore()
 	env.emitEmpty(t)
+	env.t = env.t.Add(spent)
 	first, from := idx.Event(0), env.store.GetLatestBlockIndex()
 	env.callback.buildEvent = func(e *inter.MutableEventPayload) {
 		if first == 0 {
@@ -241,6 +242,17 @@ func (env *testEnv) forgetBlock(block *evmcore.EvmBlock) {
 
 func isSfcTx(tx *types.Transaction) bool { return tx.To() != nil && *tx.To() == sfc.ContractAddress }
 
+// countReplays returns a backend that counts the replays of blocks.
+func countReplays(env *testEnv) (*replayBackend, *int) {
+	count := new(int)
+	return &replayBackend{EthAPIBackend: env.EthAPI, onState: func() { *count++ }}, count
+}
+
+// setUpgrades records these upgrades instead of those that the network had.
+func setUpgrades(env *testEnv, heights ...opera.UpgradeHeight) {
+	env.store.cache.UpgradeHeights.Store(heights)
+}
+
 func numberOf(block *evmcore.EvmBlock) rpc.BlockNumberOrHash {
 	return rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(block.NumberU64()))
 }
@@ -248,8 +260,14 @@ func numberOf(block *evmcore.EvmBlock) rpc.BlockNumberOrHash {
 // requireSameTraces replays the block, and compares the returned and the saved
 // traces with those from block processing.
 func requireSameTraces(t *testing.T, env *testEnv, block *evmcore.EvmBlock, processed *txtrace.Store) {
+	requireSameTracesAfter(t, 1, env, block, processed)
+}
+
+// requireSameTracesAfter also checks how many replays each request needs.
+func requireSameTracesAfter(t *testing.T, wantReplays int, env *testEnv, block *evmcore.EvmBlock, processed *txtrace.Store) {
 	ctx := context.Background()
-	api := ethapi.NewPublicTxTraceAPI(env.EthAPI)
+	backend, replays := countReplays(env)
+	api := ethapi.NewPublicTxTraceAPI(backend)
 	check := func(tx *types.Transaction, returned []optrace.ActionTrace) {
 		want, err := processed.GetTx(tx.Hash())
 		require.NoError(t, err)
@@ -270,9 +288,10 @@ func requireSameTraces(t *testing.T, env *testEnv, block *evmcore.EvmBlock, proc
 		if source == "stored block" {
 			env.forgetBlock(block)
 		}
-		env.store.txtraceStore = newTraceStore()
+		env.store.txtraceStore, *replays = newTraceStore(), 0
 		all, err := api.Block(ctx, numberOf(block))
 		require.NoError(t, err, source)
+		require.Equal(t, wantReplays, *replays, source)
 		traces := make(map[common.Hash][]optrace.ActionTrace)
 		for _, trace := range *all {
 			traces[trace.TransactionHash] = append(traces[trace.TransactionHash], trace)
@@ -282,10 +301,16 @@ func requireSameTraces(t *testing.T, env *testEnv, block *evmcore.EvmBlock, proc
 			check(tx, traces[tx.Hash()])
 		}
 		for _, tx := range block.Transactions {
-			env.store.txtraceStore = newTraceStore()
+			env.store.txtraceStore, *replays = newTraceStore(), 0
 			single, err := api.Transaction(ctx, tx.Hash())
 			require.NoError(t, err, source)
+			require.Equal(t, wantReplays, *replays, source)
 			check(tx, *single)
+			singleJSON, err := json.Marshal(single)
+			require.NoError(t, err)
+			allJSON, err := json.Marshal(traces[tx.Hash()])
+			require.NoError(t, err)
+			require.JSONEq(t, string(allJSON), string(singleJSON), "trace_transaction and trace_block")
 		}
 	}
 }
@@ -395,7 +420,7 @@ func TestTraceReplaysMatchBlockProcessing(t *testing.T) {
 func TestTraceReplayWithRaisedBaseFee(t *testing.T) {
 	env := newReplayEnv(t)
 	env.changeRules(func(rules *opera.Rules) { rules.Blocks.MaxBlockGas = 8000000 })
-	block, processed := env.processEvents(t,
+	block, processed := env.processEvents(t, time.Second,
 		types.Transactions{callTxWithGas(t, env.testEnv, env.looper, maxGasLimit)},
 		types.Transactions{dynamicFeeCallTx(t, env.testEnv, env.blockReader), callTx(t, env.testEnv, env.reader)})
 	require.Len(t, block.Transactions, 2)
@@ -410,13 +435,40 @@ func TestTraceReplayWithSkippedTransactions(t *testing.T) {
 	old := env.Transfer(1, 2, common.Big1)
 	env.processBlock(t, time.Second, old)
 	first, second := callTx(t, env.testEnv, env.stakeReader), callTx(t, env.testEnv, env.stakeReader)
-	block, processed := env.processEvents(t, types.Transactions{old, first, old, second})
+	block, processed := env.processEvents(t, time.Second, types.Transactions{old, first, old, second})
 	require.Len(t, block.Transactions, 2)
 	stored := env.store.GetBlock(idx.Block(block.NumberU64()))
 	require.Equal(t, []uint32{0, 2}, stored.SkippedTxs)
 	receipts, err := env.EthAPI.GetReceiptsByNumber(context.Background(), rpc.BlockNumber(block.NumberU64()))
 	require.NoError(t, err)
 	require.Equal(t, receipts[0].GasUsed, receipts[1].GasUsed)
+	requireSameTraces(t, env.testEnv, block, processed)
+}
+
+// One block can have everything: internal and skipped transactions, fee refunds,
+// SFC transactions and failed ones.
+func TestTraceReplayOfMixedBlock(t *testing.T) {
+	env := newReplayEnv(t)
+	old := env.Transfer(1, 2, common.Big1)
+	env.processBlock(t, time.Second, old)
+	block, processed := env.processEvents(t, nextEpoch, types.Transactions{
+		old, callTx(t, env.testEnv, env.stakeReader), delegateTx(t, env.testEnv), callTx(t, env.testEnv, env.reverter),
+		old, dynamicFeeCallTx(t, env.testEnv, env.blockReader), delegateTx(t, env.testEnv), callTx(t, env.testEnv, env.stakeReader),
+	})
+	stored := env.store.GetBlock(idx.Block(block.NumberU64()))
+	require.Len(t, stored.SkippedTxs, 2)
+	receipts, err := env.EthAPI.GetReceiptsByNumber(context.Background(), rpc.BlockNumber(block.NumberU64()))
+	require.NoError(t, err)
+	internal := 0
+	for internaltx.IsInternal(block.Transactions[internal]) {
+		internal++
+	}
+	require.NotZero(t, internal)
+	require.Len(t, block.Transactions, internal+6)
+	for i, status := range []uint64{1, 1, 0, 1, 1, 1} {
+		require.Equal(t, status, receipts[internal+i].Status, "transaction %d", i)
+		require.Positive(t, receipts[internal+i].FeeRefund.Sign(), "transaction %d", i)
+	}
 	requireSameTraces(t, env.testEnv, block, processed)
 }
 
@@ -500,20 +552,44 @@ func TestTraceReplayWithoutEpochState(t *testing.T) {
 	requireNoTraces(t, env.testEnv, env.EthAPI, block, "rules of epoch")
 }
 
-// A newer release can process blocks before the Elemont upgrade is active.
+// A newer release can process blocks before the Elemont upgrade is active. A
+// replay tries that only for blocks close to the upgrade.
 func TestTraceReplayBeforeElemont(t *testing.T) {
 	env := newReplayEnv(t)
 	env.changeRules(func(rules *opera.Rules) {
 		rules.Upgrades.Elemont = false
 		rules.Blocks.MaxBlockGas = 8000000
 	})
+	before := env.store.GetRules().Upgrades
+	after := before
+	after.Elemont = true
+	check := func(block *evmcore.EvmBlock, processed *txtrace.Store) {
+		n, recorded := idx.Block(block.NumberU64()), env.store.GetUpgradeHeights()
+		defer setUpgrades(env.testEnv, recorded...)
+		setUpgrades(env.testEnv, opera.UpgradeHeight{Upgrades: before}, opera.UpgradeHeight{Upgrades: after, Height: n + upgradeDistance - 1})
+		requireSameTracesAfter(t, 2, env.testEnv, block, processed)
+
+		// other blocks return the error at once
+		for _, heights := range [][]opera.UpgradeHeight{
+			{{Upgrades: before}, {Upgrades: after, Height: n + upgradeDistance}},
+			{{Upgrades: before}, {Upgrades: before, Height: n + 1}},
+			{{Upgrades: after}},
+		} {
+			setUpgrades(env.testEnv, heights...)
+			env.store.txtraceStore = newTraceStore()
+			backend, replays := countReplays(env.testEnv)
+			_, err := ethapi.NewPublicTxTraceAPI(backend).Block(context.Background(), numberOf(block))
+			require.ErrorContains(t, err, "state mismatch")
+			require.Equal(t, 1, *replays)
+		}
+	}
 	block, processed := env.processBlock(t, time.Second, callTx(t, env.testEnv, env.stakeReader), callTx(t, env.testEnv, env.stakeReader))
-	requireSameTraces(t, env.testEnv, block, processed)
-	block, processed = env.processEvents(t,
+	check(block, processed)
+	block, processed = env.processEvents(t, time.Second,
 		types.Transactions{callTxWithGas(t, env.testEnv, env.looper, maxGasLimit)},
 		types.Transactions{dynamicFeeCallTx(t, env.testEnv, env.blockReader)})
 	require.Equal(t, 1, block.BaseFee.Cmp(env.store.GetRules().Economy.MinGasPrice), "raised base fee")
-	requireSameTraces(t, env.testEnv, block, processed)
+	check(block, processed)
 }
 
 // oldStakeReads makes the stake reads of release v2.0.0-rc.1, see
@@ -538,19 +614,52 @@ func oldStakeReads(evm *vm.EVM, payback, sender common.Address) {
 	_, _ = read(payback, selector("totalStake()"))
 }
 
-// Release v2.0.0-rc.1 read the total stake before every transaction, and always
-// used the minimum gas price as the base fee.
-func TestTraceReplayOfOldRelease(t *testing.T) {
+func TestCloseToUpgrade(t *testing.T) {
+	env := newReplayEnv(t)
+	before := env.store.GetRules().Upgrades
+	before.Elemont = false
+	after := before
+	after.Elemont = true
+	setUpgrades(env.testEnv, opera.UpgradeHeight{Upgrades: before, Height: 1}, opera.UpgradeHeight{Upgrades: after, Height: 20000}, opera.UpgradeHeight{Upgrades: after, Height: 40000})
+	elemont := func(before, after opera.Upgrades) bool { return !before.Elemont && after.Elemont }
+	for n, want := range map[idx.Block]bool{
+		1: false, 20000 - upgradeDistance: false, 20001 - upgradeDistance: true, 20000: true,
+		19999 + upgradeDistance: true, 20000 + upgradeDistance: false, 40000: false,
+	} {
+		require.Equal(t, want, env.EthAPI.closeToUpgrade(n, elemont), "block %d", n)
+	}
+	require.True(t, env.EthAPI.closeToUpgrade(40000, func(_, _ opera.Upgrades) bool { return true }))
+	setUpgrades(env.testEnv)
+	require.False(t, env.EthAPI.closeToUpgrade(1, elemont))
+}
+
+// Release v2.0.0-rc.1 read the total stake before every transaction. It and the
+// first releases with Elemont always used the minimum gas price as the base fee.
+func TestTraceReplayOfOldReleases(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		elemont bool
+		replays int // of a block close to an upgrade
+	}{{"v2.0.0-rc.1", false, 1}, {"before v2.0.10-elemont", true, 2}} {
+		t.Run(test.name, func(t *testing.T) { testTraceReplayOfOldRelease(t, test.elemont, test.replays) })
+	}
+}
+
+func testTraceReplayOfOldRelease(t *testing.T, elemont bool, wantReplays int) {
 	env := newReplayEnv(t)
 	env.changeRules(func(rules *opera.Rules) {
-		rules.Upgrades.Elemont = false
+		rules.Upgrades.Elemont = elemont
 		rules.Blocks.MaxBlockGas = 8000000
 	})
-	block, _ := env.processEvents(t,
+	block, _ := env.processEvents(t, time.Second,
 		types.Transactions{callTxWithGas(t, env.testEnv, env.looper, maxGasLimit)},
 		types.Transactions{callTx(t, env.testEnv, env.stakeReader), callTx(t, env.testEnv, env.stakeReader), dynamicFeeCallTx(t, env.testEnv, env.blockReader)})
 	require.Len(t, block.Transactions, 3)
 	number, rules := idx.Block(block.NumberU64()), env.store.GetRules()
+	readStakes := env.paybackCache.BlockStakeReads(rules)
+	if !elemont {
+		readStakes = func(sender common.Address, evm *vm.EVM) { oldStakeReads(evm, rules.Economy.QuotaCacheAddress, sender) }
+	}
 
 	// process the block again as the old release did
 	statedb, err := env.store.evm.StateDB(env.store.GetBlock(number - 1).Root)
@@ -565,7 +674,7 @@ func TestTraceReplayOfOldRelease(t *testing.T) {
 		require.NoError(t, err)
 		statedb.Prepare(tx.Hash(), i)
 		evm := vm.NewEVM(evmcore.NewEVMBlockContext(header, env.EthAPI.state, nil), evmcore.NewEVMTxContext(msg), statedb, config, opera.DefaultVMConfig)
-		oldStakeReads(evm, rules.Economy.QuotaCacheAddress, msg.From())
+		readStakes(msg.From(), evm)
 		result, err := evmcore.ApplyMessage(evm, msg, new(evmcore.GasPool).AddGas(math.MaxUint64), big.NewInt(1000))
 		require.NoError(t, err)
 		require.NoError(t, result.Err)
@@ -576,7 +685,9 @@ func TestTraceReplayOfOldRelease(t *testing.T) {
 			FeeRefund: result.FeeRefund, TxHash: tx.Hash(), BlockHash: block.Hash, BlockNumber: block.Number, TransactionIndex: uint(i),
 		}
 	}
-	require.Equal(t, receipts[0].GasUsed, receipts[1].GasUsed)
+	require.Equal(t, !elemont, receipts[0].GasUsed == receipts[1].GasUsed)
+	upgrade := opera.UpgradeHeight{Upgrades: rules.Upgrades, Height: number}
+	setUpgrades(env.testEnv, opera.UpgradeHeight{Upgrades: rules.Upgrades}, upgrade)
 	requireNoTraces(t, env.testEnv, &replayBackend{
 		EthAPIBackend:  env.EthAPI,
 		changeReceipts: func(stored types.Receipts) { copy(stored, receipts) },
@@ -589,8 +700,11 @@ func TestTraceReplayOfOldRelease(t *testing.T) {
 	env.forgetBlock(block)
 
 	env.store.txtraceStore = newTraceStore()
-	traces, err := ethapi.NewPublicTxTraceAPI(env.EthAPI).Block(context.Background(), numberOf(block))
+	backend, replays := countReplays(env.testEnv)
+	api := ethapi.NewPublicTxTraceAPI(backend)
+	traces, err := api.Block(context.Background(), numberOf(block))
 	require.NoError(t, err)
+	require.Equal(t, wantReplays, *replays)
 	last := (*traces)[len(*traces)-1]
 	price := new(big.Int).Mul(rules.Economy.MinGasPrice, common.Big2) // the base fee and the tip
 	require.Equal(t, common.BigToHash(new(big.Int).SetUint64(math.MaxUint64)).Hex()+
@@ -599,6 +713,15 @@ func TestTraceReplayOfOldRelease(t *testing.T) {
 		if len(trace.TraceAddress) == 0 {
 			require.EqualValues(t, receipts[trace.TransactionPosition].GasUsed, trace.Result.GasUsed)
 		}
+	}
+
+	// far from an upgrade, there is only one replay
+	if upgrade.Height = number + upgradeDistance; wantReplays == 2 {
+		setUpgrades(env.testEnv, opera.UpgradeHeight{Upgrades: rules.Upgrades}, upgrade)
+		env.store.txtraceStore, *replays = newTraceStore(), 0
+		_, err = api.Block(context.Background(), numberOf(block))
+		require.ErrorContains(t, err, "state mismatch")
+		require.Equal(t, 1, *replays)
 	}
 }
 

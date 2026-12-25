@@ -18,6 +18,11 @@ import (
 	"github.com/Fantom-foundation/go-opera/opera/contracts/evmwriter"
 )
 
+// upgradeDistance is how many blocks before or after a recorded upgrade nodes may
+// have run another release than the rules of a block suggest. On mainnet, that is
+// about three epochs.
+const upgradeDistance = 5000
+
 // BlockReplay returns what a replay of the block needs to run its transactions
 // as OperaEVMProcessor did.
 func (b *EthAPIBackend) BlockReplay(evmBlock *evmcore.EvmBlock) (*ethapi.BlockReplay, error) {
@@ -111,11 +116,14 @@ func (b *EthAPIBackend) replayTxs(evmBlock *evmcore.EvmBlock, block *inter.Block
 	return res, nil
 }
 
-// replayConditions returns how releases processed a block with these rules.
+// replayConditions returns how the release that most likely processed the block
+// did it, and close to a recorded upgrade how another release did, if that
+// differs. So only few blocks can need a second replay.
+//
 // v2.0.0-rc.1 used the minimum gas price as the base fee and other stake reads.
 // Releases with the Elemont upgrade have the current stake reads, and since
-// v2.0.10-elemont the base fee depends on the block before. They also processed
-// blocks before the upgrade, so its flag only tells which way is more likely.
+// v2.0.10-elemont the base fee depends on the block before. Nodes ran them before
+// the upgrade became active.
 func (b *EthAPIBackend) replayConditions(evmBlock *evmcore.EvmBlock, rules opera.Rules) []ethapi.ReplayConditions {
 	conditions := func(baseFee *big.Int, reads func(opera.Rules) func(common.Address, *vm.EVM)) ethapi.ReplayConditions {
 		header := evmBlock.Header()
@@ -126,23 +134,36 @@ func (b *EthAPIBackend) replayConditions(evmBlock *evmcore.EvmBlock, rules opera
 			NewStakeReads: func() func(common.Address, *vm.EVM) { return reads(rules) },
 		}
 	}
-	current, old := b.svc.paybackCache.BlockStakeReads, b.svc.paybackCache.OldBlockStakeReads
-	minFee := evmcore.BaseFeeFloorFor(rules)
-	computed := b.processingBaseFee(evmBlock, rules)
-	differ := minFee != nil && minFee.Cmp(computed) != 0
+	minFee, computed := evmcore.BaseFeeFloorFor(rules), b.processingBaseFee(evmBlock, rules)
+	otherFee := minFee != nil && minFee.Cmp(computed) != 0
 
+	n := idx.Block(evmBlock.NumberU64())
 	if rules.Upgrades.Elemont {
-		res := []ethapi.ReplayConditions{conditions(computed, current)}
-		if differ {
-			res = append(res, conditions(minFee, current))
+		res := []ethapi.ReplayConditions{conditions(computed, b.svc.paybackCache.BlockStakeReads)}
+		if otherFee && b.closeToUpgrade(n, func(_, _ opera.Upgrades) bool { return true }) {
+			res = append(res, conditions(minFee, b.svc.paybackCache.BlockStakeReads))
 		}
 		return res
 	}
-	res := []ethapi.ReplayConditions{conditions(minFee, old), conditions(minFee, current)}
-	if differ {
-		res = append(res, conditions(computed, current))
+	res := []ethapi.ReplayConditions{conditions(minFee, b.svc.paybackCache.OldBlockStakeReads)}
+	if (otherFee || rules.Upgrades.Podgorica) &&
+		b.closeToUpgrade(n, func(before, after opera.Upgrades) bool { return !before.Elemont && after.Elemont }) {
+		res = append(res, conditions(computed, b.svc.paybackCache.BlockStakeReads))
 	}
 	return res
+}
+
+// closeToUpgrade returns whether the block is close to a recorded upgrade that
+// matches.
+func (b *EthAPIBackend) closeToUpgrade(n idx.Block, match func(before, after opera.Upgrades) bool) bool {
+	heights := b.svc.store.GetUpgradeHeights()
+	for i := 1; i < len(heights); i++ { // the first ones are the rules of the genesis
+		h := heights[i].Height
+		if n < h+upgradeDistance && h < n+upgradeDistance && match(heights[i-1].Upgrades, heights[i].Upgrades) {
+			return true
+		}
+	}
+	return false
 }
 
 // processingBaseFee returns the base fee that OperaEVMProcessor computes for the
