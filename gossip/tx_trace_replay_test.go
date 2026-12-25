@@ -3,26 +3,38 @@ package gossip
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"math"
 	"math/big"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/Fantom-foundation/lachesis-base/hash"
+	"github.com/Fantom-foundation/lachesis-base/inter/idx"
+	"github.com/Fantom-foundation/lachesis-base/kvdb"
 	"github.com/Fantom-foundation/lachesis-base/kvdb/memorydb"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/core/vm"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/stretchr/testify/require"
 
 	"github.com/Fantom-foundation/go-opera/ethapi"
+	"github.com/Fantom-foundation/go-opera/eventcheck/basiccheck"
 	"github.com/Fantom-foundation/go-opera/evmcore"
 	"github.com/Fantom-foundation/go-opera/gossip/contract/sfc100"
 	"github.com/Fantom-foundation/go-opera/gossip/txtrace"
 	"github.com/Fantom-foundation/go-opera/inter"
 	"github.com/Fantom-foundation/go-opera/logger"
+	"github.com/Fantom-foundation/go-opera/opera"
 	"github.com/Fantom-foundation/go-opera/opera/contracts/sfc"
 	optrace "github.com/Fantom-foundation/go-opera/txtrace"
 	"github.com/Fantom-foundation/go-opera/utils"
+	"github.com/Fantom-foundation/go-opera/utils/signers/gsignercache"
 	"github.com/Fantom-foundation/go-opera/utils/signers/internaltx"
 )
 
@@ -30,8 +42,23 @@ func newTraceStore() *txtrace.Store { return txtrace.NewStore(memorydb.New()) }
 
 // callTx calls a contract from the first validator's account, without data.
 func callTx(t *testing.T, env *testEnv, contract common.Address) *types.Transaction {
+	return callTxWithGas(t, env, contract, 100000)
+}
+
+func callTxWithGas(t *testing.T, env *testEnv, contract common.Address, gas uint64) *types.Transaction {
 	opts := env.Pay(1)
-	tx, err := opts.Signer(opts.From, types.NewTransaction(opts.Nonce.Uint64(), contract, common.Big0, 100000, opts.GasPrice, nil))
+	tx, err := opts.Signer(opts.From, types.NewTransaction(opts.Nonce.Uint64(), contract, common.Big0, gas, opts.GasPrice, nil))
+	require.NoError(t, err)
+	return tx
+}
+
+// dynamicFeeCallTx is a type-2 transaction that pays the base fee and a tip.
+func dynamicFeeCallTx(t *testing.T, env *testEnv, contract common.Address) *types.Transaction {
+	opts := env.Pay(1)
+	tx, err := types.SignNewTx(env.privateKey(1), env.EthAPI.signer, &types.DynamicFeeTx{
+		ChainID: env.store.GetEvmChainConfig().ChainID, Nonce: opts.Nonce.Uint64(), To: &contract, Gas: 100000,
+		GasTipCap: opts.GasPrice, GasFeeCap: new(big.Int).Mul(opts.GasPrice, big.NewInt(10)), Value: new(big.Int),
+	})
 	require.NoError(t, err)
 	return tx
 }
@@ -47,54 +74,53 @@ func delegateTx(t *testing.T, env *testEnv) *types.Transaction {
 	return tx
 }
 
-func tracesOf(traces []optrace.ActionTrace, tx *types.Transaction) (res []optrace.ActionTrace) {
-	for _, trace := range traces {
-		if trace.TransactionHash == tx.Hash() {
-			res = append(res, trace)
-		}
-	}
-	return res
-}
-
-func outputOf(trace optrace.ActionTrace) string {
-	if trace.Result == nil || trace.Result.Output == nil {
-		return ""
-	}
-	return trace.Result.Output.String()
-}
-
-// replayBackend gives access to the state of the last replay. If changed is
-// not negative, it returns the opposite status for that receipt.
+// replayBackend changes what a replay compares its results with.
 type replayBackend struct {
 	*EthAPIBackend
-	changed int
-	state   *state.StateDB
+	changeReceipts func(types.Receipts)
+	changeBlock    func(*evmcore.EvmBlock)
+	onState        func()
 }
 
 func (b *replayBackend) StateAndHeaderByNumberOrHash(ctx context.Context, number rpc.BlockNumberOrHash) (*state.StateDB, *evmcore.EvmHeader, error) {
-	statedb, header, err := b.EthAPIBackend.StateAndHeaderByNumberOrHash(ctx, number)
-	b.state = statedb
-	return statedb, header, err
+	if b.onState != nil {
+		b.onState()
+	}
+	return b.EthAPIBackend.StateAndHeaderByNumberOrHash(ctx, number)
 }
 
 func (b *replayBackend) GetReceiptsByNumber(ctx context.Context, number rpc.BlockNumber) (types.Receipts, error) {
 	receipts, err := b.EthAPIBackend.GetReceiptsByNumber(ctx, number)
-	if err != nil || b.changed < 0 {
+	if err != nil || b.changeReceipts == nil {
 		return receipts, err
 	}
-	receipts = append(types.Receipts{}, receipts...)
-	receipt := *receipts[b.changed]
-	receipt.Status = 1 - receipt.Status
-	receipts[b.changed] = &receipt
-	return receipts, nil
+	copies := make(types.Receipts, len(receipts))
+	for i, receipt := range receipts {
+		copied := *receipt
+		copies[i] = &copied
+	}
+	b.changeReceipts(copies)
+	return copies, nil
 }
 
-// replayEnv is a network whose fees are refunded, with a contract that returns
-// the balance of its caller, one that always reverts and one that reads the
-// total stake of the SFC contract.
+func (b *replayBackend) BlockByNumber(ctx context.Context, number rpc.BlockNumber) (*evmcore.EvmBlock, error) {
+	block, err := b.EthAPIBackend.BlockByNumber(ctx, number)
+	if err != nil || b.changeBlock == nil {
+		return block, err
+	}
+	copied := *block
+	b.changeBlock(&copied)
+	return &copied, nil
+}
+
+// replayEnv is a network whose fees are refunded, with some contracts.
 type replayEnv struct {
 	*testEnv
-	reader, reverter, stakeReader common.Address
+	reader      common.Address // returns the balance of its caller
+	reverter    common.Address // always reverts
+	stakeReader common.Address // reads the total stake of the SFC contract
+	blockReader common.Address // returns the gas limit, the base fee and the gas price
+	looper      common.Address // uses all gas
 }
 
 func newReplayEnv(t *testing.T) *replayEnv {
@@ -102,44 +128,61 @@ func newReplayEnv(t *testing.T) *replayEnv {
 	env := &replayEnv{testEnv: newTestEnv(2, 1)}
 	t.Cleanup(env.Close)
 
-	var contracts [4]common.Address
-	for i, code := range []string{
-		"0x6c600160541b60005260206000f3600052600d6013f3", // returns 2**84
-		"0x69333160005260206000f3600052600a6016f3",       // returns the caller's balance
-		"0x6460006000fd6000526005601bf3",                 // reverts
-		// calls totalStake() of the SFC contract
-		"0x602880600b6000396000f3" + "638b0e9f3f600052600060006004601c73" + sfc.ContractAddress.Hex()[2:] + "5afa00",
+	var payback common.Address
+	for _, contract := range []struct {
+		address *common.Address
+		code    string
+	}{
+		{&payback, "0x6c600160541b60005260206000f3600052600d6013f3"}, // returns 2**84
+		{&env.reader, "0x69333160005260206000f3600052600a6016f3"},
+		{&env.reverter, "0x6460006000fd6000526005601bf3"},
+		{&env.stakeReader, "0x602880600b6000396000f3" + "638b0e9f3f600052600060006004601c73" + sfc.ContractAddress.Hex()[2:] + "5afa00"},
+		{&env.blockReader, "0x601180600b6000396000f3" + "45600052486020523a60405260606000f3"},
+		{&env.looper, "0x600480600b6000396000f3" + "5b600056"},
 	} {
-		receipts, err := env.ApplyTxs(time.Second, env.Contract(1, common.Big0, code))
+		receipts, err := env.ApplyTxs(time.Second, env.Contract(1, common.Big0, contract.code))
 		require.NoError(t, err)
 		require.Equal(t, types.ReceiptStatusSuccessful, receipts[0].Status)
-		contracts[i] = receipts[0].ContractAddress
+		*contract.address = receipts[0].ContractAddress
 	}
-	env.reader, env.reverter, env.stakeReader = contracts[1], contracts[2], contracts[3]
 
 	// read the payback stakes from the first contract, so that fees are refunded
-	bs, es := env.store.GetBlockState(), env.store.GetEpochState()
-	es.Rules.Economy.QuotaCacheAddress = contracts[0]
-	env.store.SetBlockEpochState(bs, es)
-	prev := es.Copy()
-	prev.EpochStart = prev.PrevEpochStart + inter.Timestamp(1000*time.Second)
-	env.store.SetHistoryBlockEpochState(es.Epoch-1, bs, prev)
+	env.changeRules(func(rules *opera.Rules) { rules.Economy.QuotaCacheAddress = payback })
+	// and record an epoch before the first one, which lasted 1000 seconds
+	bs, es := env.store.GetHistoryBlockEpochState(env.store.GetEpoch())
+	require.NotNil(t, es)
+	es.Epoch--
+	es.EpochStart = es.PrevEpochStart + inter.Timestamp(1000*time.Second)
+	env.store.SetHistoryBlockEpochState(es.Epoch, *bs, *es)
 	return env
+}
+
+// changeRules changes the rules of the current epoch.
+func (env *replayEnv) changeRules(change func(*opera.Rules)) {
+	bs, es := env.store.GetBlockState(), env.store.GetEpochState()
+	change(&es.Rules)
+	env.store.SetBlockEpochState(bs, es)
+	first, started := env.store.GetHistoryBlockEpochState(es.Epoch)
+	change(&started.Rules)
+	env.store.SetHistoryBlockEpochState(es.Epoch, *first, *started)
+}
+
+// emitEmpty emits events without transactions, so that all earlier ones are
+// confirmed.
+func (env *replayEnv) emitEmpty(t *testing.T) {
+	events := 0
+	require.NoError(t, env.EmitUntil(func() bool { events++; return events > 4 }))
 }
 
 // processBlock applies the transactions in one block, and returns the traces
 // that the node saved while it processed the block.
 func (env *replayEnv) processBlock(t *testing.T, spent time.Duration, txs ...*types.Transaction) (*evmcore.EvmBlock, *txtrace.Store) {
 	env.store.txtraceStore = newTraceStore()
-	// the next event only takes transactions of a sender whose earlier ones are
-	// confirmed, and its time decides whether its block seals the epoch
-	events := 0
-	require.NoError(t, env.EmitUntil(func() bool { events++; return events > 4 }))
+	env.emitEmpty(t)
 	receipts, err := env.ApplyTxs(spent, txs...)
 	require.NoError(t, err)
 	require.Len(t, receipts, len(txs))
-	block, err := env.EthAPI.BlockByNumber(context.Background(), rpc.BlockNumber(receipts[0].BlockNumber.Int64()))
-	require.NoError(t, err)
+	block := env.block(t, idx.Block(receipts[0].BlockNumber.Uint64()))
 
 	external := 0
 	for _, tx := range block.Transactions {
@@ -151,162 +194,547 @@ func (env *replayEnv) processBlock(t *testing.T, spent time.Duration, txs ...*ty
 	return block, env.store.txtraceStore
 }
 
+// processEvents puts the transactions of each list in an event of its own, one
+// after the other. It returns the block with the last transaction.
+func (env *replayEnv) processEvents(t *testing.T, events ...types.Transactions) (*evmcore.EvmBlock, *txtrace.Store) {
+	env.store.txtraceStore = newTraceStore()
+	env.emitEmpty(t)
+	first, from := idx.Event(0), env.store.GetLatestBlockIndex()
+	env.callback.buildEvent = func(e *inter.MutableEventPayload) {
+		if first == 0 {
+			first = e.Seq()
+		}
+		if i := int(e.Seq() - first); i < len(events) {
+			e.SetTxs(events[i])
+		}
+	}
+	defer func() { env.callback.buildEvent = nil }()
+
+	list := events[len(events)-1]
+	last := list[len(list)-1].Hash()
+	var res *evmcore.EvmBlock
+	require.NoError(t, env.EmitUntil(func() bool {
+		for ; res == nil && from <= env.store.GetLatestBlockIndex(); from++ {
+			block := env.block(t, from)
+			if n := len(block.Transactions); n != 0 && block.Transactions[n-1].Hash() == last {
+				res = block
+			}
+		}
+		return res != nil
+	}))
+	return res, env.store.txtraceStore
+}
+
+func (env *testEnv) block(t *testing.T, number idx.Block) *evmcore.EvmBlock {
+	block, err := env.EthAPI.BlockByNumber(context.Background(), rpc.BlockNumber(number))
+	require.NoError(t, err)
+	require.NotNil(t, block)
+	return block
+}
+
+// forgetBlock replaces the block that processing left in the cache with one as
+// it is read from the database.
+func (env *testEnv) forgetBlock(block *evmcore.EvmBlock) {
+	header := env.EthAPI.state.GetHeader(common.Hash{}, block.NumberU64())
+	env.store.evm.SetCachedEvmBlock(idx.Block(block.NumberU64()), evmcore.NewEvmBlock(header, block.Transactions))
+}
+
 func isSfcTx(tx *types.Transaction) bool { return tx.To() != nil && *tx.To() == sfc.ContractAddress }
 
-// Replays must give the same traces and the same state as block processing.
-// Only SFC transactions have a shorter trace.
+func numberOf(block *evmcore.EvmBlock) rpc.BlockNumberOrHash {
+	return rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(block.NumberU64()))
+}
+
+// requireSameTraces replays the block, and compares the returned and the saved
+// traces with those from block processing.
+func requireSameTraces(t *testing.T, env *testEnv, block *evmcore.EvmBlock, processed *txtrace.Store) {
+	ctx := context.Background()
+	api := ethapi.NewPublicTxTraceAPI(env.EthAPI)
+	check := func(tx *types.Transaction, returned []optrace.ActionTrace) {
+		want, err := processed.GetTx(tx.Hash())
+		require.NoError(t, err)
+		require.NotEmpty(t, want)
+		got, err := env.store.txtraceStore.GetTx(tx.Hash())
+		require.NoError(t, err)
+		result, err := json.Marshal(returned)
+		require.NoError(t, err)
+		require.JSONEq(t, string(result), string(got), "saved and returned traces")
+		if isSfcTx(tx) { // these have a shorter trace
+			require.Len(t, returned, 1)
+			require.Equal(t, "sfc tx", returned[0].Error)
+			return
+		}
+		require.JSONEq(t, string(want), string(got))
+	}
+	for _, source := range []string{"cached block", "stored block"} {
+		if source == "stored block" {
+			env.forgetBlock(block)
+		}
+		env.store.txtraceStore = newTraceStore()
+		all, err := api.Block(ctx, numberOf(block))
+		require.NoError(t, err, source)
+		traces := make(map[common.Hash][]optrace.ActionTrace)
+		for _, trace := range *all {
+			traces[trace.TransactionHash] = append(traces[trace.TransactionHash], trace)
+		}
+		require.Len(t, traces, len(block.Transactions))
+		for _, tx := range block.Transactions {
+			check(tx, traces[tx.Hash()])
+		}
+		for _, tx := range block.Transactions {
+			env.store.txtraceStore = newTraceStore()
+			single, err := api.Transaction(ctx, tx.Hash())
+			require.NoError(t, err, source)
+			check(tx, *single)
+		}
+	}
+}
+
+// requireNoTraces checks that no replay of the block returns or saves a trace.
+func requireNoTraces(t *testing.T, env *testEnv, backend ethapi.Backend, block *evmcore.EvmBlock, message string) {
+	ctx, number := context.Background(), numberOf(block)
+	api := ethapi.NewPublicTxTraceAPI(backend)
+	calls := []func() (*[]optrace.ActionTrace, error){
+		func() (*[]optrace.ActionTrace, error) { return api.Block(ctx, number) },
+		func() (*[]optrace.ActionTrace, error) {
+			return api.Filter(ctx, ethapi.FilterArgs{FromBlock: &number, ToBlock: &number})
+		},
+		func() (*[]optrace.ActionTrace, error) {
+			return api.Filter(ctx, ethapi.FilterArgs{FromBlock: &number, ToBlock: &number, Count: 1})
+		},
+	}
+	for _, tx := range block.Transactions {
+		h := tx.Hash()
+		calls = append(calls,
+			func() (*[]optrace.ActionTrace, error) { return api.Transaction(ctx, h) },
+			func() (*[]optrace.ActionTrace, error) { return api.Get(ctx, h, nil) })
+	}
+	for i, call := range calls {
+		db := memorydb.New()
+		env.store.txtraceStore = txtrace.NewStore(db)
+		traces, err := call()
+		require.ErrorContains(t, err, message, "call %d", i)
+		require.Nil(t, traces)
+		it := db.NewIterator(nil, nil)
+		require.False(t, it.Next(), "call %d saved a trace", i)
+		it.Release()
+	}
+}
+
+// Replays must give the same traces as block processing.
 func TestTraceReplaysMatchBlockProcessing(t *testing.T) {
-	const totalStakeCase = "calls that read the total stake"
 	for _, test := range []struct {
-		name     string
-		spent    time.Duration
-		internal bool
-		txs      func(t *testing.T, env *replayEnv) []*types.Transaction
+		name  string
+		spent time.Duration
+		txs   func(t *testing.T, env *replayEnv) []*types.Transaction
+		check func(t *testing.T, block *evmcore.EvmBlock, receipts types.Receipts)
 	}{
-		{"normal block", time.Second, false, func(t *testing.T, env *replayEnv) []*types.Transaction {
+		{"calls", time.Second, func(t *testing.T, env *replayEnv) []*types.Transaction {
 			return []*types.Transaction{
-				env.Transfer(1, 2, common.Big1), callTx(t, env.testEnv, env.reverter), callTx(t, env.testEnv, env.reader),
+				env.Transfer(1, 2, common.Big1), callTx(t, env.testEnv, env.reverter), callTx(t, env.testEnv, env.reader), callTx(t, env.testEnv, env.looper),
+			}
+		}, func(t *testing.T, block *evmcore.EvmBlock, receipts types.Receipts) {
+			for i, status := range []uint64{1, 0, 1, 0} {
+				require.Equal(t, status, receipts[i].Status)
+				require.Positive(t, receipts[i].FeeRefund.Sign())
 			}
 		}},
-		{"SFC transactions", time.Second, false, func(t *testing.T, env *replayEnv) []*types.Transaction {
+		{"SFC transactions", time.Second, func(t *testing.T, env *replayEnv) []*types.Transaction {
 			return []*types.Transaction{
-				delegateTx(t, env.testEnv), delegateTx(t, env.testEnv), env.Transfer(1, 2, common.Big1), callTx(t, env.testEnv, env.reader),
+				delegateTx(t, env.testEnv), callTx(t, env.testEnv, env.reader), delegateTx(t, env.testEnv),
 			}
+		}, nil},
+		{"calls that read the total stake", time.Second, func(t *testing.T, env *replayEnv) []*types.Transaction {
+			return []*types.Transaction{callTx(t, env.testEnv, env.stakeReader), callTx(t, env.testEnv, env.stakeReader)}
+		}, func(t *testing.T, block *evmcore.EvmBlock, receipts types.Receipts) {
+			// block processing reads it only before the first transaction, which
+			// makes only that call cheaper
+			require.Less(t, receipts[0].GasUsed, receipts[1].GasUsed)
 		}},
-		{totalStakeCase, time.Second, false, func(t *testing.T, env *replayEnv) []*types.Transaction {
+		{"block context", time.Second, func(t *testing.T, env *replayEnv) []*types.Transaction {
+			return []*types.Transaction{callTx(t, env.testEnv, env.blockReader)}
+		}, nil},
+		{"value above the balance", time.Second, func(t *testing.T, env *replayEnv) []*types.Transaction {
 			return []*types.Transaction{
-				callTx(t, env.testEnv, env.stakeReader), callTx(t, env.testEnv, env.stakeReader),
+				env.Transfer(1, 2, new(big.Int).Lsh(common.Big1, 200)), callTx(t, env.testEnv, env.reader),
 			}
+		}, func(t *testing.T, block *evmcore.EvmBlock, receipts types.Receipts) {
+			require.Equal(t, types.ReceiptStatusFailed, receipts[0].Status)
 		}},
-		{"epoch-sealing block", nextEpoch, true, func(t *testing.T, env *replayEnv) []*types.Transaction {
-			return []*types.Transaction{
-				env.Transfer(1, 2, common.Big1), callTx(t, env.testEnv, env.reader),
-			}
+		{"contract creation", time.Second, func(t *testing.T, env *replayEnv) []*types.Transaction {
+			return []*types.Transaction{env.Contract(1, common.Big0, "0x6460006000fd6000526005601bf3")}
+		}, func(t *testing.T, block *evmcore.EvmBlock, receipts types.Receipts) {
+			require.NotZero(t, receipts[0].ContractAddress)
+		}},
+		{"failed contract creation", time.Second, func(t *testing.T, env *replayEnv) []*types.Transaction {
+			return []*types.Transaction{env.Contract(1, common.Big0, "0x60006000fd"), callTx(t, env.testEnv, env.reader)}
+		}, func(t *testing.T, block *evmcore.EvmBlock, receipts types.Receipts) {
+			require.Equal(t, types.ReceiptStatusFailed, receipts[0].Status)
+		}},
+		{"epoch-sealing block", nextEpoch, func(t *testing.T, env *replayEnv) []*types.Transaction {
+			return []*types.Transaction{env.Transfer(1, 2, common.Big1), callTx(t, env.testEnv, env.reader)}
+		}, func(t *testing.T, block *evmcore.EvmBlock, _ types.Receipts) {
+			require.True(t, internaltx.IsInternal(block.Transactions[0]))
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			require := require.New(t)
-			ctx := context.Background()
 			env := newReplayEnv(t)
 			block, processed := env.processBlock(t, test.spent, test.txs(t, env)...)
-			number := rpc.BlockNumber(block.Number.Int64())
-			receipts, err := env.EthAPI.GetReceiptsByNumber(ctx, number)
-			require.NoError(err)
-			require.Equal(test.internal, internaltx.IsInternal(block.Transactions[0]))
-			if test.name == totalStakeCase {
-				// block processing reads it only before the first transaction,
-				// which makes only that call cheaper
-				require.Less(receipts[0].GasUsed, receipts[1].GasUsed)
+			if test.check != nil {
+				receipts, err := env.EthAPI.GetReceiptsByNumber(context.Background(), rpc.BlockNumber(block.NumberU64()))
+				require.NoError(t, err)
+				test.check(t, block, receipts)
 			}
-
-			parent, _, err := env.EthAPI.StateAndHeaderByNumberOrHash(ctx, rpc.BlockNumberOrHashWithNumber(number-1))
-			require.NoError(err)
-			sender := env.Address(1)
-			balance, nonce := parent.GetBalance(sender), parent.GetNonce(sender)
-
-			// all transactions of the block
-			backend := &replayBackend{EthAPIBackend: env.EthAPI, changed: -1}
-			api := ethapi.NewPublicTxTraceAPI(backend)
-			env.store.txtraceStore = newTraceStore()
-			replayed, err := api.Block(ctx, rpc.BlockNumberOrHashWithNumber(number))
-			require.NoError(err)
-			if !isSfcTx(block.Transactions[len(block.Transactions)-1]) {
-				require.Equal(block.Root, backend.state.IntermediateRoot(true), "state after the block")
-			}
-
-			for i, tx := range block.Transactions {
-				var want []optrace.ActionTrace
-				data, err := processed.GetTx(tx.Hash())
-				require.NoError(err)
-				require.NoError(json.Unmarshal(data, &want))
-
-				// the block up to this transaction
-				env.store.txtraceStore = newTraceStore()
-				single, err := api.Transaction(ctx, tx.Hash())
-				require.NoError(err)
-
-				for _, got := range [][]optrace.ActionTrace{tracesOf(*replayed, tx), *single} {
-					if isSfcTx(tx) {
-						require.Len(got, 1)
-						require.Equal("sfc tx", got[0].Error)
-						continue
-					}
-					require.Len(got, len(want))
-					for j := range got {
-						require.Equal(want[j].Error, got[j].Error)
-						require.Equal(outputOf(want[j]), outputOf(got[j]))
-					}
-					// a reverted transaction has no result
-					require.Equal(want[0].Result == nil, got[0].Result == nil)
-					if want[0].Result != nil {
-						require.Equal(want[0].Result.GasUsed, got[0].Result.GasUsed)
-					}
-				}
-
-				if internaltx.IsInternal(tx) {
-					continue
-				}
-				receipt := receipts[i]
-				require.NotNil(receipt.FeeRefund)
-				require.Positive(receipt.FeeRefund.Sign())
-				fee := new(big.Int).Mul(tx.GasPrice(), new(big.Int).SetUint64(receipt.GasUsed))
-				balance = new(big.Int).Sub(balance, fee.Sub(fee, receipt.FeeRefund))
-				if receipt.Status == types.ReceiptStatusSuccessful {
-					balance.Sub(balance, tx.Value())
-				}
-				nonce++
-				if !isSfcTx(tx) { // the last transaction is not run if it is one
-					require.Equal(balance.String(), backend.state.GetBalance(sender).String(), "balance after transaction %d", i)
-					require.Equal(nonce, backend.state.GetNonce(sender), "nonce after transaction %d", i)
-				}
-			}
+			requireSameTraces(t, env.testEnv, block, processed)
 		})
 	}
 }
 
-// A replay stops after a failed transaction.
-func TestTraceReplayStopsAfterFailedTransaction(t *testing.T) {
-	require := require.New(t)
-	ctx := context.Background()
+// The base fee rises after a block that used much gas. Only the header from
+// block processing has it.
+func TestTraceReplayWithRaisedBaseFee(t *testing.T) {
+	env := newReplayEnv(t)
+	env.changeRules(func(rules *opera.Rules) { rules.Blocks.MaxBlockGas = 8000000 })
+	block, processed := env.processEvents(t,
+		types.Transactions{callTxWithGas(t, env.testEnv, env.looper, maxGasLimit)},
+		types.Transactions{dynamicFeeCallTx(t, env.testEnv, env.blockReader), callTx(t, env.testEnv, env.reader)})
+	require.Len(t, block.Transactions, 2)
+	require.Equal(t, 1, block.BaseFee.Cmp(env.store.GetRules().Economy.MinGasPrice), "raised base fee")
+	requireSameTraces(t, env.testEnv, block, processed)
+}
+
+// Block processing reads the stakes before a transaction that it then skips.
+// If that includes the total stake, a later transaction doesn't read it.
+func TestTraceReplayWithSkippedTransactions(t *testing.T) {
+	env := newReplayEnv(t)
+	old := env.Transfer(1, 2, common.Big1)
+	env.processBlock(t, time.Second, old)
+	first, second := callTx(t, env.testEnv, env.stakeReader), callTx(t, env.testEnv, env.stakeReader)
+	block, processed := env.processEvents(t, types.Transactions{old, first, old, second})
+	require.Len(t, block.Transactions, 2)
+	stored := env.store.GetBlock(idx.Block(block.NumberU64()))
+	require.Equal(t, []uint32{0, 2}, stored.SkippedTxs)
+	receipts, err := env.EthAPI.GetReceiptsByNumber(context.Background(), rpc.BlockNumber(block.NumberU64()))
+	require.NoError(t, err)
+	require.Equal(t, receipts[0].GasUsed, receipts[1].GasUsed)
+	requireSameTraces(t, env.testEnv, block, processed)
+}
+
+// Internal transactions also deactivate validators that signed two different
+// events.
+func TestTraceReplayWithDeactivatedValidator(t *testing.T) {
+	logger.SetTestMode(t)
+	startEpoch := idx.Epoch(basiccheck.MaxLiableEpochs)
+	env := newTestEnv(startEpoch, 3)
+	defer env.Close()
+	_, err := env.ApplyTxs(nextEpoch, env.Transfer(1, 1, common.Big0))
+	require.NoError(t, err)
+
+	var proof inter.EventsDoublesign
+	for i := range proof.Pair {
+		locator := inter.EventLocator{Epoch: startEpoch, Seq: 1, Lamport: idx.Lamport(i + 1), Creator: 1}
+		sig, err := env.signer.Sign(env.pubkeys[0], locator.HashToSign().Bytes())
+		require.NoError(t, err)
+		proof.Pair[i].Locator = locator
+		copy(proof.Pair[i].Sig[:], sig)
+	}
+	env.store.txtraceStore = newTraceStore()
+	from := env.store.GetLatestBlockIndex() + 1
+	require.NoError(t, env.ApplyMPs(nextEpoch, inter.MisbehaviourProof{EventsDoublesign: &proof}))
+	require.False(t, env.store.GetValidators().Exists(1))
+
+	processed, most := env.store.txtraceStore, 0
+	for n := from; n <= env.store.GetLatestBlockIndex(); n++ {
+		block := env.block(t, n)
+		if count := len(block.Transactions); count != 0 {
+			most = max(most, count)
+			requireSameTraces(t, env, block, processed)
+		}
+	}
+	require.Equal(t, 3, most, "one transaction more than an epoch-sealing block has")
+}
+
+// A block that activates an upgrade can change contracts between two
+// transactions, which a replay can't repeat. Other upgrades start with the next
+// block.
+func TestTraceReplayOfUpgradeBlock(t *testing.T) {
+	env := newReplayEnv(t)
+	upgrade := func(change func(*opera.Upgrades)) (*evmcore.EvmBlock, *txtrace.Store) {
+		bs, es := env.store.GetBlockState(), env.store.GetEpochState()
+		rules := es.Rules.Copy()
+		change(&rules.Upgrades)
+		bs.DirtyRules = &rules
+		env.store.SetBlockEpochState(bs, es)
+		block, processed := env.processBlock(t, nextEpoch, env.Transfer(1, 2, common.Big1), delegateTx(t, env.testEnv))
+		require.Equal(t, rules.Upgrades, env.store.GetRules().Upgrades)
+		heights := env.store.GetUpgradeHeights()
+		require.EqualValues(t, block.NumberU64()+1, heights[len(heights)-1].Height)
+		return block, processed
+	}
+	block, processed := upgrade(func(u *opera.Upgrades) { u.ElemontPubkeyValidation = true })
+	requireSameTraces(t, env.testEnv, block, processed)
+
+	block, processed = upgrade(func(u *opera.Upgrades) { u.SfcV2Patch5 = true })
+	require.True(t, internaltx.IsInternal(block.Transactions[0]))
+	requireNoTraces(t, env.testEnv, env.EthAPI, block, "activated a contract upgrade")
+
+	// saved traces don't need a replay
+	env.store.txtraceStore = processed
+	traces, err := ethapi.NewPublicTxTraceAPI(env.EthAPI).Block(context.Background(), numberOf(block))
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, len(*traces), len(block.Transactions))
+
+	block, processed = env.processBlock(t, time.Second, env.Transfer(1, 2, common.Big1))
+	requireSameTraces(t, env.testEnv, block, processed)
+}
+
+// Without the rules of its epoch, a block can't be replayed.
+func TestTraceReplayWithoutEpochState(t *testing.T) {
+	env := newReplayEnv(t)
+	block, _ := env.processBlock(t, time.Second, env.Transfer(1, 2, common.Big1))
+	epoch := env.store.GetEpoch()
+	env.processBlock(t, nextEpoch, env.Transfer(1, 2, common.Big1))
+	require.Greater(t, env.store.GetEpoch(), epoch)
+	require.NoError(t, env.store.table.BlockEpochStateHistory.Delete(epoch.Bytes()))
+	env.store.cache.BlockEpochStateHistory.Remove(epoch)
+	requireNoTraces(t, env.testEnv, env.EthAPI, block, "rules of epoch")
+}
+
+// A newer release can process blocks before the Elemont upgrade is active.
+func TestTraceReplayBeforeElemont(t *testing.T) {
+	env := newReplayEnv(t)
+	env.changeRules(func(rules *opera.Rules) {
+		rules.Upgrades.Elemont = false
+		rules.Blocks.MaxBlockGas = 8000000
+	})
+	block, processed := env.processBlock(t, time.Second, callTx(t, env.testEnv, env.stakeReader), callTx(t, env.testEnv, env.stakeReader))
+	requireSameTraces(t, env.testEnv, block, processed)
+	block, processed = env.processEvents(t,
+		types.Transactions{callTxWithGas(t, env.testEnv, env.looper, maxGasLimit)},
+		types.Transactions{dynamicFeeCallTx(t, env.testEnv, env.blockReader)})
+	require.Equal(t, 1, block.BaseFee.Cmp(env.store.GetRules().Economy.MinGasPrice), "raised base fee")
+	requireSameTraces(t, env.testEnv, block, processed)
+}
+
+// oldStakeReads makes the stake reads of release v2.0.0-rc.1, see
+// GetAvailablePaybackByAddress in its payback/payback_cache.go.
+func oldStakeReads(evm *vm.EVM, payback, sender common.Address) {
+	read := func(contract common.Address, data []byte) (*big.Int, error) {
+		result, _, err := evm.StaticCall(vm.AccountRef(sender), contract, data, 21000)
+		return new(big.Int).SetBytes(result), err
+	}
+	selector := func(signature string) []byte { return crypto.Keccak256([]byte(signature))[:4] }
+	stake, _ := read(payback, append(selector("getStake(address)"), common.LeftPadBytes(sender.Bytes(), 32)...))
+	minStake, _ := read(payback, selector("minStake()"))
+	if stake.Cmp(minStake) < 0 {
+		return
+	}
+	if _, err := read(sfc.ContractAddress, selector("baseRewardPerSecond()")); err != nil {
+		return
+	}
+	if _, err := read(sfc.ContractAddress, selector("totalStake()")); err != nil {
+		return
+	}
+	_, _ = read(payback, selector("totalStake()"))
+}
+
+// Release v2.0.0-rc.1 read the total stake before every transaction, and always
+// used the minimum gas price as the base fee.
+func TestTraceReplayOfOldRelease(t *testing.T) {
+	env := newReplayEnv(t)
+	env.changeRules(func(rules *opera.Rules) {
+		rules.Upgrades.Elemont = false
+		rules.Blocks.MaxBlockGas = 8000000
+	})
+	block, _ := env.processEvents(t,
+		types.Transactions{callTxWithGas(t, env.testEnv, env.looper, maxGasLimit)},
+		types.Transactions{callTx(t, env.testEnv, env.stakeReader), callTx(t, env.testEnv, env.stakeReader), dynamicFeeCallTx(t, env.testEnv, env.blockReader)})
+	require.Len(t, block.Transactions, 3)
+	number, rules := idx.Block(block.NumberU64()), env.store.GetRules()
+
+	// process the block again as the old release did
+	statedb, err := env.store.evm.StateDB(env.store.GetBlock(number - 1).Root)
+	require.NoError(t, err)
+	header := block.Header()
+	header.GasLimit, header.BaseFee = math.MaxUint64, rules.Economy.MinGasPrice
+	config := env.store.GetEvmChainConfig()
+	signer := gsignercache.Wrap(types.MakeSigner(config, header.Number))
+	receipts, gasUsed := make(types.Receipts, len(block.Transactions)), uint64(0)
+	for i, tx := range block.Transactions {
+		msg, err := evmcore.TxAsMessage(tx, signer, header.BaseFee)
+		require.NoError(t, err)
+		statedb.Prepare(tx.Hash(), i)
+		evm := vm.NewEVM(evmcore.NewEVMBlockContext(header, env.EthAPI.state, nil), evmcore.NewEVMTxContext(msg), statedb, config, opera.DefaultVMConfig)
+		oldStakeReads(evm, rules.Economy.QuotaCacheAddress, msg.From())
+		result, err := evmcore.ApplyMessage(evm, msg, new(evmcore.GasPool).AddGas(math.MaxUint64), big.NewInt(1000))
+		require.NoError(t, err)
+		require.NoError(t, result.Err)
+		statedb.Finalise(true)
+		gasUsed += result.UsedGas
+		receipts[i] = &types.Receipt{
+			Type: tx.Type(), Status: types.ReceiptStatusSuccessful, CumulativeGasUsed: gasUsed, GasUsed: result.UsedGas,
+			FeeRefund: result.FeeRefund, TxHash: tx.Hash(), BlockHash: block.Hash, BlockNumber: block.Number, TransactionIndex: uint(i),
+		}
+	}
+	require.Equal(t, receipts[0].GasUsed, receipts[1].GasUsed)
+	requireNoTraces(t, env.testEnv, &replayBackend{
+		EthAPIBackend:  env.EthAPI,
+		changeReceipts: func(stored types.Receipts) { copy(stored, receipts) },
+	}, block, "state mismatch") // the state root is still that of the new release
+
+	stored := env.store.GetBlock(number)
+	stored.Root, stored.GasUsed = hash.Hash(statedb.IntermediateRoot(true)), gasUsed
+	env.store.SetBlock(number, stored)
+	env.store.evm.SetReceipts(number, receipts)
+	env.forgetBlock(block)
+
+	env.store.txtraceStore = newTraceStore()
+	traces, err := ethapi.NewPublicTxTraceAPI(env.EthAPI).Block(context.Background(), numberOf(block))
+	require.NoError(t, err)
+	last := (*traces)[len(*traces)-1]
+	price := new(big.Int).Mul(rules.Economy.MinGasPrice, common.Big2) // the base fee and the tip
+	require.Equal(t, common.BigToHash(new(big.Int).SetUint64(math.MaxUint64)).Hex()+
+		common.BigToHash(rules.Economy.MinGasPrice).Hex()[2:]+common.BigToHash(price).Hex()[2:], last.Result.Output.String())
+	for _, trace := range *traces {
+		if len(trace.TraceAddress) == 0 {
+			require.EqualValues(t, receipts[trace.TransactionPosition].GasUsed, trace.Result.GasUsed)
+		}
+	}
+}
+
+// A replay whose results differ from the block returns an error, and no trace of
+// the block is saved.
+func TestTraceReplayChecksBlock(t *testing.T) {
 	env := newReplayEnv(t)
 	block, _ := env.processBlock(t, time.Second,
 		env.Transfer(1, 2, common.Big1), delegateTx(t, env.testEnv),
 		callTx(t, env.testEnv, sfc.ContractAddress), callTx(t, env.testEnv, env.reverter), // both revert
-		env.Transfer(1, 2, common.Big1), env.Transfer(1, 2, common.Big1))
-	number := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(block.Number.Int64()))
-	receipts, err := env.EthAPI.GetReceiptsByNumber(ctx, rpc.BlockNumber(block.Number.Int64()))
-	require.NoError(err)
+		env.Transfer(1, 2, common.Big1), delegateTx(t, env.testEnv))
+	receipts, err := env.EthAPI.GetReceiptsByNumber(context.Background(), rpc.BlockNumber(block.NumberU64()))
+	require.NoError(t, err)
 	for i, status := range []uint64{1, 1, 0, 0, 1, 1} {
-		require.Equal(status, receipts[i].Status, "transaction %d", i)
+		require.Equal(t, status, receipts[i].Status, "transaction %d", i)
 	}
 
-	for failed, failedTx := range block.Transactions {
-		api := ethapi.NewPublicTxTraceAPI(&replayBackend{EthAPIBackend: env.EthAPI, changed: failed})
-		check := func(name string, err error) {
-			require.ErrorContains(err, "state mismatch", name)
-			for i, tx := range block.Transactions {
-				saved, err := env.store.txtraceStore.GetTx(tx.Hash())
-				require.NoError(err)
-				if i > failed || i == failed && !isSfcTx(tx) {
-					require.Empty(saved, "%s: transaction %d, failed %d", name, i, failed)
-				}
+	for name, change := range map[string]func(*types.Receipt){
+		"status":     func(r *types.Receipt) { r.Status = 1 - r.Status },
+		"gas":        func(r *types.Receipt) { r.GasUsed++ },
+		"refund":     func(r *types.Receipt) { r.FeeRefund = new(big.Int).Lsh(common.Big1, 100) },
+		"state root": func(r *types.Receipt) { r.FeeRefund = new(big.Int).Sub(r.FeeRefund, common.Big1) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			for i := range block.Transactions {
+				requireNoTraces(t, env.testEnv, &replayBackend{
+					EthAPIBackend:  env.EthAPI,
+					changeReceipts: func(receipts types.Receipts) { change(receipts[i]) },
+				}, block, "state mismatch")
 			}
-		}
-
-		env.store.txtraceStore = newTraceStore()
-		_, err := api.Block(ctx, number)
-		check("trace_block", err)
-
-		env.store.txtraceStore = newTraceStore()
-		_, err = api.Filter(ctx, ethapi.FilterArgs{FromBlock: &number, ToBlock: &number})
-		check("trace_filter", err)
-
-		if !isSfcTx(failedTx) {
-			env.store.txtraceStore = newTraceStore()
-			_, err = api.Transaction(ctx, failedTx.Hash())
-			check("trace_transaction", err)
-		}
+		})
 	}
+	t.Run("block", func(t *testing.T) {
+		requireNoTraces(t, env.testEnv, &replayBackend{
+			EthAPIBackend: env.EthAPI,
+			changeBlock:   func(block *evmcore.EvmBlock) { block.Root[0]++ },
+		}, block, "state mismatch")
+	})
+	t.Run("message", func(t *testing.T) {
+		api := ethapi.NewPublicTxTraceAPI(&replayBackend{
+			EthAPIBackend:  env.EthAPI,
+			changeReceipts: func(receipts types.Receipts) { receipts[4].GasUsed = 1 },
+		})
+		_, err := api.Block(context.Background(), numberOf(block))
+		require.EqualError(t, err, "cannot replay tx "+block.Transactions[4].Hash().Hex()+": state mismatch: 21000 gas used, the receipt has 1")
+	})
+	// without a change, the same block has traces
+	env.store.txtraceStore = newTraceStore()
+	_, err = ethapi.NewPublicTxTraceAPI(env.EthAPI).Block(context.Background(), numberOf(block))
+	require.NoError(t, err)
+}
+
+// A cancelled request stops the replay, and saves nothing.
+func TestTraceReplayStopsWhenCancelled(t *testing.T) {
+	env := newReplayEnv(t)
+	block, _ := env.processBlock(t, time.Second, delegateTx(t, env.testEnv), env.Transfer(1, 2, common.Big1))
+	ctx, cancel := context.WithCancel(context.Background())
+	db := memorydb.New()
+	env.store.txtraceStore = txtrace.NewStore(db)
+	api := ethapi.NewPublicTxTraceAPI(&replayBackend{EthAPIBackend: env.EthAPI, onState: cancel})
+	_, err := api.Block(ctx, numberOf(block))
+	require.ErrorIs(t, err, context.Canceled)
+	it := db.NewIterator(nil, nil)
+	defer it.Release()
+	require.False(t, it.Next())
+}
+
+// Replays of the same block at the same time give the same traces.
+func TestTraceReplaysAtTheSameTime(t *testing.T) {
+	env := newReplayEnv(t)
+	block, processed := env.processBlock(t, time.Second, callTx(t, env.testEnv, env.stakeReader), callTx(t, env.testEnv, env.reader))
+	env.forgetBlock(block)
+	env.store.txtraceStore = newTraceStore()
+	api := ethapi.NewPublicTxTraceAPI(env.EthAPI)
+	var wg sync.WaitGroup
+	results, errs := make([]*[]optrace.ActionTrace, 8), make([]error, 8)
+	for i := range results {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results[i], errs[i] = api.Block(context.Background(), numberOf(block))
+		}()
+	}
+	wg.Wait()
+	var want []optrace.ActionTrace
+	for _, tx := range block.Transactions {
+		data, err := processed.GetTx(tx.Hash())
+		require.NoError(t, err)
+		var traces []optrace.ActionTrace
+		require.NoError(t, json.Unmarshal(data, &traces))
+		want = append(want, traces...)
+	}
+	wantJSON, err := json.Marshal(want)
+	require.NoError(t, err)
+	for i := range results {
+		require.NoError(t, errs[i])
+		got, err := json.Marshal(results[i])
+		require.NoError(t, err)
+		require.JSONEq(t, string(wantJSON), string(got))
+	}
+}
+
+type failingTraceDB struct{ kvdb.Store }
+
+var errTraceDB = errors.New("read failed")
+
+func (failingTraceDB) Get([]byte) ([]byte, error) { return nil, errTraceDB }
+
+// A saved trace that can't be read isn't replaced.
+func TestTraceReplayKeepsUnreadableTraces(t *testing.T) {
+	env := newReplayEnv(t)
+	block, _ := env.processBlock(t, time.Second, env.Transfer(1, 2, common.Big1))
+	ctx, tx := context.Background(), block.Transactions[0].Hash()
+	api := ethapi.NewPublicTxTraceAPI(env.EthAPI)
+
+	db := memorydb.New()
+	require.NoError(t, db.Put(tx.Bytes(), []byte("damaged")))
+	for _, store := range []kvdb.Store{db, failingTraceDB{db}} {
+		env.store.txtraceStore = txtrace.NewStore(store)
+		_, err := api.Block(ctx, numberOf(block))
+		require.Error(t, err)
+		require.Equal(t, 1, strings.Count(err.Error(), tx.Hex()))
+		_, err = api.Transaction(ctx, tx)
+		require.Error(t, err)
+		saved, err := db.Get(tx.Bytes())
+		require.NoError(t, err)
+		require.Equal(t, "damaged", string(saved))
+	}
+	_, err := api.Block(ctx, numberOf(block))
+	require.ErrorIs(t, err, errTraceDB)
+
+	// without a database for traces, they are replayed and not saved
+	env.store.txtraceStore = nil
+	traces, err := api.Block(ctx, numberOf(block))
+	require.NoError(t, err)
+	require.Len(t, *traces, 1)
 }
 
 // A replay only traces the transactions without a saved trace.
