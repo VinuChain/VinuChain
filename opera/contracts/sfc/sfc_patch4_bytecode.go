@@ -26,7 +26,7 @@ import (
 // condition and its error string); comments do not affect bytecode.
 //
 // Validity of the compiled asset is enforced at opera binary startup via
-// EnforcePatch4StartupCheck (wired from cmd/opera/launcher/patch4_startup_check.go).
+// EnforcePatch4StartupCheck (wired from cmd/opera/launcher/startup_checks.go).
 // A build whose Patch4 bytes are still the scaffolding placeholder, all
 // zero, below the minimum SFC size, or byte-identical to Patch3 refuses to
 // start the node rather than crashing at on-chain re-flash time.
