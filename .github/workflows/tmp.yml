@@ -18,6 +18,7 @@ jobs:
       - run: go test -c -cover -o t.exe ./gossip
       - name: many runs at the same time
         run: |
+          set +e +o pipefail
           cd gossip
           for i in 1 2 3 4 5 6 7 8; do ../t.exe -test.count=200 -test.run 'TestTraceReplayKeepsSavedTraces' > ../o$i.txt 2>&1 & done; wait
           cd ..; cat o*.txt > all.txt
@@ -25,4 +26,4 @@ jobs:
           echo "== blocks at the end of the setup"; grep -a '^SETUP' all.txt | awk '{print $3}' | sort | uniq -c
           echo "== reasons"; grep -ao 'SEAL gas.*' all.txt | sort | uniq -c
           echo "== details"; grep -ao 'DETAIL.*' all.txt | sort | uniq -c | sort -rn | head -20
-          echo "== failures"; grep -ac '^--- FAIL' all.txt; grep -a -A3 'Error:' all.txt | grep -av 'Trace' | sort | uniq -c | head
+          echo "== failures"; grep -ac '^--- FAIL' all.txt; grep -a '^PASS\|^FAIL\|^panic' all.txt | sort | uniq -c; grep -a -A3 'Error:' all.txt | grep -av 'Trace' | sort | uniq -c | head
