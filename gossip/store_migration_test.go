@@ -40,9 +40,8 @@ func TestIsEmptyDBPropagatesIteratorError(t *testing.T) {
 	db := &errIterator{err: dbErr}
 
 	empty, err := isEmptyDB(db)
-	require.Error(t, err, "isEmptyDB must propagate iterator errors")
 	require.True(t, empty, "empty should be true when error occurs (no valid keys)")
-	require.ErrorIs(t, err, dbErr)
+	require.ErrorIs(t, err, dbErr, "isEmptyDB must propagate iterator errors")
 }
 
 // TestIsEmptyDBTrueForEmpty verifies that isEmptyDB returns true and no error

@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Fantom-foundation/go-opera/inter/iblockproc"
 	"github.com/Fantom-foundation/go-opera/opera"
 	"github.com/Fantom-foundation/lachesis-base/inter/idx"
 	"github.com/ethereum/go-ethereum/common"
@@ -24,9 +23,8 @@ type rpcStubStore struct {
 	rules opera.Rules
 }
 
-func (s *rpcStubStore) GetRules() opera.Rules                                 { return s.rules }
-func (s *rpcStubStore) GetCurrentEpoch() idx.Epoch                            { return s.epoch }
-func (s *rpcStubStore) GetHistoryEpochState(idx.Epoch) *iblockproc.EpochState { return nil }
+func (s *rpcStubStore) GetRules() opera.Rules      { return s.rules }
+func (s *rpcStubStore) GetCurrentEpoch() idx.Epoch { return s.epoch }
 
 // TestGetAvailablePaybackByAddressRPC_ZeroAddress ensures the RPC entrypoint
 // returns zero for the zero address without touching the EVM, mirroring the

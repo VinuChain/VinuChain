@@ -132,6 +132,8 @@ func (s *Service) switchEpochTo(newEpoch idx.Epoch) {
 	es := s.store.getEpochStore(newEpoch)
 	s.dagIndexer.Reset(s.store.GetValidators(), es.table.DagIndex, func(id hash.Event) dag.Event {
 		e := s.store.GetEvent(id)
+		// Return a plain nil: a nil *inter.Event inside a dag.Event is not == nil,
+		// so lachesis-base would treat the missing event as present and panic.
 		if e == nil {
 			return nil
 		}

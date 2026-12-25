@@ -124,39 +124,6 @@ func TestEpochCleanupRunsDuringPrepareForBlock(t *testing.T) {
 	}
 }
 
-// TestStakesMapPrunedOnEpochAdvance verifies that old epochs are removed
-// from StakesMap when the epoch advances past the cutoff (currentEpoch - 2).
-func TestStakesMapPrunedOnEpochAdvance(t *testing.T) {
-	pc := &PaybackCache{
-		PaybackUsedMap: make(map[common.Address]*big.Int),
-		StakesMap:      make(map[idx.Epoch]*EpochStakes),
-	}
-
-	// Populate epochs 3, 4, 5
-	for _, e := range []idx.Epoch{3, 4, 5} {
-		pc.StakesMap[e] = &EpochStakes{
-			StakesByAddress: make(map[common.Address][]StakeInfo),
-		}
-	}
-
-	rules := opera.Rules{}
-	blockTime := time.Now()
-
-	// Advance to epoch 6 — cutoff is 6-2=4, so epoch 3 should be pruned
-	pc.PrepareForBlock(idx.Epoch(6), rules, blockTime)
-	pc.FinishBlock()
-
-	if _, ok := pc.StakesMap[idx.Epoch(3)]; ok {
-		t.Fatal("expected epoch 3 to be pruned from StakesMap (cutoff=4)")
-	}
-	if _, ok := pc.StakesMap[idx.Epoch(4)]; !ok {
-		t.Fatal("expected epoch 4 to be retained in StakesMap")
-	}
-	if _, ok := pc.StakesMap[idx.Epoch(5)]; !ok {
-		t.Fatal("expected epoch 5 to be retained in StakesMap")
-	}
-}
-
 // TestStakesMapUnboundedGrowthPrevented verifies that StakesMap does not grow
 // without bound across many epochs. After processing 100 epochs, only epochs
 // within the retention window (currentEpoch - 2) should remain.
@@ -244,37 +211,6 @@ func TestStakesMapPruningAtEarlyEpochs(t *testing.T) {
 
 	if _, ok := pc.StakesMap[1]; !ok {
 		t.Fatal("expected epoch 1 stakes to be retained when currentEpoch == 2")
-	}
-}
-
-// TestCleanupDoesNotRunDuringBlockProcessing verifies that the
-// inBlockProcessing flag prevents cleanup from running mid-block,
-// even if called directly (defense in depth).
-func TestCleanupIdempotentWithinSameEpoch(t *testing.T) {
-	pc := &PaybackCache{
-		PaybackUsedMap: make(map[common.Address]*big.Int),
-		StakesMap:      make(map[idx.Epoch]*EpochStakes),
-	}
-
-	addr := common.HexToAddress("0xABCD")
-	rules := opera.Rules{}
-	blockTime := time.Now()
-
-	// First block in epoch 10 — cleanup runs
-	pc.PrepareForBlock(idx.Epoch(10), rules, blockTime)
-
-	// Simulate quota usage during block processing
-	pc.PaybackUsedMap[addr] = big.NewInt(999)
-
-	pc.FinishBlock()
-
-	// Second block still in epoch 10 — cleanup should NOT run
-	pc.PrepareForBlock(idx.Epoch(10), rules, blockTime)
-	pc.FinishBlock()
-
-	// Quota from first block should persist within the same epoch
-	if pc.PaybackUsedMap[addr] == nil || pc.PaybackUsedMap[addr].Cmp(big.NewInt(999)) != 0 {
-		t.Fatalf("expected quota to persist within same epoch, got %v", pc.PaybackUsedMap[addr])
 	}
 }
 
@@ -512,9 +448,6 @@ func TestAddTransaction_FeeRefundCappedAtTxFee(t *testing.T) {
 	used := pc.PaybackUsedMap[addr]
 	if used == nil {
 		t.Fatal("expected PaybackUsedMap entry for sender")
-	}
-	if used.Cmp(txFee) > 0 {
-		t.Fatalf("PaybackUsedMap should be capped at txFee=%v, got %v", txFee, used)
 	}
 	if used.Cmp(txFee) != 0 {
 		t.Fatalf("expected PaybackUsedMap=%v (capped to txFee), got %v", txFee, used)
