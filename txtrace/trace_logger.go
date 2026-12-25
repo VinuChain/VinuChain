@@ -379,9 +379,8 @@ func (tr *TraceStructLogger) ProcessTx() {
 	}
 }
 
-// SaveTrace persists the trace to the KV store and resets the logger.
-func (tr *TraceStructLogger) SaveTrace() {
-	defer tr.reset()
+// FinishTrace returns the traces of the transaction as SaveTrace saves them.
+func (tr *TraceStructLogger) FinishTrace() *[]ActionTrace {
 	if tr.rootTrace == nil {
 		tr.rootTrace = &CallTrace{}
 		tr.rootTrace.AddTrace(GetErrorTraceFromLogger(tr))
@@ -389,8 +388,15 @@ func (tr *TraceStructLogger) SaveTrace() {
 	if tr.feeRefund != nil && len(tr.rootTrace.Actions) > 0 {
 		tr.rootTrace.Actions[0].FeeRefund = (*hexutil.Big)(tr.feeRefund)
 	}
+	return &tr.rootTrace.Actions
+}
+
+// SaveTrace persists the trace to the KV store and resets the logger.
+func (tr *TraceStructLogger) SaveTrace() {
+	defer tr.reset()
+	traces := tr.FinishTrace()
 	if tr.store != nil {
-		tracesBytes, err := json.Marshal(tr.rootTrace.Actions)
+		tracesBytes, err := json.Marshal(*traces)
 		if err != nil {
 			log.Error("Failed to marshal tx trace", "txHash", tr.tx.String(), "err", err)
 			return
