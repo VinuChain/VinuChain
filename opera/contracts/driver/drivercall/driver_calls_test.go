@@ -17,9 +17,10 @@ func TestAllFunctions_CalldataStartsWithMethodSelector(t *testing.T) {
 	t.Run("SealEpochValidators", func(t *testing.T) {
 		method, ok := sAbi.Methods["sealEpochValidators"]
 		require.True(t, ok)
-		for _, validators := range [][]idx.ValidatorID{{}, {1}} {
+		for _, validators := range [][]idx.ValidatorID{{}, {1, 2, 3}} {
 			data := SealEpochValidators(validators)
 			require.Equal(t, method.ID, data[:4])
+			require.Greater(t, len(data), 4, "the arguments are missing")
 		}
 	})
 
@@ -34,6 +35,7 @@ func TestAllFunctions_CalldataStartsWithMethodSelector(t *testing.T) {
 		for _, m := range [][]ValidatorEpochMetric{{}, metrics} {
 			data := SealEpoch(m)
 			require.Equal(t, method.ID, data[:4])
+			require.Greater(t, len(data), 4, "the arguments are missing")
 		}
 	})
 
@@ -50,6 +52,7 @@ func TestAllFunctions_CalldataStartsWithMethodSelector(t *testing.T) {
 		method, ok := sAbi.Methods["setGenesisValidator"]
 		require.True(t, ok)
 		require.Equal(t, method.ID, data[:4])
+		require.Greater(t, len(data), 4, "the arguments are missing")
 	})
 
 	t.Run("SetGenesisDelegation", func(t *testing.T) {
@@ -65,6 +68,7 @@ func TestAllFunctions_CalldataStartsWithMethodSelector(t *testing.T) {
 		method, ok := sAbi.Methods["setGenesisDelegation"]
 		require.True(t, ok)
 		require.Equal(t, method.ID, data[:4])
+		require.Greater(t, len(data), 4, "the arguments are missing")
 	})
 
 	t.Run("DeactivateValidator", func(t *testing.T) {
@@ -72,5 +76,6 @@ func TestAllFunctions_CalldataStartsWithMethodSelector(t *testing.T) {
 		method, ok := sAbi.Methods["deactivateValidator"]
 		require.True(t, ok)
 		require.Equal(t, method.ID, data[:4])
+		require.Greater(t, len(data), 4, "the arguments are missing")
 	})
 }
