@@ -134,9 +134,6 @@ func TestTransitionDbAppliesSetCodeAuthorization(t *testing.T) {
 	if got := statedb.GetNonce(authority); got != 1 {
 		t.Fatalf("authority nonce = %d, want 1", got)
 	}
-	if got := statedb.GetCode(authority); len(got) == 0 {
-		t.Fatal("authority code not set")
-	}
 	delegated, ok := types.ParseDelegation(statedb.GetCode(authority))
 	if !ok {
 		t.Fatalf("authority code is not a delegation designator: %x", statedb.GetCode(authority))

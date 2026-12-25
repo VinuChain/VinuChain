@@ -396,6 +396,8 @@ func newService(config Config, store *Store, blockProc BlockProc, engine lachesi
 	es := svc.store.getEpochStore(svc.store.GetEpoch())
 	svc.dagIndexer.Reset(svc.store.GetValidators(), es.table.DagIndex, func(id hash.Event) dag.Event {
 		e := svc.store.GetEvent(id)
+		// Return a plain nil: a nil *inter.Event inside a dag.Event is not == nil,
+		// so lachesis-base would treat the missing event as present and panic.
 		if e == nil {
 			return nil
 		}

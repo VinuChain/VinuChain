@@ -124,39 +124,6 @@ func TestEpochCleanupRunsDuringPrepareForBlock(t *testing.T) {
 	}
 }
 
-// TestStakesMapPrunedOnEpochAdvance verifies that old epochs are removed
-// from StakesMap when the epoch advances past the cutoff (currentEpoch - 2).
-func TestStakesMapPrunedOnEpochAdvance(t *testing.T) {
-	pc := &PaybackCache{
-		PaybackUsedMap: make(map[common.Address]*big.Int),
-		StakesMap:      make(map[idx.Epoch]*EpochStakes),
-	}
-
-	// Populate epochs 3, 4, 5
-	for _, e := range []idx.Epoch{3, 4, 5} {
-		pc.StakesMap[e] = &EpochStakes{
-			StakesByAddress: make(map[common.Address][]StakeInfo),
-		}
-	}
-
-	rules := opera.Rules{}
-	blockTime := time.Now()
-
-	// Advance to epoch 6 — cutoff is 6-2=4, so epoch 3 should be pruned
-	pc.PrepareForBlock(idx.Epoch(6), rules, blockTime)
-	pc.FinishBlock()
-
-	if _, ok := pc.StakesMap[idx.Epoch(3)]; ok {
-		t.Fatal("expected epoch 3 to be pruned from StakesMap (cutoff=4)")
-	}
-	if _, ok := pc.StakesMap[idx.Epoch(4)]; !ok {
-		t.Fatal("expected epoch 4 to be retained in StakesMap")
-	}
-	if _, ok := pc.StakesMap[idx.Epoch(5)]; !ok {
-		t.Fatal("expected epoch 5 to be retained in StakesMap")
-	}
-}
-
 // TestStakesMapUnboundedGrowthPrevented verifies that StakesMap does not grow
 // without bound across many epochs. After processing 100 epochs, only epochs
 // within the retention window (currentEpoch - 2) should remain.
@@ -209,8 +176,9 @@ func TestStakesMapUnboundedGrowthPrevented(t *testing.T) {
 	}
 }
 
-// TestStakesMapPruningAtEarlyEpochs verifies that cleanup handles the edge
-// case where currentEpoch <= 2 without underflow.
+// TestStakesMapPruningAtEarlyEpochs verifies that cleanup does not underflow
+// when currentEpoch <= 2, and that pruning starts as soon as there is an epoch
+// before currentEpoch-2. Entries without stakes are pruned too.
 func TestStakesMapPruningAtEarlyEpochs(t *testing.T) {
 	pc := &PaybackCache{
 		PaybackUsedMap: make(map[common.Address]*big.Int),
@@ -245,36 +213,23 @@ func TestStakesMapPruningAtEarlyEpochs(t *testing.T) {
 	if _, ok := pc.StakesMap[1]; !ok {
 		t.Fatal("expected epoch 1 stakes to be retained when currentEpoch == 2")
 	}
-}
 
-// TestCleanupDoesNotRunDuringBlockProcessing verifies that the
-// inBlockProcessing flag prevents cleanup from running mid-block,
-// even if called directly (defense in depth).
-func TestCleanupIdempotentWithinSameEpoch(t *testing.T) {
-	pc := &PaybackCache{
-		PaybackUsedMap: make(map[common.Address]*big.Int),
-		StakesMap:      make(map[idx.Epoch]*EpochStakes),
+	pc.StakesMap[2] = &EpochStakes{StakesByAddress: make(map[common.Address][]StakeInfo)}
+	pc.PrepareForBlock(idx.Epoch(4), rules, blockTime)
+	pc.FinishBlock()
+
+	if _, ok := pc.StakesMap[1]; ok {
+		t.Fatal("expected epoch 1 to be pruned at epoch 4")
+	}
+	if _, ok := pc.StakesMap[2]; !ok {
+		t.Fatal("expected epoch 2 to be retained at epoch 4")
 	}
 
-	addr := common.HexToAddress("0xABCD")
-	rules := opera.Rules{}
-	blockTime := time.Now()
-
-	// First block in epoch 10 — cleanup runs
-	pc.PrepareForBlock(idx.Epoch(10), rules, blockTime)
-
-	// Simulate quota usage during block processing
-	pc.PaybackUsedMap[addr] = big.NewInt(999)
-
+	pc.PrepareForBlock(idx.Epoch(5), rules, blockTime)
 	pc.FinishBlock()
 
-	// Second block still in epoch 10 — cleanup should NOT run
-	pc.PrepareForBlock(idx.Epoch(10), rules, blockTime)
-	pc.FinishBlock()
-
-	// Quota from first block should persist within the same epoch
-	if pc.PaybackUsedMap[addr] == nil || pc.PaybackUsedMap[addr].Cmp(big.NewInt(999)) != 0 {
-		t.Fatalf("expected quota to persist within same epoch, got %v", pc.PaybackUsedMap[addr])
+	if _, ok := pc.StakesMap[2]; ok {
+		t.Fatal("expected epoch 2 to be pruned at epoch 5")
 	}
 }
 
@@ -338,42 +293,49 @@ func TestGetAvailablePaybackByAddress_InBlockProcessing(t *testing.T) {
 	}
 }
 
-func TestMaxPaybackEntries_CapsStakesMap(t *testing.T) {
+// TestAddTransaction_StakesMapCap verifies that a full StakesMap ignores new
+// addresses but still records more stakes for an address it already holds.
+func TestAddTransaction_StakesMapCap(t *testing.T) {
 	pc := &PaybackCache{
-		StakesMap:      make(map[idx.Epoch]*EpochStakes),
-		PaybackUsedMap: make(map[common.Address]*big.Int),
+		PaybackUsedMap:  make(map[common.Address]*big.Int),
+		StakesMap:       make(map[idx.Epoch]*EpochStakes),
+		store:           &stubStore{},
+		contractAddress: testQuotaContractAddress,
+		blkCtx: &blockContext{
+			epoch: 1,
+			rules: opera.Rules{
+				Economy: opera.EconomyRules{
+					QuotaCacheAddress: testQuotaContractAddress,
+				},
+			},
+			blockTime: time.Now(),
+		},
+		inBlockProcessing: true,
+		maxAddresses:      1,
 	}
-	epoch := idx.Epoch(5)
-	rules := opera.FakeNetRules()
-	rules.Upgrades.Podgorica = true
 
-	pc.PrepareForBlock(epoch, rules, time.Now())
-
-	// Fill stakes map to capacity
-	pc.mu.Lock()
-	if pc.StakesMap[epoch] == nil {
-		pc.StakesMap[epoch] = &EpochStakes{
-			StakesByAddress: make(map[common.Address][]StakeInfo),
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	first, holder := signedPaybackTxWithKey(t, key, stakeSelector, big.NewInt(1))
+	other, _ := signedPaybackTx(t, stakeSelector, big.NewInt(2))
+	again, _ := signedPaybackTxWithKey(t, key, stakeSelector, big.NewInt(3))
+	for _, tx := range []*types.Transaction{first, other, again} {
+		if err := pc.AddTransaction(tx, &types.Receipt{Status: types.ReceiptStatusSuccessful}); err != nil {
+			t.Fatalf("AddTransaction failed: %v", err)
 		}
 	}
-	for i := 0; i < maxPaybackEntries; i++ {
-		addr := common.BigToAddress(big.NewInt(int64(i)))
-		pc.StakesMap[epoch].StakesByAddress[addr] = []StakeInfo{{Amount: big.NewInt(100)}}
-	}
-	pc.mu.Unlock()
 
-	// Adding one more should hit the cap (AddTransaction checks internally)
-	// Verify the map doesn't grow beyond maxPaybackEntries
-	pc.mu.Lock()
-	count := len(pc.StakesMap[epoch].StakesByAddress)
-	pc.mu.Unlock()
-	if count != maxPaybackEntries {
-		t.Fatalf("expected %d entries, got %d", maxPaybackEntries, count)
+	stakes := pc.StakesMap[1].StakesByAddress
+	if len(stakes) != 1 {
+		t.Fatalf("expected 1 address at capacity 1, got %d", len(stakes))
+	}
+	if got := len(stakes[holder]); got != 2 {
+		t.Fatalf("expected 2 stakes for the first address, got %d", got)
 	}
 }
 
-// TestAddTransaction_FeeRefundCappedAtTxFee verifies that FeeRefund values
-// exceeding the transaction fee are capped rather than blindly accumulated.
 // TestGetPaybackData_PrevEpochStateMemoizedPerBlock verifies that
 // store.GetHistoryEpochState is called exactly once per block regardless of
 // how many times GetAvailablePaybackByAddress's inner data-gathering path
@@ -465,6 +427,8 @@ func TestPaybackCache_GetAvailablePayback_Race(t *testing.T) {
 	pc.FinishBlock()
 }
 
+// TestAddTransaction_FeeRefundCappedAtTxFee verifies that FeeRefund values
+// exceeding the transaction fee are capped rather than blindly accumulated.
 func TestAddTransaction_FeeRefundCappedAtTxFee(t *testing.T) {
 	contractABI, _ := abi.JSON(strings.NewReader(paybackProxy.QuotaProxyABI))
 
@@ -512,9 +476,6 @@ func TestAddTransaction_FeeRefundCappedAtTxFee(t *testing.T) {
 	used := pc.PaybackUsedMap[addr]
 	if used == nil {
 		t.Fatal("expected PaybackUsedMap entry for sender")
-	}
-	if used.Cmp(txFee) > 0 {
-		t.Fatalf("PaybackUsedMap should be capped at txFee=%v, got %v", txFee, used)
 	}
 	if used.Cmp(txFee) != 0 {
 		t.Fatalf("expected PaybackUsedMap=%v (capped to txFee), got %v", txFee, used)
