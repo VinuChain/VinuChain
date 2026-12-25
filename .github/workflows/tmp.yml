@@ -19,7 +19,7 @@ jobs:
       - name: many runs at the same time
         run: |
           cd gossip
-          for i in 1 2 3 4 5 6 7 8; do ../t.exe -test.count=100 -test.run 'TestTraceReplayKeepsSavedTraces' > ../o$i.txt 2>&1 & done; wait
+          for i in 1 2 3 4 5 6 7 8; do ../t.exe -test.count=200 -test.run 'TestTraceReplayKeepsSavedTraces' > ../o$i.txt 2>&1 & done; wait
           cd ..; cat o*.txt > all.txt
           echo "== setups"; grep -a '^SETUP' all.txt | awk '{print $2}' | sort | uniq -c
           echo "== blocks at the end of the setup"; grep -a '^SETUP' all.txt | awk '{print $3}' | sort | uniq -c
