@@ -19,9 +19,11 @@ name: CI
 # contents of a restored GOMODCACHE or GOCACHE. (golangci-lint-action keeps its
 # own small analysis cache, which is separate from these.)
 #
-# GitHub evicts caches unused for 7 days (and the oldest ones over the repo
-# limit), so runs after an idle spell start cold. So do runs after a Go version
-# bump or a new runner image, which change the key. Each save contains what it
+# GitHub evicts caches unused for 7 days, so keep-ci-caches-warm.yml restores
+# them every 3 days. It repeats the key, the paths and the job ids used here:
+# change both files together. Runs start cold after an eviction (over the repo
+# limit, the least recently used caches go first), and after a Go version bump
+# or a new runner image, which change the key. Each save contains what it
 # restored: Go trims old build objects, but old module versions and fuzz corpus
 # entries accumulate until one of these starts a fresh cache.
 
@@ -159,7 +161,7 @@ jobs:
       # consensus-critical paths are always race-checked even if the full
       # -race run is ever trimmed for time.
       - name: go test -race (fork delta)
-        run: go test -count=1 -race ./payback/... ./opera/... ./evmcore/... ./gossip/...
+        run: go test -count=1 -race ./payback/... ./opera/... ./evmcore/... ./gossip/... ./valkeystore/...
 
       - name: Save Go caches (elemont pushes only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/elemont'
