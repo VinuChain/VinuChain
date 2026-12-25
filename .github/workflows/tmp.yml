@@ -8,19 +8,14 @@ defaults:
 permissions:
   contents: read
 jobs:
-  tests:
+  mutants:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: {k: [0, 1, 2, 3, 4]}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-go@v6
         with: {go-version-file: go.mod, cache: false}
-      - name: each test on its own, four at a time
-        run: |
-          go test -vet=off -c -o /tmp/launcher.test ./cmd/opera/launcher; go test -vet=off -c -o /tmp/integration.test ./integration
-          run() { cd $1; s=$(date +%s); timeout 1200 /tmp/$2.test -test.v -test.count=1 -test.timeout 19m -test.run "^$3\$" > /tmp/out-$3.txt 2>&1; rc=$?; echo "$rc $3 $(( $(date +%s)-s ))s" >> /tmp/sum.txt; }
-          export -f run
-          { for t in $(/tmp/launcher.test -test.list 'Transform|CopyAndVerify|CopyComponent'); do echo "cmd/opera/launcher launcher $t"; done; for t in $(/tmp/integration.test -test.list 'Transform|MakeEngine|Lock'); do echo "integration integration $t"; done; } | xargs -P 4 -I{} bash -c 'run {}'
-          sort -n /tmp/sum.txt
-          for f in $(awk '$1!=0{print $2}' /tmp/sum.txt); do echo "##### $f"; grep -aE -A14 '^\s*--- FAIL|Error Trace:|^panic|test timed out' /tmp/out-$f.txt | grep -av 'lvl=\|INFO \|DEBUG\|WARN ' | cut -c1-400 | head -150; done
-          ! grep -v '^0 ' /tmp/sum.txt
+      - run: python3 tmpci/m.py ${{ matrix.k }}
