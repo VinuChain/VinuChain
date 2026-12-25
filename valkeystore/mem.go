@@ -62,7 +62,8 @@ func (m *MemKeystore) Get(pubkey validatorpk.PubKey, auth string) (*encryption.P
 	if authMatch != 1 {
 		return nil, errors.New("could not decrypt key with given password")
 	}
-	return m.mem[idx], nil
+	// a copy, because Lock clears the key it was given
+	return copyPrivateKey(m.mem[idx]), nil
 }
 
 func (m *MemKeystore) idxOf(pubkey validatorpk.PubKey) string {

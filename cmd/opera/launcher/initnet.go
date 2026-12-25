@@ -9,13 +9,12 @@ import (
 	"strconv"
 
 	"github.com/Fantom-foundation/go-opera/gossip/emitter"
-	"github.com/Fantom-foundation/go-opera/integration"
 	"github.com/Fantom-foundation/go-opera/integration/makefakegenesis"
-	"github.com/Fantom-foundation/go-opera/inter/validatorpk"
 	"github.com/Fantom-foundation/go-opera/opera"
 	"github.com/Fantom-foundation/go-opera/opera/genesis/gpos"
 	futils "github.com/Fantom-foundation/go-opera/utils"
 	"github.com/Fantom-foundation/go-opera/valkeystore"
+	"github.com/Fantom-foundation/go-opera/valkeystore/encryption"
 	"github.com/Fantom-foundation/lachesis-base/inter/idx"
 	"github.com/ethereum/go-ethereum/cmd/utils"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -79,46 +78,26 @@ func ValidatorCreate(ctx *cli.Context, valId int) (*gpos.Validator, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to create account: %w", err)
 	}
-	privateKey := crypto.FromECDSA(privateKeyECDSA)
-	defer func() {
-		for i := range privateKey {
-			privateKey[i] = 0
-		}
-		if privateKeyECDSA.D != nil {
-			privateKeyECDSA.D.SetUint64(0)
-		}
-	}()
-	publicKey := validatorpk.PubKey{
-		Raw:  crypto.FromECDSAPub(&privateKeyECDSA.PublicKey),
-		Type: validatorpk.Types.Secp256k1,
-	}
-
+	defer (&encryption.PrivateKey{Decoded: privateKeyECDSA}).Zero()
 	addr := crypto.PubkeyToAddress(privateKeyECDSA.PublicKey)
 
 	fmt.Println("Account address: ", addr.String())
 
 	//
 	stack := makeConfigNode(ctx, &cfg.Node)
-	coinbase := integration.SetAccountKey(stack.AccountManager(), privateKeyECDSA, password)
+	defer func() { _ = stack.Close() }()
+	coinbase, err := storeValidatorAccount(stack.AccountManager(), privateKeyECDSA, password)
+	if err != nil {
+		return nil, fmt.Errorf("failed to lock account: %w", err)
+	}
 	fmt.Println("Unlocked validator account", "address", coinbase.Address.Hex())
 
 	//
 
 	valKeystore := valkeystore.NewDefaultFileRawKeystore(path.Join(getValKeystoreDir(cfg.Node), "validator"))
-	err = valKeystore.Add(publicKey, privateKey, password)
+	publicKey, err := storeValidatorKey(valKeystore, privateKeyECDSA, password)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create account: %w", err)
-	}
-
-	sanityKey, err := valKeystore.Get(publicKey, password)
-	if err != nil {
-		return nil, fmt.Errorf("failed to decrypt the account: %w", err)
-	}
-	if sanityKey != nil {
-		for i := range sanityKey.Bytes {
-			sanityKey.Bytes[i] = 0
-		}
-		sanityKey.Decoded = nil
+		return nil, err
 	}
 
 	fmt.Printf("\nYour new key was generated\n\n")

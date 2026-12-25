@@ -26,6 +26,26 @@ type PrivateKey struct {
 	Decoded interface{}
 }
 
+// Zero overwrites the key material so it doesn't persist on the Go heap waiting
+// for GC. The scalar's words are overwritten one by one because setting a
+// big.Int to 0 only shortens its slice.
+func (key *PrivateKey) Zero() {
+	if key == nil {
+		return
+	}
+	for i := range key.Bytes {
+		key.Bytes[i] = 0
+	}
+	if ecKey, ok := key.Decoded.(*ecdsa.PrivateKey); ok && ecKey != nil && ecKey.D != nil {
+		words := ecKey.D.Bits()
+		for i := range words {
+			words[i] = 0
+		}
+		ecKey.D.SetInt64(0)
+	}
+	key.Decoded = nil
+}
+
 type EncryptedKeyJSON struct {
 	Type      uint8               `json:"type"`
 	PublicKey string              `json:"pubkey"`
@@ -54,16 +74,26 @@ func (ks Keystore) ReadKey(wantPubkey validatorpk.PubKey, filename, auth string)
 	if err != nil {
 		return nil, err
 	}
-	// Make sure we're really operating on the requested key (no swap attacks)
+	if err := checkPubkey(key, wantPubkey); err != nil {
+		return nil, err
+	}
+	return key, nil
+}
+
+// checkPubkey makes sure we're really operating on the requested key (no swap
+// attacks). It clears the key if it is not the requested one.
+func checkPubkey(key *PrivateKey, wantPubkey validatorpk.PubKey) error {
 	keySecp256k1, ok := key.Decoded.(*ecdsa.PrivateKey)
 	if !ok {
-		return nil, fmt.Errorf("decoded key is not *ecdsa.PrivateKey")
+		key.Zero()
+		return fmt.Errorf("decoded key is not *ecdsa.PrivateKey")
 	}
 	gotPubkey := crypto.FromECDSAPub(&keySecp256k1.PublicKey)
 	if subtle.ConstantTimeCompare(wantPubkey.Raw, gotPubkey) != 1 {
-		return nil, fmt.Errorf("key content mismatch: file contains a different key than the one requested")
+		key.Zero()
+		return fmt.Errorf("key content mismatch: file contains a different key than the one requested")
 	}
-	return key, nil
+	return nil
 }
 
 func (ks Keystore) StoreKey(filename string, pubkey validatorpk.PubKey, key []byte, auth string) error {
@@ -120,7 +150,16 @@ func DecryptKey(keyjson []byte, auth string) (*PrivateKey, error) {
 	if err != nil {
 		return nil, err
 	}
+	return decodeKey(k.Type, keyBytes)
+}
 
+// decodeKey turns decrypted bytes into a key. It always clears keyBytes.
+func decodeKey(keyType uint8, keyBytes []byte) (*PrivateKey, error) {
+	defer func() {
+		for i := range keyBytes {
+			keyBytes[i] = 0
+		}
+	}()
 	decoded, err := crypto.ToECDSA(keyBytes)
 	if err != nil {
 		return nil, err
@@ -128,11 +167,8 @@ func DecryptKey(keyjson []byte, auth string) (*PrivateKey, error) {
 
 	keyCopy := make([]byte, len(keyBytes))
 	copy(keyCopy, keyBytes)
-	for i := range keyBytes {
-		keyBytes[i] = 0
-	}
 	return &PrivateKey{
-		Type:    k.Type,
+		Type:    keyType,
 		Bytes:   keyCopy,
 		Decoded: decoded,
 	}, nil

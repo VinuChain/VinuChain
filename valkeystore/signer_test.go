@@ -104,7 +104,7 @@ func TestClearingKeyCopyLeavesUnlockedKeyUsable(t *testing.T) {
 			first, err := ks.GetUnlocked(pubkey)
 			require.NoError(t, err)
 			words := scalarWords(t, first)
-			zeroPrivateKey(first)
+			first.Zero()
 			requireCleared(t, first, words)
 
 			second, err := ks.GetUnlocked(pubkey)
