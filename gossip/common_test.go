@@ -131,7 +131,10 @@ func (m testConfirmedEventsModule) Start(bs iblockproc.BlockState, es iblockproc
 }
 
 func newTestEnv(firstEpoch idx.Epoch, validatorsNum idx.Validator) *testEnv {
-	rules := opera.FakeNetRules()
+	return newTestEnvWithRules(firstEpoch, validatorsNum, opera.FakeNetRules())
+}
+
+func newTestEnvWithRules(firstEpoch idx.Epoch, validatorsNum idx.Validator, rules opera.Rules) *testEnv {
 	rules.Epochs.MaxEpochDuration = inter.Timestamp(maxEpochDuration)
 	rules.Blocks.MaxEmptyBlockSkipPeriod = 0
 

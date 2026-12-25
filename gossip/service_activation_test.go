@@ -3,565 +3,247 @@ package gossip
 import (
 	"bytes"
 	"context"
+	"math/big"
+	"slices"
 	"sync/atomic"
 	"testing"
 
-	"github.com/Fantom-foundation/lachesis-base/inter/idx"
 	"github.com/Fantom-foundation/lachesis-base/utils/cachescale"
-	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/stretchr/testify/require"
 
 	"github.com/Fantom-foundation/go-opera/evmcore"
-	"github.com/Fantom-foundation/go-opera/gossip/emitter"
-	"github.com/Fantom-foundation/go-opera/integration/makefakegenesis"
-	"github.com/Fantom-foundation/go-opera/inter"
 	"github.com/Fantom-foundation/go-opera/logger"
 	"github.com/Fantom-foundation/go-opera/opera"
 	"github.com/Fantom-foundation/go-opera/opera/contracts/sfc"
 	"github.com/Fantom-foundation/go-opera/utils"
-	"github.com/Fantom-foundation/go-opera/valkeystore"
 )
 
-// newPreElemontTestEnv builds a testEnv whose stored epoch state has SfcV2,
-// Podgorica, and Elemont DISABLED, but whose NetworkID matches a network
-// recognised by opera.MainNetRulesForNetwork (staging) so that the runtime
-// activation logic in newService fires.
-//
-// This simulates the binary-upgrade scenario for an existing chain that was
-// genesised before the V2 upgrade flags were set in the binary rules.
-func newPreElemontTestEnv(firstEpoch idx.Epoch, validatorsNum idx.Validator) *testEnv {
+// newPreElemontTestEnv starts a chain whose stored rules have SfcV2, Podgorica and
+// Elemont off, like a node that gets a new binary. The staging network ID makes startup
+// stage the three upgrades, because opera.MainNetRulesForNetwork has rules for it.
+func newPreElemontTestEnv() *testEnv {
 	rules := opera.VinuChainMainNetRules()
 	rules.NetworkID = opera.VinuChainStagingNetworkID
 	rules.Name = "VinuChain Staging"
-	rules.Epochs.MaxEpochDuration = inter.Timestamp(maxEpochDuration)
-	rules.Blocks.MaxEmptyBlockSkipPeriod = 0
-	// Pre-Elemont stored epoch state: V2 flags off. The hardcoded staging rules
-	// returned by MainNetRulesForNetwork have all three set to true, so the
-	// runtime activation in service.go must propagate them.
 	rules.Upgrades.SfcV2 = false
 	rules.Upgrades.Podgorica = false
 	rules.Upgrades.Elemont = false
-
-	return newRuntimeActivationTestEnv(firstEpoch, validatorsNum, rules)
+	return newTestEnvWithRules(2, 3, rules)
 }
 
-func newPreShanghaiCancunTestEnv(firstEpoch idx.Epoch, validatorsNum idx.Validator) *testEnv {
+// newPreShanghaiTestEnv starts a testnet chain whose stored rules have every fork in
+// evmForks off.
+func newPreShanghaiTestEnv() *testEnv {
 	rules := opera.VinuChainTestNetRules()
-	rules.Epochs.MaxEpochDuration = inter.Timestamp(maxEpochDuration)
-	rules.Blocks.MaxEmptyBlockSkipPeriod = 0
-	rules.Upgrades.Shanghai = false
-	rules.Upgrades.Cancun = false
-	rules.Upgrades.Prague = false
-	rules.Upgrades.VinuBLS12381 = false
-	rules.Upgrades.VinuLatestEVM = false
-
-	return newRuntimeActivationTestEnv(firstEpoch, validatorsNum, rules)
+	for _, fork := range evmForks {
+		*fork.flag(&rules.Upgrades) = false
+	}
+	return newTestEnvWithRules(2, 3, rules)
 }
 
-func newRuntimeActivationTestEnv(firstEpoch idx.Epoch, validatorsNum idx.Validator, rules opera.Rules) *testEnv {
-	genStore := makefakegenesis.FakeGenesisStoreWithRulesAndStart(
-		validatorsNum,
-		utils.ToVC(genesisBalance),
-		utils.ToVC(genesisStake),
-		rules,
-		firstEpoch,
-		2,
-	)
-	genesis := genStore.Genesis()
+// evmForks are the forks that must activate in this order, one per epoch seal.
+var evmForks = []struct {
+	name string
+	flag func(*opera.Upgrades) *bool
+}{
+	{"Shanghai", func(u *opera.Upgrades) *bool { return &u.Shanghai }},
+	{"Cancun", func(u *opera.Upgrades) *bool { return &u.Cancun }},
+	{"Prague", func(u *opera.Upgrades) *bool { return &u.Prague }},
+	{"VinuBLS12381", func(u *opera.Upgrades) *bool { return &u.VinuBLS12381 }},
+	{"VinuLatestEVM", func(u *opera.Upgrades) *bool { return &u.VinuLatestEVM }},
+}
 
-	store := NewMemStore()
-	if _, err := store.ApplyGenesis(genesis); err != nil {
-		panic(err)
+// requireEVMForks checks that only the first n of evmForks are on.
+func requireEVMForks(t *testing.T, n int, rules *opera.Rules) {
+	t.Helper()
+	require.NotNil(t, rules)
+	for i, fork := range evmForks {
+		require.Equal(t, i < n, *fork.flag(&rules.Upgrades), fork.name)
 	}
+}
 
-	env := &testEnv{
-		t:      store.GetGenesisTime().Time(),
-		nonces: make(map[common.Address]uint64),
-	}
-	blockProc := DefaultBlockProc()
-	blockProc.EventsModule = testConfirmedEventsModule{blockProc.EventsModule, env}
+func requireElemontForks(t *testing.T, rules *opera.Rules) {
+	t.Helper()
+	require.NotNil(t, rules)
+	require.True(t, rules.Upgrades.SfcV2, "SfcV2")
+	require.True(t, rules.Upgrades.Podgorica, "Podgorica")
+	require.True(t, rules.Upgrades.Elemont, "Elemont")
+}
 
+// restartTestService runs the startup code again on the same store.
+func restartTestService(t *testing.T, store *Store) {
+	t.Helper()
 	engine, vecClock := makeTestEngine(store)
-
-	txPool := &dummyTxPool{}
-	var err error
-	env.Service, err = newService(DefaultConfig(cachescale.Identity), store, blockProc, engine, vecClock, func(_ evmcore.StateReader) TxPool {
-		return txPool
+	_, err := newService(DefaultConfig(cachescale.Identity), store, DefaultBlockProc(), engine, vecClock, func(evmcore.StateReader) TxPool {
+		return &dummyTxPool{}
 	})
-	if err != nil {
-		panic(err)
-	}
-	txPool.signer = env.EthAPI.signer
-	if err := engine.Bootstrap(env.GetConsensusCallbacks()); err != nil {
-		panic(err)
-	}
+	require.NoError(t, err)
+}
 
-	valKeystore := valkeystore.NewDefaultMemKeystore()
-	env.signer = valkeystore.NewSigner(valKeystore)
-
-	for i := idx.Validator(0); i < validatorsNum; i++ {
-		cfg := emitter.DefaultConfig()
-		vid := store.GetValidators().GetID(i)
-		pubkey := store.GetEpochState().ValidatorProfiles[vid].PubKey
-		cfg.Validator = emitter.ValidatorConfig{
-			ID:     vid,
-			PubKey: pubkey,
+// countLogs counts the log lines that have one of the messages, until the test ends.
+func countLogs(t *testing.T, messages ...string) *atomic.Int64 {
+	t.Helper()
+	count := new(atomic.Int64)
+	prevHandler := log.Root().GetHandler()
+	t.Cleanup(func() { log.Root().SetHandler(prevHandler) })
+	log.Root().SetHandler(log.FuncHandler(func(r *log.Record) error {
+		if slices.Contains(messages, r.Msg) {
+			count.Add(1)
 		}
-		cfg.EmitIntervals = emitter.EmitIntervals{}
-		cfg.MaxParents = idx.Event(validatorsNum/2 + 1)
-		cfg.MaxTxsPerAddress = 10000000
-		_ = valKeystore.Add(pubkey, crypto.FromECDSA(makefakegenesis.FakeKey(vid)), "fakepassword")
-		_ = valKeystore.Unlock(pubkey, "fakepassword")
-		world := env.EmitterWorld(env.signer)
-		world.External = testEmitterWorldExternal{world.External, env}
-		em := emitter.NewEmitter(cfg, world)
-		env.RegisterEmitter(em)
-		env.pubkeys = append(env.pubkeys, pubkey)
-		em.Start()
-	}
-
-	_ = env.store.GenerateSnapshotAt(common.Hash(store.GetBlockState().FinalizedStateRoot), false)
-	env.blockProcTasks.Start(1)
-	env.verWatcher.Start()
-
-	return env
+		return prevHandler.Log(r)
+	}))
+	return count
 }
 
 func sealTestEpoch(t *testing.T, env *testEnv) {
 	t.Helper()
-	admin := idx.ValidatorID(1)
-	other := idx.ValidatorID(2)
-	_, err := env.ApplyTxs(nextEpoch, env.Transfer(admin, other, utils.ToVC(1)))
-	require.NoError(t, err)
-	_, err = env.ApplyTxs(nextEpoch, env.Transfer(admin, other, utils.ToVC(1)))
-	require.NoError(t, err)
+	for i := 0; i < 2; i++ {
+		_, err := env.ApplyTxs(nextEpoch, env.Transfer(1, 2, utils.ToVC(1)))
+		require.NoError(t, err)
+	}
 }
 
-// TestSfcV2BytecodeSwapAfterRuntimeActivation pins the runtime activation
-// behavior of the SfcV2 upgrade flag. The chain starts with SfcV2 disabled
-// in stored epoch state and an SFC contract running V1 bytecode. After the
-// service activates the upgrade from binary rules and processes blocks past
-// the first epoch seal, the on-chain SFC contract MUST be running V2
-// bytecode. Without the fix the bytecode swap in block_processor.go is dead
-// code on the binary-upgrade path because service.go pre-flips the stored
-// es.Rules.Upgrades.SfcV2 flag, defeating the false-to-true transition guard.
+func requireSfcCode(t *testing.T, env *testEnv, want []byte) {
+	t.Helper()
+	code, err := env.CodeAt(context.TODO(), sfc.ContractAddress, nil)
+	require.NoError(t, err)
+	require.True(t, bytes.Equal(code, want), "the SFC has other bytecode (%d bytes) than expected (%d bytes)", len(code), len(want))
+}
+
+// TestSfcV2BytecodeSwapAfterRuntimeActivation checks that the epoch seal that activates
+// the staged upgrades also installs the V2 SFC bytecode, exactly once.
 func TestSfcV2BytecodeSwapAfterRuntimeActivation(t *testing.T) {
 	logger.SetTestMode(t)
+	swaps := countLogs(t, "Applying SFC V2 bytecode upgrade")
 
-	// Count occurrences of the SFC V2 bytecode upgrade log line. The
-	// activation contract requires it to fire exactly once across the test.
-	var sfcV2LogCount int64
-	prevHandler := log.Root().GetHandler()
-	defer log.Root().SetHandler(prevHandler)
-	log.Root().SetHandler(log.FuncHandler(func(r *log.Record) error {
-		if r.Msg == "Applying SFC V2 bytecode upgrade" {
-			atomic.AddInt64(&sfcV2LogCount, 1)
-		}
-		return prevHandler.Log(r)
-	}))
-
-	env := newPreElemontTestEnv(2, 3)
+	env := newPreElemontTestEnv()
 	defer env.Close()
+	requireSfcCode(t, env, sfc.GetGenesisContractBin())
 
-	v1Bin := sfc.GetGenesisContractBin()
-	v2Bin := sfc.GetLatestContractBin()
-	require.NotEqual(t, v1Bin, v2Bin, "test precondition: V1 and V2 SFC bytecodes must differ")
+	sealTestEpoch(t, env)
 
-	// Sanity: at startup the SFC contract holds V1 bytecode (genesis did not
-	// pre-install V2 because rules.Upgrades.SfcV2 was false at genesis).
-	gotAtStart, err := env.CodeAt(context.TODO(), sfc.ContractAddress, nil)
-	require.NoError(t, err)
-	require.True(t, bytes.Equal(gotAtStart, v1Bin), "expected V1 SFC bytecode at startup, got %d bytes", len(gotAtStart))
-
-	// Drive blocks across an epoch boundary so that the sealer fires and the
-	// block_processor.go SfcV2 false→true transition has the chance to install
-	// V2 bytecode.
-	admin := idx.ValidatorID(1)
-	other := idx.ValidatorID(2)
-	_, err = env.ApplyTxs(nextEpoch, env.Transfer(admin, other, utils.ToVC(1)))
-	require.NoError(t, err)
-	_, err = env.ApplyTxs(nextEpoch, env.Transfer(admin, other, utils.ToVC(1)))
-	require.NoError(t, err)
-
-	gotAfterSeal, err := env.CodeAt(context.TODO(), sfc.ContractAddress, nil)
-	require.NoError(t, err)
-	require.True(t, bytes.Equal(gotAfterSeal, v2Bin),
-		"expected V2 SFC bytecode (%d bytes) after epoch seal but got %d bytes; "+
-			"the SFC bytecode upgrade in block_processor.go did not fire",
-		len(v2Bin), len(gotAfterSeal))
-
-	require.Equal(t, int64(1), atomic.LoadInt64(&sfcV2LogCount),
-		"expected the SFC V2 bytecode upgrade log to fire exactly once")
-
-	// Belt-and-suspenders: the bytecode swap is observable on the live state
-	// only as long as the new rules are persisted alongside it. If a future
-	// regression installed V2 bytecode but failed to persist the rules
-	// transition, restart-time staging would re-stage SfcV2 forever.
-	postSealEs := env.store.GetEpochState()
-	require.True(t, postSealEs.Rules.Upgrades.SfcV2,
-		"stored epoch state SfcV2 must be true after the seal")
-	require.True(t, postSealEs.Rules.Upgrades.Podgorica,
-		"stored epoch state Podgorica must be true after the seal")
-	require.True(t, postSealEs.Rules.Upgrades.Elemont,
-		"stored epoch state Elemont must be true after the seal")
-
-	// FeeRefundActive must be flipped at seal time so the receipt encoder
-	// emits FeeRefund for any post-Podgorica block from this point forward.
-	require.True(t, types.FeeRefundActive.Load(),
-		"FeeRefundActive must be true after the Podgorica activation seal")
+	requireSfcCode(t, env, sfc.GetLatestContractBin())
+	require.Equal(t, int64(1), swaps.Load())
+	es := env.store.GetEpochState()
+	requireElemontForks(t, &es.Rules)
+	require.True(t, types.FeeRefundActive.Load(), "receipts must include FeeRefund once Podgorica is active")
 }
 
-// TestRuntimeActivationSurvivesGovernanceUpdate pins the staged-window
-// invariant that an UpdateNetworkRules governance proposal landing during
-// the staging window cannot strip the staged Upgrades flags. The driver
-// listener routes the proposal through opera.UpdateRules, which protects
-// the Upgrades field by restoring it from the source rules — and the source
-// in this case is bs.DirtyRules (where staging put the new flags), not
-// es.Rules. Without this guarantee, a malicious or accidental governance
-// update during the activation window could silently revert the staged
-// upgrades.
+// TestRuntimeActivationSurvivesGovernanceUpdate checks that a governance rules update
+// between staging and the epoch seal can't turn the staged upgrades off. The driver
+// listener applies such an update to DirtyRules with opera.UpdateRules.
 func TestRuntimeActivationSurvivesGovernanceUpdate(t *testing.T) {
 	logger.SetTestMode(t)
 
-	env := newPreElemontTestEnv(2, 3)
+	env := newPreElemontTestEnv()
 	defer env.Close()
 
-	// Staging in newService must have written DirtyRules with all three
-	// upgrade flags set to true.
-	bs := env.store.GetBlockState()
-	require.NotNil(t, bs.DirtyRules,
-		"newService must have staged DirtyRules from hardcoded binary rules")
-	require.True(t, bs.DirtyRules.Upgrades.SfcV2)
-	require.True(t, bs.DirtyRules.Upgrades.Podgorica)
-	require.True(t, bs.DirtyRules.Upgrades.Elemont)
+	bs, es := env.store.GetBlockEpochState()
+	requireElemontForks(t, bs.DirtyRules)
 
-	// Simulate a governance UpdateNetworkRules tx landing in the staged
-	// window. opera.UpdateRules is the choke point used by the driver
-	// listener (gossip/blockproc/drivermodule/driver_txs.go uses
-	// bs.DirtyRules as the source when present). The diff tries to flip
-	// SfcV2 off; UpdateRules must reject that by restoring Upgrades from src.
-	diff := []byte(`{"Upgrades":{"SfcV2":false,"Podgorica":false,"Elemont":false}}`)
-	updated, err := opera.UpdateRules(*bs.DirtyRules, diff)
+	updated, err := opera.UpdateRules(*bs.DirtyRules, []byte(`{"Upgrades":{"SfcV2":false,"Podgorica":false,"Elemont":false}}`))
 	require.NoError(t, err)
-	require.True(t, updated.Upgrades.SfcV2,
-		"UpdateRules must preserve staged SfcV2 flag")
-	require.True(t, updated.Upgrades.Podgorica,
-		"UpdateRules must preserve staged Podgorica flag")
-	require.True(t, updated.Upgrades.Elemont,
-		"UpdateRules must preserve staged Elemont flag")
+	requireElemontForks(t, &updated)
+	bs.DirtyRules = &updated
+	env.store.SetBlockEpochState(bs, es)
 
-	// The full pipeline: drive blocks through the seal and assert the
-	// bytecode swap still fires (the staged flags survived).
-	v2Bin := sfc.GetLatestContractBin()
 	sealTestEpoch(t, env)
 
-	gotAfterSeal, err := env.CodeAt(context.TODO(), sfc.ContractAddress, nil)
-	require.NoError(t, err)
-	require.True(t, bytes.Equal(gotAfterSeal, v2Bin),
-		"SFC V2 bytecode swap must still fire after governance interleaving")
-
-	postSealEs := env.store.GetEpochState()
-	require.True(t, postSealEs.Rules.Upgrades.SfcV2,
-		"stored epoch state SfcV2 must be true after the seal")
+	requireSfcCode(t, env, sfc.GetLatestContractBin())
+	es = env.store.GetEpochState()
+	requireElemontForks(t, &es.Rules)
 }
 
-// TestRuntimeActivationSequencesShanghaiCancunPragueVinuBLSVinuLatestEVM pins
-// the skipped-binary path for EVM fork activation. A node that boots a
-// latest-EVM binary from pre-Shanghai stored rules must not activate Shanghai,
-// Cancun, Prague, VinuBLS12381, and VinuLatestEVM at the same epoch seal; each
-// fork is staged for the following seal after its predecessor is active.
-func TestRuntimeActivationSequencesShanghaiCancunPragueVinuBLSVinuLatestEVM(t *testing.T) {
+// TestRuntimeActivationSequencesEVMForks checks that a node that skipped several binaries
+// activates one of evmForks per epoch seal. Each fork is staged once the one before it is
+// active.
+func TestRuntimeActivationSequencesEVMForks(t *testing.T) {
 	logger.SetTestMode(t)
 
-	env := newPreShanghaiCancunTestEnv(2, 3)
+	env := newPreShanghaiTestEnv()
 	defer env.Close()
 
-	bs := env.store.GetBlockState()
-	require.NotNil(t, bs.DirtyRules,
-		"newService must stage DirtyRules from hardcoded testnet binary rules")
-	require.True(t, bs.DirtyRules.Upgrades.Shanghai,
-		"Shanghai must stage first on a pre-Shanghai datadir")
-	require.False(t, bs.DirtyRules.Upgrades.Cancun,
-		"Cancun must not stage until Shanghai is active")
-	require.False(t, bs.DirtyRules.Upgrades.Prague,
-		"Prague must not stage until Cancun is active")
-	require.False(t, bs.DirtyRules.Upgrades.VinuBLS12381,
-		"VinuBLS12381 must not stage until Prague is active")
-	require.False(t, bs.DirtyRules.Upgrades.VinuLatestEVM,
-		"VinuLatestEVM must not stage until VinuBLS12381 is active")
+	for i, fork := range evmForks {
+		requireEVMForks(t, i+1, env.store.GetBlockState().DirtyRules)
 
-	env.t = env.t.Add(nextEpoch)
-	require.NoError(t, env.EmitUntil(func() bool {
-		return env.store.GetEpochState().Rules.Upgrades.Shanghai
-	}))
-	postShanghai := env.store.GetEpochState()
-	require.True(t, postShanghai.Rules.Upgrades.Shanghai,
-		"Shanghai must be active after the first seal")
-	require.False(t, postShanghai.Rules.Upgrades.Cancun,
-		"Cancun must remain inactive at the Shanghai activation seal")
-	require.False(t, postShanghai.Rules.Upgrades.Prague,
-		"Prague must remain inactive at the Shanghai activation seal")
-	require.False(t, postShanghai.Rules.Upgrades.VinuBLS12381,
-		"VinuBLS12381 must remain inactive at the Shanghai activation seal")
-	require.False(t, postShanghai.Rules.Upgrades.VinuLatestEVM,
-		"VinuLatestEVM must remain inactive at the Shanghai activation seal")
-
-	bs = env.store.GetBlockState()
-	require.NotNil(t, bs.DirtyRules,
-		"continuous node must stage Cancun after the Shanghai seal")
-	require.True(t, bs.DirtyRules.Upgrades.Cancun,
-		"Cancun must stage once Shanghai is active")
-	require.False(t, bs.DirtyRules.Upgrades.Prague,
-		"Prague must not stage until Cancun is active")
-	require.False(t, bs.DirtyRules.Upgrades.VinuBLS12381,
-		"VinuBLS12381 must not stage until Prague is active")
-	require.False(t, bs.DirtyRules.Upgrades.VinuLatestEVM,
-		"VinuLatestEVM must not stage until VinuBLS12381 is active")
-
-	env.t = env.t.Add(nextEpoch)
-	require.NoError(t, env.EmitUntil(func() bool {
-		return env.store.GetEpochState().Rules.Upgrades.Cancun
-	}))
-	postCancun := env.store.GetEpochState()
-	require.True(t, postCancun.Rules.Upgrades.Shanghai)
-	require.True(t, postCancun.Rules.Upgrades.Cancun,
-		"Cancun must be active after the second seal")
-	require.False(t, postCancun.Rules.Upgrades.Prague,
-		"Prague must remain inactive at the Cancun activation seal")
-	require.False(t, postCancun.Rules.Upgrades.VinuBLS12381,
-		"VinuBLS12381 must remain inactive at the Cancun activation seal")
-	require.False(t, postCancun.Rules.Upgrades.VinuLatestEVM,
-		"VinuLatestEVM must remain inactive at the Cancun activation seal")
-
-	bs = env.store.GetBlockState()
-	require.NotNil(t, bs.DirtyRules,
-		"continuous node must stage Prague after the Cancun seal")
-	require.True(t, bs.DirtyRules.Upgrades.Prague,
-		"Prague must stage once Cancun is active")
-	require.False(t, bs.DirtyRules.Upgrades.VinuBLS12381,
-		"VinuBLS12381 must not stage until Prague is active")
-	require.False(t, bs.DirtyRules.Upgrades.VinuLatestEVM,
-		"VinuLatestEVM must not stage until VinuBLS12381 is active")
-
-	env.t = env.t.Add(nextEpoch)
-	require.NoError(t, env.EmitUntil(func() bool {
-		return env.store.GetEpochState().Rules.Upgrades.Prague
-	}))
-	postPrague := env.store.GetEpochState()
-	require.True(t, postPrague.Rules.Upgrades.Shanghai)
-	require.True(t, postPrague.Rules.Upgrades.Cancun)
-	require.True(t, postPrague.Rules.Upgrades.Prague,
-		"Prague must be active after the third seal")
-	require.False(t, postPrague.Rules.Upgrades.VinuBLS12381,
-		"VinuBLS12381 must remain inactive at the Prague activation seal")
-	require.False(t, postPrague.Rules.Upgrades.VinuLatestEVM,
-		"VinuLatestEVM must remain inactive at the Prague activation seal")
-
-	bs = env.store.GetBlockState()
-	require.NotNil(t, bs.DirtyRules,
-		"continuous node must stage VinuBLS12381 after the Prague seal")
-	require.True(t, bs.DirtyRules.Upgrades.VinuBLS12381,
-		"VinuBLS12381 must stage once Prague is active")
-	require.False(t, bs.DirtyRules.Upgrades.VinuLatestEVM,
-		"VinuLatestEVM must not stage until VinuBLS12381 is active")
-
-	env.t = env.t.Add(nextEpoch)
-	require.NoError(t, env.EmitUntil(func() bool {
-		return env.store.GetEpochState().Rules.Upgrades.VinuBLS12381
-	}))
-	postBLS := env.store.GetEpochState()
-	require.True(t, postBLS.Rules.Upgrades.Shanghai)
-	require.True(t, postBLS.Rules.Upgrades.Cancun)
-	require.True(t, postBLS.Rules.Upgrades.Prague)
-	require.True(t, postBLS.Rules.Upgrades.VinuBLS12381,
-		"VinuBLS12381 must be active after the fourth seal")
-	require.False(t, postBLS.Rules.Upgrades.VinuLatestEVM,
-		"VinuLatestEVM must remain inactive at the VinuBLS12381 activation seal")
-
-	bs = env.store.GetBlockState()
-	require.NotNil(t, bs.DirtyRules,
-		"continuous node must stage VinuLatestEVM after the VinuBLS12381 seal")
-	require.True(t, bs.DirtyRules.Upgrades.VinuLatestEVM,
-		"VinuLatestEVM must stage once VinuBLS12381 is active")
-
-	env.t = env.t.Add(nextEpoch)
-	require.NoError(t, env.EmitUntil(func() bool {
-		return env.store.GetEpochState().Rules.Upgrades.VinuLatestEVM
-	}))
-	postLatest := env.store.GetEpochState()
-	require.True(t, postLatest.Rules.Upgrades.Shanghai)
-	require.True(t, postLatest.Rules.Upgrades.Cancun)
-	require.True(t, postLatest.Rules.Upgrades.Prague)
-	require.True(t, postLatest.Rules.Upgrades.VinuBLS12381)
-	require.True(t, postLatest.Rules.Upgrades.VinuLatestEVM,
-		"VinuLatestEVM must be active after the fifth seal")
-
-	cfg := postLatest.Rules.EvmChainConfig(env.store.GetUpgradeHeights())
-	require.NotNil(t, cfg.ShanghaiBlock)
-	require.NotNil(t, cfg.CancunBlock)
-	require.NotNil(t, cfg.PragueBlock)
-	require.NotNil(t, cfg.VinuBLSBlock)
-	require.NotNil(t, cfg.VinuLatestEVMBlock)
-	require.Less(t, cfg.ShanghaiBlock.Uint64(), cfg.CancunBlock.Uint64(),
-		"Shanghai and Cancun activation heights must remain ordered")
-	require.Less(t, cfg.CancunBlock.Uint64(), cfg.PragueBlock.Uint64(),
-		"Cancun and Prague activation heights must remain ordered")
-	require.Less(t, cfg.PragueBlock.Uint64(), cfg.VinuBLSBlock.Uint64(),
-		"Prague and VinuBLS12381 activation heights must remain ordered")
-	require.Less(t, cfg.VinuBLSBlock.Uint64(), cfg.VinuLatestEVMBlock.Uint64(),
-		"VinuBLS12381 and VinuLatestEVM activation heights must remain ordered")
-}
-
-func TestRuntimeActivationClearsPrematurePragueDirtyRule(t *testing.T) {
-	logger.SetTestMode(t)
-
-	rules := opera.VinuChainTestNetRules()
-	rules.Epochs.MaxEpochDuration = inter.Timestamp(maxEpochDuration)
-	rules.Blocks.MaxEmptyBlockSkipPeriod = 0
-	rules.Upgrades.Shanghai = false
-	rules.Upgrades.Cancun = false
-	rules.Upgrades.Prague = false
-	rules.Upgrades.VinuBLS12381 = false
-	rules.Upgrades.VinuLatestEVM = false
-
-	genStore := makefakegenesis.FakeGenesisStoreWithRulesAndStart(
-		3,
-		utils.ToVC(genesisBalance),
-		utils.ToVC(genesisStake),
-		rules,
-		2,
-		2,
-	)
-	store := NewMemStore()
-	if _, err := store.ApplyGenesis(genStore.Genesis()); err != nil {
-		t.Fatal(err)
+		env.t = env.t.Add(nextEpoch)
+		require.NoError(t, env.EmitUntil(func() bool {
+			rules := env.store.GetRules()
+			return *fork.flag(&rules.Upgrades)
+		}))
+		rules := env.store.GetRules()
+		requireEVMForks(t, i+1, &rules)
 	}
 
-	bs, es := store.GetBlockEpochState()
-	dirty := es.Rules.Copy()
-	dirty.Upgrades.Shanghai = true
-	dirty.Upgrades.Cancun = true
-	dirty.Upgrades.Prague = true
-	dirty.Upgrades.VinuBLS12381 = true
-	dirty.Upgrades.VinuLatestEVM = true
-	bs.DirtyRules = &dirty
-	store.SetBlockEpochState(bs, es)
-
-	blockProc := DefaultBlockProc()
-	engine, vecClock := makeTestEngine(store)
-	txPool := &dummyTxPool{}
-	_, err := newService(DefaultConfig(cachescale.Identity), store, blockProc, engine, vecClock, func(_ evmcore.StateReader) TxPool {
-		return txPool
-	})
-	require.NoError(t, err)
-
-	bs = store.GetBlockState()
-	require.NotNil(t, bs.DirtyRules)
-	require.True(t, bs.DirtyRules.Upgrades.Shanghai,
-		"Shanghai may stay staged before its seal")
-	require.False(t, bs.DirtyRules.Upgrades.Cancun,
-		"Cancun must be cleared if it was staged before Shanghai became active")
-	require.False(t, bs.DirtyRules.Upgrades.Prague,
-		"Prague must be cleared if it was staged before Cancun became active")
-	require.False(t, bs.DirtyRules.Upgrades.VinuBLS12381,
-		"VinuBLS12381 must be cleared if it was staged before Prague became active")
-	require.False(t, bs.DirtyRules.Upgrades.VinuLatestEVM,
-		"VinuLatestEVM must be cleared if it was staged before VinuBLS12381 became active")
+	cfg := env.store.GetRules().EvmChainConfig(env.store.GetUpgradeHeights())
+	heights := []*big.Int{cfg.ShanghaiBlock, cfg.CancunBlock, cfg.PragueBlock, cfg.VinuBLSBlock, cfg.VinuLatestEVMBlock}
+	for i, height := range heights {
+		require.NotNil(t, height, evmForks[i].name)
+		if i > 0 {
+			require.Less(t, heights[i-1].Uint64(), height.Uint64(), evmForks[i].name)
+		}
+	}
 }
 
+// TestRuntimeActivationClearsPrematureEVMForks checks that startup unstages every fork
+// whose predecessor is not active yet.
+func TestRuntimeActivationClearsPrematureEVMForks(t *testing.T) {
+	logger.SetTestMode(t)
+
+	env := newPreShanghaiTestEnv()
+	defer env.Close()
+
+	bs, es := env.store.GetBlockEpochState()
+	dirty := bs.DirtyRules.Copy()
+	for _, fork := range evmForks {
+		*fork.flag(&dirty.Upgrades) = true
+	}
+	bs.DirtyRules = &dirty
+	env.store.SetBlockEpochState(bs, es)
+
+	restartTestService(t, env.store)
+
+	requireEVMForks(t, 1, env.store.GetBlockState().DirtyRules)
+}
+
+// TestCommitRestagesCancunAfterSealingBlockStateOverwrite checks that the commit of an
+// epoch seal stages the next fork again if the block state write cleared DirtyRules.
 func TestCommitRestagesCancunAfterSealingBlockStateOverwrite(t *testing.T) {
 	logger.SetTestMode(t)
 
-	env := newPreShanghaiCancunTestEnv(2, 3)
+	env := newPreShanghaiTestEnv()
 	defer env.Close()
 
 	bs, es := env.store.GetBlockEpochState()
 	es.Rules.Upgrades.Shanghai = true
-	es.Rules.Upgrades.Cancun = false
 	bs.DirtyRules = nil
 	env.store.SetBlockEpochState(bs, es)
 
 	env.commit(true)
 
-	bs = env.store.GetBlockState()
-	require.NotNil(t, bs.DirtyRules,
-		"epoch-sealing commit must restage follow-up hardcoded upgrades after block processing")
-	require.True(t, bs.DirtyRules.Upgrades.Shanghai,
-		"restaged rules must preserve already-active Shanghai")
-	require.True(t, bs.DirtyRules.Upgrades.Cancun,
-		"Cancun must be restaged if an async sealing block write cleared DirtyRules")
-	require.False(t, bs.DirtyRules.Upgrades.Prague,
-		"Prague must not stage until Cancun is active")
-	require.False(t, bs.DirtyRules.Upgrades.VinuBLS12381,
-		"VinuBLS12381 must not stage until Prague is active")
-	require.False(t, bs.DirtyRules.Upgrades.VinuLatestEVM,
-		"VinuLatestEVM must not stage until VinuBLS12381 is active")
+	requireEVMForks(t, 2, env.store.GetBlockState().DirtyRules)
 }
 
-// TestRuntimeActivationIdempotentAcrossRestart pins the multi-restart
-// idempotency of the staging logic. The first newService call stages
-// SfcV2/Podgorica/Elemont into bs.DirtyRules. A second newService call on
-// the same store must observe the already-staged flags and produce no
-// duplicate "Staged ..." log lines and no further mutation of DirtyRules.
-// Without this guarantee a regression that re-clears or re-stages on every
-// restart would either churn the persisted block state or leak log noise.
+// TestRuntimeActivationIdempotentAcrossRestart checks that a restart before the epoch
+// seal keeps the staged upgrades and doesn't stage them again.
 func TestRuntimeActivationIdempotentAcrossRestart(t *testing.T) {
 	logger.SetTestMode(t)
+	staged := countLogs(t,
+		"Staged SfcV2 upgrade from binary rules; will activate at next epoch seal",
+		"Staged Podgorica upgrade from binary rules; will activate at next epoch seal",
+		"Staged Elemont upgrade from binary rules; will activate at next epoch seal",
+	)
 
-	var stagedLogCount int64
-	prevHandler := log.Root().GetHandler()
-	defer log.Root().SetHandler(prevHandler)
-	log.Root().SetHandler(log.FuncHandler(func(r *log.Record) error {
-		switch r.Msg {
-		case "Staged SfcV2 upgrade from binary rules; will activate at next epoch seal",
-			"Staged Podgorica upgrade from binary rules; will activate at next epoch seal",
-			"Staged Elemont upgrade from binary rules; will activate at next epoch seal":
-			atomic.AddInt64(&stagedLogCount, 1)
-		}
-		return prevHandler.Log(r)
-	}))
-
-	// First boot: staging fires for all three flags, producing 3 log lines.
-	env := newPreElemontTestEnv(2, 3)
+	env := newPreElemontTestEnv()
 	defer env.Close()
+	require.Equal(t, int64(3), staged.Load())
+	requireElemontForks(t, env.store.GetBlockState().DirtyRules)
 
-	require.Equal(t, int64(3), atomic.LoadInt64(&stagedLogCount),
-		"first boot must stage SfcV2, Podgorica, and Elemont exactly once each")
-
-	bs1 := env.store.GetBlockState()
-	require.NotNil(t, bs1.DirtyRules)
-	require.True(t, bs1.DirtyRules.Upgrades.SfcV2)
-	require.True(t, bs1.DirtyRules.Upgrades.Podgorica)
-	require.True(t, bs1.DirtyRules.Upgrades.Elemont)
-
-	// Second boot: re-create the service from the same store. The staging
-	// loop must observe DirtyRules already at the target values and produce
-	// no additional log lines. The second service is intentionally not
-	// started or Close()d — only the constructor path (staging) is under
-	// test here; background goroutines never run, so there is nothing to
-	// tear down. The first env's defer env.Close() owns the store cleanup.
-	atomic.StoreInt64(&stagedLogCount, 0)
-	store := env.store
-	blockProc := DefaultBlockProc()
-	blockProc.EventsModule = testConfirmedEventsModule{blockProc.EventsModule, env}
-	engine, vecClock := makeTestEngine(store)
-	txPool := &dummyTxPool{}
-	_, err := newService(DefaultConfig(cachescale.Identity), store, blockProc, engine, vecClock, func(_ evmcore.StateReader) TxPool {
-		return txPool
-	})
-	require.NoError(t, err)
-
-	require.Equal(t, int64(0), atomic.LoadInt64(&stagedLogCount),
-		"second boot must not re-stage already-staged upgrade flags")
-
-	bs2 := env.store.GetBlockState()
-	require.NotNil(t, bs2.DirtyRules)
-	require.True(t, bs2.DirtyRules.Upgrades.SfcV2)
-	require.True(t, bs2.DirtyRules.Upgrades.Podgorica)
-	require.True(t, bs2.DirtyRules.Upgrades.Elemont)
+	restartTestService(t, env.store)
+	require.Equal(t, int64(3), staged.Load(), "a restart must not stage the upgrades again")
+	requireElemontForks(t, env.store.GetBlockState().DirtyRules)
 }
 
 // TestSfcV2PatchesActivateOnTestnet turns off one patch in the stored testnet
@@ -581,21 +263,11 @@ func TestSfcV2PatchesActivateOnTestnet(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			logger.SetTestMode(t)
 
-			var reflashLogCount int64
-			prevHandler := log.Root().GetHandler()
-			defer log.Root().SetHandler(prevHandler)
-			log.Root().SetHandler(log.FuncHandler(func(r *log.Record) error {
-				if r.Msg == "Re-applying SFC V2 bytecode upgrade ("+tc.name+")" {
-					atomic.AddInt64(&reflashLogCount, 1)
-				}
-				return prevHandler.Log(r)
-			}))
+			swaps := countLogs(t, "Re-applying SFC V2 bytecode upgrade ("+tc.name+")")
 
 			rules := opera.VinuChainTestNetRules()
-			rules.Epochs.MaxEpochDuration = inter.Timestamp(maxEpochDuration)
-			rules.Blocks.MaxEmptyBlockSkipPeriod = 0
 			*tc.flag(&rules.Upgrades) = false
-			env := newRuntimeActivationTestEnv(2, 3, rules)
+			env := newTestEnvWithRules(2, 3, rules)
 			defer env.Close()
 
 			bs := env.store.GetBlockState()
@@ -609,10 +281,8 @@ func TestSfcV2PatchesActivateOnTestnet(t *testing.T) {
 
 			sealTestEpoch(t, env)
 
-			require.Equal(t, int64(1), atomic.LoadInt64(&reflashLogCount), "the patch must be applied exactly once")
-			code, err = env.CodeAt(context.TODO(), sfc.ContractAddress, nil)
-			require.NoError(t, err)
-			require.True(t, bytes.Equal(code, patchBin), "the SFC must have the patch bytecode after the seal")
+			require.Equal(t, int64(1), swaps.Load(), "the patch must be applied exactly once")
+			requireSfcCode(t, env, patchBin)
 			es := env.store.GetEpochState()
 			require.True(t, *tc.flag(&es.Rules.Upgrades), "the stored rules must have the patch on after the seal")
 		})
