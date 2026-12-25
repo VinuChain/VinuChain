@@ -891,9 +891,7 @@ func (pool *TxPool) add(tx *types.Transaction, local bool) (replaced bool, err e
 	}
 	// Mark local addresses and journal local transactions
 	if local && !pool.locals.contains(from) {
-		log.Info("Setting new local account", "address", from)
-		pool.locals.add(from)
-		pool.priced.Removed(pool.all.RemoteToLocals(pool.locals)) // Migrate the remotes if it's marked as local first time.
+		pool.addLocalAccount(from)
 	}
 	if isLocal {
 		localGauge.Inc(1)
@@ -902,6 +900,14 @@ func (pool *TxPool) add(tx *types.Transaction, local bool) (replaced bool, err e
 
 	log.Trace("Pooled new future transaction", "hash", hash, "from", from, "to", tx.To())
 	return replaced, nil
+}
+
+// addLocalAccount marks an account as local, along with its transactions that
+// are already in the pool. The pool lock must be held.
+func (pool *TxPool) addLocalAccount(addr common.Address) {
+	log.Info("Setting new local account", "address", addr)
+	pool.locals.add(addr)
+	pool.priced.Removed(pool.all.RemoteToLocals(pool.locals)) // Migrate the remotes if it's marked as local first time.
 }
 
 // enqueueTx inserts a new transaction into the non-executable transaction queue.
@@ -969,15 +975,24 @@ func (pool *TxPool) retryJournal() {
 	if waiting == len(txs) {
 		return
 	}
-	added, dropped := 0, -waiting
-	for _, err := range errs {
-		if err == nil {
+	added, known, dropped := 0, 0, -waiting
+	for i, err := range errs {
+		switch {
+		case err == nil:
 			added++
-		} else if !errors.Is(err, ErrAlreadyKnown) { // sent again in the meantime
+		case errors.Is(err, ErrAlreadyKnown):
+			// It was sent again in the meantime, maybe by a peer. Its sender
+			// must still be local, or the transaction would leave the file.
+			known++
+			from, _ := types.Sender(pool.signer, txs[i]) // already validated
+			if !pool.locals.contains(from) {
+				pool.addLocalAccount(from)
+			}
+		default:
 			dropped++
 		}
 	}
-	log.Info("Checked journaled transactions again", "added", added, "dropped", dropped, "waiting", waiting)
+	log.Info("Checked journaled transactions again", "added", added, "known", known, "dropped", dropped, "waiting", waiting)
 	// Remove the transactions that turned out to be invalid
 	if err := pool.journal.rotate(pool.local()); err != nil {
 		log.Warn("Failed to rotate local tx journal", "err", err)
