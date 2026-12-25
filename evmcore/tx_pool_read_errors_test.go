@@ -309,13 +309,15 @@ func TestPoolKeepsJournalAfterReadErrors(t *testing.T) {
 	for _, test := range []struct {
 		name     string
 		failRoot bool
-		resend   bool // the user sends the waiting transaction again
+		resend   func(*TxPool, *types.Transaction) error // sends the waiting transaction again
 		err      string
 		added    int
+		known    int
 	}{
-		{"account cannot be read", false, false, readError, 1},
-		{"state cannot be opened", true, false, "missing trie node", 1},
-		{"transaction sent again", false, true, readError, 0},
+		{"account cannot be read", false, nil, readError, 1, 0},
+		{"state cannot be opened", true, nil, "missing trie node", 1, 0},
+		{"user sends the transaction again", false, (*TxPool).AddLocal, readError, 0, 1},
+		{"peer sends the transaction again", false, (*TxPool).addRemoteSync, readError, 0, 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			chain, keys := newUnreliableChain(t)
@@ -369,8 +371,8 @@ func TestPoolKeepsJournalAfterReadErrors(t *testing.T) {
 			tx := transaction(0, 100000, keys[2])
 			require.NoError(t, pool.AddLocal(tx))
 			requireStats(t, pool, 1, 0)
-			if test.resend {
-				require.NoError(t, pool.AddLocal(valid))
+			if test.resend != nil {
+				require.NoError(t, test.resend(pool, valid))
 				requireStats(t, pool, 2, 0)
 			}
 
@@ -380,10 +382,12 @@ func TestPoolKeepsJournalAfterReadErrors(t *testing.T) {
 			<-pool.requestReset(nil, nil) // nothing is waiting any more
 			retriesMu.Lock()
 			defer retriesMu.Unlock()
-			require.Equal(t, [][]interface{}{{"added", test.added, "dropped", 1, "waiting", 0}}, retries)
+			require.Equal(t, [][]interface{}{{"added", test.added, "known", test.known, "dropped", 1, "waiting", 0}}, retries)
 			pool.mu.Lock()
 			defer pool.mu.Unlock()
-			require.Len(t, pool.locals.accounts, 2, "the sender must be local again")
+			require.Len(t, pool.locals.accounts, 2)
+			require.True(t, pool.locals.contains(addr), "the sender must be local again")
+			require.NotNil(t, pool.all.GetLocal(valid.Hash()), "its transaction must be local again")
 			require.ElementsMatch(t, []common.Hash{valid.Hash(), tx.Hash()}, journaledTxs(t, config.Journal))
 		})
 	}
