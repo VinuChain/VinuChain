@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path"
-	"path/filepath"
 	"strings"
 
 	"github.com/ethereum/go-ethereum/cmd/utils"
@@ -149,11 +148,6 @@ func validatorKeyConvert(ctx *cli.Context) error {
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
 			utils.Fatalf("Key path must not be a symlink: %s", acckeypath)
-		}
-		// Resolve to absolute path and verify it's within a reasonable location
-		acckeypath, err = filepath.Abs(acckeypath)
-		if err != nil {
-			utils.Fatalf("Cannot resolve key file path %s: %v", acckeypath, err)
 		}
 	}
 

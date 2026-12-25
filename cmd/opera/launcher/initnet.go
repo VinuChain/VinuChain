@@ -3,10 +3,12 @@ package launcher
 import (
 	"crypto/ecdsa"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"os"
 	"path"
 	"strconv"
+	"strings"
 
 	"github.com/Fantom-foundation/go-opera/gossip/emitter"
 	"github.com/Fantom-foundation/go-opera/integration/makefakegenesis"
@@ -48,23 +50,18 @@ opera network new
 	},
 }
 
-func getValidatorsNum(ctx *cli.Context) (num idx.Validator, err error) {
+func getValidatorsNum(ctx *cli.Context) (idx.Validator, error) {
 	if ctx.NArg() != 1 {
-		err = fmt.Errorf("use <val_num> format")
-		return
+		return 0, errors.New("use <val_num> format")
 	}
-	s := ctx.Args().First()
-	var u32 uint64
-	u32, err = strconv.ParseUint(s, 10, 32)
+	num, err := strconv.ParseUint(ctx.Args().First(), 10, 32)
 	if err != nil {
-		return
+		return 0, err
 	}
-	num = idx.Validator(u32)
 	if num == 0 {
-		err = fmt.Errorf("validator count must be at least 1")
-		return
+		return 0, errors.New("validator count must be at least 1")
 	}
-	return
+	return idx.Validator(num), nil
 }
 
 // ValidatorCreate creates a new validator key in the keystore defined by the CLI flags.
@@ -103,20 +100,14 @@ func ValidatorCreate(ctx *cli.Context, valId int) (*gpos.Validator, error) {
 	fmt.Printf("Path of the secret key file: %s\n\n", valKeystore.PathOf(publicKey))
 
 	return &gpos.Validator{
-		ID:               idx.ValidatorID(valId),
-		Address:          addr,
-		PubKey:           publicKey,
-		CreationTime:     makefakegenesis.FakeGenesisTime,
-		CreationEpoch:    0,
-		DeactivatedTime:  0,
-		DeactivatedEpoch: 0,
-		Status:           0,
+		ID:           idx.ValidatorID(valId),
+		Address:      addr,
+		PubKey:       publicKey,
+		CreationTime: makefakegenesis.FakeGenesisTime,
 	}, nil
-
 }
 
 func newVinuChainNetwork(ctx *cli.Context) error {
-
 	num, err := getValidatorsNum(ctx)
 	if err != nil {
 		return err
@@ -143,20 +134,16 @@ func newVinuChainNetwork(ctx *cli.Context) error {
 		fmt.Println("Used mainnet rules")
 	}
 
-	// Create genesisStore
 	genesisStore := makefakegenesis.VinuChainTestGenesisStoreWithRulesAndStart(futils.ToVC(200000000), futils.ToVC(1000000), netrules, epoch, block, validators)
 	defer func() { _ = genesisStore.Close() }()
 
-	// Save validators to file for future use
 	if ctx.GlobalIsSet(ValidatorsFileFlag.Name) {
-		err := saveValidators(ctx, validators)
-		if err != nil {
+		if err := saveValidators(ctx.GlobalString(ValidatorsFileFlag.Name), validators); err != nil {
 			return err
 		}
 	}
 
 	for _, val := range validators {
-
 		_ = ctx.GlobalSet(DataDirFlag.Name, fmt.Sprintf("%s%d", origDatadir, val.ID))
 		tmpCfg := makeAllConfigs(ctx)
 
@@ -177,25 +164,11 @@ func newVinuChainNetwork(ctx *cli.Context) error {
 	return nil
 }
 
-func saveValidators(ctx *cli.Context, validators []gpos.Validator) error {
-	// Save validators to file for future use
-	if ctx.GlobalIsSet(ValidatorsFileFlag.Name) {
-		f, err := os.OpenFile(ctx.GlobalString(ValidatorsFileFlag.Name), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = f.Close() }()
-		for i, val := range validators {
-			line := val.PubKey.String() + "\n"
-			if i == len(validators)-1 {
-				line = val.PubKey.String()
-			}
-
-			_, err := f.WriteString(line)
-			if err != nil {
-				return err
-			}
-		}
+// saveValidators writes the public keys to the file, one per line.
+func saveValidators(file string, validators []gpos.Validator) error {
+	keys := make([]string, len(validators))
+	for i, val := range validators {
+		keys[i] = val.PubKey.String()
 	}
-	return nil
+	return os.WriteFile(file, []byte(strings.Join(keys, "\n")), 0600)
 }

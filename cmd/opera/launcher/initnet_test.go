@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Fantom-foundation/go-opera/inter/validatorpk"
+	"github.com/Fantom-foundation/go-opera/opera/genesis/gpos"
 	"github.com/stretchr/testify/require"
 )
 
@@ -54,4 +56,18 @@ func TestNetworkNew(t *testing.T) {
 	first := state(1)
 	require.NotRegexp(t, regexp.MustCompile(` 0$`), first, "the validator must have a balance")
 	require.Equal(t, first, state(validators), "all nodes must have the same state")
+}
+
+// saveValidators must replace the old content and write no newline at the end.
+func TestSaveValidators(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "validators")
+	require.NoError(t, os.WriteFile(file, []byte(strings.Repeat("old", 10)), 0600))
+	validators := []gpos.Validator{
+		{PubKey: validatorpk.PubKey{Type: 0xc0, Raw: []byte{1}}},
+		{PubKey: validatorpk.PubKey{Type: 0xc0, Raw: []byte{2}}},
+	}
+	require.NoError(t, saveValidators(file, validators))
+	content, err := os.ReadFile(file)
+	require.NoError(t, err)
+	require.Equal(t, "0xc001\n0xc002", string(content))
 }
