@@ -12,8 +12,10 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/stretchr/testify/require"
 
 	"github.com/Fantom-foundation/go-opera/evmcore"
 	"github.com/Fantom-foundation/go-opera/txtrace"
@@ -56,6 +58,35 @@ func TestFilterWorker_PropagatesBlockError(t *testing.T) {
 	default:
 		t.Fatal("filterWorker swallowed the BlockByNumber error: errCh is empty")
 	}
+}
+
+// crashingBackend crashes in BlockByNumber.
+type crashingBackend struct{ Backend }
+
+func (crashingBackend) BlockByNumber(context.Context, rpc.BlockNumber) (*evmcore.EvmBlock, error) {
+	panic("damaged entry")
+}
+
+// A crashed worker must return an error, and must log where it crashed.
+func TestFilterWorkerCrash(t *testing.T) {
+	var records []*log.Record
+	defer log.Root().SetHandler(log.Root().GetHandler())
+	log.Root().SetHandler(log.FuncHandler(func(r *log.Record) error {
+		records = append(records, r)
+		return nil
+	}))
+
+	blocks := make(chan rpc.BlockNumber, 1)
+	blocks <- 42
+	close(blocks)
+	errCh := make(chan error, 1)
+	filterWorker(3, &PublicTxTraceAPI{b: crashingBackend{}}, context.Background(), blocks, nil, nil, nil, errCh)
+
+	require.EqualError(t, <-errCh, "trace_filter worker crashed")
+	require.Len(t, records, 1)
+	require.Contains(t, records[0].Msg, "damaged entry")
+	require.Contains(t, records[0].Msg, "crashingBackend.BlockByNumber")
+	require.Equal(t, []interface{}{"worker", 3, "block", int64(42)}, records[0].Ctx)
 }
 
 // receiptMismatchBackend is a minimal Backend stub for TestTraceBlock_ReceiptCountMismatch.

@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"math/big"
 	"runtime"
+	"runtime/debug"
 	"sort"
 	"sync"
 	"time"
@@ -449,16 +450,6 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 			wId := w
 			go func() {
 				defer wg.Done()
-				defer func() {
-					if r := recover(); r != nil {
-						log.Error("filterWorker panicked", "worker", wId, "recover", r)
-						// the worker's blocks are missing from the result
-						select {
-						case workerErrCh <- errors.New("trace_filter worker crashed"):
-						default:
-						}
-					}
-				}()
 				filterWorker(wId, s, ctx, blocks, results, fromAddresses, toAddresses, workerErrCh)
 			}()
 		}
@@ -561,7 +552,7 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 	return &callTrace.Actions, nil
 }
 
-func filterWorker(_ int,
+func filterWorker(id int,
 	s *PublicTxTraceAPI,
 	ctx context.Context,
 	blocks <-chan rpc.BlockNumber,
@@ -570,7 +561,20 @@ func filterWorker(_ int,
 	toAddresses map[common.Address]struct{},
 	errCh chan<- error) {
 
+	var current rpc.BlockNumber
+	defer func() {
+		if r := recover(); r != nil {
+			log.Error(fmt.Sprintf("trace_filter worker crashed: %v\n%s", r, debug.Stack()), "worker", id, "block", current.Int64())
+			// the worker's blocks are missing from the result
+			select {
+			case errCh <- errors.New("trace_filter worker crashed"):
+			default:
+			}
+		}
+	}()
+
 	for i := range blocks {
+		current = i
 		block, err := s.b.BlockByNumber(ctx, i)
 		if err != nil {
 			select {
