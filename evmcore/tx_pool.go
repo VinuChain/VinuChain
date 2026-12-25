@@ -876,6 +876,9 @@ func (pool *TxPool) add(tx *types.Transaction, local bool) (replaced bool, err e
 		}
 		pool.all.Add(tx, isLocal)
 		pool.priced.Put(tx, isLocal)
+		if local && !pool.locals.contains(from) {
+			pool.addLocalAccount(from)
+		}
 		pool.journalTx(from, tx)
 		pool.queueTxEvent(tx)
 		log.Trace("Pooled new executable transaction", "hash", hash, "from", from, "to", tx.To())
@@ -892,9 +895,6 @@ func (pool *TxPool) add(tx *types.Transaction, local bool) (replaced bool, err e
 	// Mark local addresses and journal local transactions
 	if local && !pool.locals.contains(from) {
 		pool.addLocalAccount(from)
-	}
-	if isLocal {
-		localGauge.Inc(1)
 	}
 	pool.journalTx(from, tx)
 
@@ -969,6 +969,17 @@ func (pool *TxPool) retryJournal() {
 		return
 	}
 	txs := pool.journal.unchecked
+	// Some may have been sent again in the meantime, maybe by a peer. Their
+	// senders must be local again before the retry, or it could push them out,
+	// and they would leave the file.
+	for _, tx := range txs {
+		if pool.all.Get(tx.Hash()) == nil {
+			continue
+		}
+		if from, _ := types.Sender(pool.signer, tx); !pool.locals.contains(from) { // already validated
+			pool.addLocalAccount(from)
+		}
+	}
 	errs, _ := pool.addTxsLocked(txs, true)
 	pool.journal.unchecked = nil
 	waiting := pool.journal.keepUnchecked(txs, errs)
@@ -976,18 +987,12 @@ func (pool *TxPool) retryJournal() {
 		return
 	}
 	added, known, dropped := 0, 0, -waiting
-	for i, err := range errs {
+	for _, err := range errs {
 		switch {
 		case err == nil:
 			added++
 		case errors.Is(err, ErrAlreadyKnown):
-			// It was sent again in the meantime, maybe by a peer. Its sender
-			// must still be local, or the transaction would leave the file.
 			known++
-			from, _ := types.Sender(pool.signer, txs[i]) // already validated
-			if !pool.locals.contains(from) {
-				pool.addLocalAccount(from)
-			}
 		default:
 			dropped++
 		}
@@ -1198,9 +1203,6 @@ func (pool *TxPool) removeTx(hash common.Hash, outofbound bool) {
 	pool.all.Remove(hash)
 	if outofbound {
 		pool.priced.Removed(1)
-	}
-	if pool.locals.contains(addr) {
-		localGauge.Dec(1)
 	}
 	// Remove the transaction from the pending lists and reset the account nonce
 	if pending := pool.pending[addr]; pending != nil {
@@ -1649,9 +1651,6 @@ func (pool *TxPool) promoteExecutables(accounts []common.Address) []*types.Trans
 		// Mark all the items dropped as removed
 		pool.priced.Removed(len(forwards) + len(drops) + len(caps))
 		queuedGauge.Dec(int64(len(forwards) + len(drops) + len(caps)))
-		if pool.locals.contains(addr) {
-			localGauge.Dec(int64(len(forwards) + len(drops) + len(caps)))
-		}
 		// Delete the entire queue entry if it became empty.
 		if list.Empty() {
 			delete(pool.queue, addr)
@@ -1711,9 +1710,6 @@ func (pool *TxPool) truncatePending() {
 					}
 					pool.priced.Removed(len(caps))
 					pendingGauge.Dec(int64(len(caps)))
-					if pool.locals.contains(offenders[i]) {
-						localGauge.Dec(int64(len(caps)))
-					}
 					pending--
 				}
 			}
@@ -1738,9 +1734,6 @@ func (pool *TxPool) truncatePending() {
 				}
 				pool.priced.Removed(len(caps))
 				pendingGauge.Dec(int64(len(caps)))
-				if pool.locals.contains(addr) {
-					localGauge.Dec(int64(len(caps)))
-				}
 				pending--
 			}
 		}
@@ -1843,9 +1836,6 @@ func (pool *TxPool) demoteUnexecutables() {
 			_, _ = pool.enqueueTx(hash, tx, false, false)
 		}
 		pendingGauge.Dec(int64(len(olds) + len(drops) + len(invalids)))
-		if pool.locals.contains(addr) {
-			localGauge.Dec(int64(len(olds) + len(drops) + len(invalids)))
-		}
 		// If there's a gap in front, alert (should never happen) and postpone all transactions
 		if list.Len() > 0 && list.txs.Get(nonce) == nil {
 			gapped := list.Cap(0)
@@ -2110,6 +2100,7 @@ func (t *txLookup) Add(tx *types.Transaction, local bool) {
 
 	if local {
 		t.locals[tx.Hash()] = tx
+		localGauge.Inc(1)
 	} else {
 		t.remotes[tx.Hash()] = tx
 	}
@@ -2131,6 +2122,9 @@ func (t *txLookup) Remove(hash common.Hash) {
 	t.slots -= numSlots(tx)
 	slotsGauge.Update(int64(t.slots))
 
+	if _, local := t.locals[hash]; local {
+		localGauge.Dec(1)
+	}
 	delete(t.locals, hash)
 	delete(t.remotes, hash)
 }
@@ -2149,6 +2143,7 @@ func (t *txLookup) RemoteToLocals(locals *accountSet) int {
 			migrated += 1
 		}
 	}
+	localGauge.Inc(int64(migrated))
 	return migrated
 }
 
