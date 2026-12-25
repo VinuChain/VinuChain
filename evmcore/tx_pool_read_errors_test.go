@@ -4,6 +4,7 @@ import (
 	"crypto/ecdsa"
 	"errors"
 	"math/big"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -280,4 +281,78 @@ func TestPoolReadErrorsConcurrently(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, readErrorsNonce, nonce)
 	require.NoError(t, validateTxPoolInternals(pool))
+}
+
+// journaledTxs returns the hashes of the transactions in a journal file.
+func journaledTxs(t *testing.T, path string) []common.Hash {
+	t.Helper()
+	var hashes []common.Hash
+	require.NoError(t, newTxJournal(path).load(func(txs []*types.Transaction) []error {
+		for _, tx := range txs {
+			hashes = append(hashes, tx.Hash())
+		}
+		return make([]error, len(txs))
+	}))
+	return hashes
+}
+
+// Journaled transactions that cannot be checked when the pool starts must stay
+// in the file, and must be added once their accounts can be read.
+func TestPoolKeepsJournalAfterReadErrors(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		failRoot bool
+		err      string
+	}{
+		{"account cannot be read", false, readError},
+		{"state cannot be opened", true, "missing trie node"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			chain, keys := newUnreliableChain(t)
+			addr := crypto.PubkeyToAddress(keys[0].PublicKey)
+			valid := transaction(readErrorsNonce, 100000, keys[0])
+			old := transaction(readErrorsNonce-1, 100000, keys[1])
+			both := []common.Hash{valid.Hash(), old.Hash()}
+
+			config := testTxPoolConfig
+			config.Journal = filepath.Join(t.TempDir(), "transactions.rlp")
+			journal := newTxJournal(config.Journal)
+			require.NoError(t, journal.rotate(map[common.Address]types.Transactions{{}: {valid, old}}))
+			require.NoError(t, journal.close())
+
+			// start twice without a readable account
+			chain.db.fail.Store(true)
+			chain.db.failRoot.Store(test.failRoot)
+			for i := 0; i < 2; i++ {
+				pool := NewTxPool(config, params.TestChainConfig, chain)
+				_, err := pool.Nonce(addr)
+				require.ErrorContains(t, err, test.err)
+				<-pool.requestReset(nil, nil)
+				requireStats(t, pool, 0, 0)
+				pool.Stop()
+				require.ElementsMatch(t, both, journaledTxs(t, config.Journal))
+			}
+
+			pool := NewTxPool(config, params.TestChainConfig, chain)
+			defer pool.Stop()
+			chain.db.failRoot.Store(false)
+			chain.db.fail.Store(false)
+
+			// the pool works again before the next block
+			nonce, err := pool.Nonce(addr)
+			require.NoError(t, err)
+			require.EqualValues(t, readErrorsNonce, nonce)
+			tx := transaction(0, 100000, keys[2])
+			require.NoError(t, pool.AddLocal(tx))
+			requireStats(t, pool, 1, 0)
+
+			<-pool.requestReset(nil, nil)
+			requireStats(t, pool, 2, 0)
+			require.NotNil(t, pool.Get(valid.Hash()))
+			pool.mu.Lock()
+			defer pool.mu.Unlock()
+			require.Len(t, pool.locals.accounts, 2, "the sender must be local again")
+			require.ElementsMatch(t, []common.Hash{valid.Hash(), tx.Hash()}, journaledTxs(t, config.Journal))
+		})
+	}
 }
