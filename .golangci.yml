@@ -32,7 +32,7 @@ linters:
           - unused
         path: '^(cmd/opera/launcher/metrics/metrics|evmcore/(chain_makers|state_prefetcher)|gossip/protocols/snap/snapstream/snapleecher/(leecher|peer|statesync))\.go$'
       # Seven of upstream's exported error names here do not start with "Err".
-      # Other packages use them, so we keep the names.
+      # The tests in gossip use them, so we keep the names.
       - linters:
           - staticcheck
         path: '^eventcheck/basiccheck/basic_check\.go$'
