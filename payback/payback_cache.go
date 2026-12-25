@@ -884,8 +884,8 @@ func (pc *PaybackCache) getSumStakeByAddressSplitLocked(address common.Address, 
 	return current, prev
 }
 
-// cleanupOldEpochsLocked prunes stale epoch data from StakesMap and resets
-// PaybackUsedMap. Quotas are per-epoch, so used amounts must be zeroed when
+// cleanupOldEpochsLocked prunes epochs before currentEpoch-2 from StakesMap and
+// resets PaybackUsedMap. Quotas are per-epoch, so used amounts must be zeroed when
 // the epoch advances. Called from PrepareForBlock before inBlockProcessing
 // is set, ensuring cleanup happens exactly once per epoch transition.
 // Caller must hold pc.mu write lock.

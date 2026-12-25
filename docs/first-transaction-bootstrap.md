@@ -202,11 +202,10 @@ References are to this repository at `elemont` commit `183d158`.
   while the base fee is above the configured floor
   (`evmcore/state_transition.go:467`). The quota comes from the address's stake
   in the quota contract applied to the base reward rate
-  (`GetAvailablePaybackByAddress` and `calculatePayback` in
-  `payback/payback_cache.go`). It is zero for any address below the minimum
-  quota stake. That stake is read from the contract, not from the wallet's
-  balance, and the contract accepts `stakeFor(address)`, so a third party can
-  stake on a wallet's behalf.
+  (`payback/payback_cache.go:525`, `:610`). It is zero for any address below the
+  minimum quota stake (`payback/payback_cache.go:570`). That stake is read from
+  the contract, not from the wallet's balance, and the contract accepts
+  `stakeFor(address)`, so a third party can stake on a wallet's behalf.
 - **Fee distribution.** For each receipt, the originating validator is
   credited the fee minus any payback refund. When the `SfcV2` and `London`
   upgrades are active, up to 30% of the base-fee portion is burned from that
