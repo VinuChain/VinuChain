@@ -117,6 +117,9 @@ func (b *stubBackend) GetOriginatedFee(_ context.Context, _ idx.ValidatorID) (*b
 func (b *stubBackend) GetPaybackBalance(_ context.Context, _ common.Address, _ *rpc.BlockNumberOrHash) (*big.Int, error) {
 	return new(big.Int), nil
 }
+func (b *stubBackend) BlockStakeReads(_ idx.Block) func(common.Address, *vm.EVM) {
+	return func(common.Address, *vm.EVM) {}
+}
 func (b *stubBackend) GetBlockContext(_ *evmcore.EvmHeader) vm.BlockContext {
 	return vm.BlockContext{}
 }

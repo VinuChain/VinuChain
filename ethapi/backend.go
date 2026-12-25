@@ -111,6 +111,10 @@ type Backend interface {
 
 	// Transaction trace API
 	GetBlockContext(header *evmcore.EvmHeader) vm.BlockContext
+	// BlockStakeReads returns a function to call before each replayed
+	// transaction of the block. It makes the same stake reads as block
+	// processing, so that the transaction uses the same gas.
+	BlockStakeReads(block idx.Block) func(sender common.Address, evm *vm.EVM)
 	TxTraceByHash(ctx context.Context, h common.Hash) (*[]txtrace.ActionTrace, error)
 	TxTraceSave(ctx context.Context, h common.Hash, traces []byte) error
 }
