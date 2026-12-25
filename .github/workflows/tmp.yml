@@ -1,0 +1,61 @@
+name: tmp-prune
+on:
+  push:
+    branches: [ci/tmp-prune]
+defaults:
+  run:
+    shell: bash
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with: {go-version-file: go.mod, cache: false}
+      - run: go vet ./gossip/evmstore/... ./integration ./cmd/opera/launcher
+      - run: go test -race -count=2 -v ./gossip/evmstore/evmpruner ./integration 2>&1 | grep -aE -A2 '^\s*--- |^ok|^FAIL|Error|\.go:[0-9]+' ; exit ${PIPESTATUS[0]}
+      - run: go test -count=2 -v -run TestPruneState ./cmd/opera/launcher 2>&1 | grep -aE -A2 '^\s*--- |^ok|^FAIL|Error|\.go:[0-9]+' ; exit ${PIPESTATUS[0]}
+  mutants:
+    strategy: {fail-fast: false, matrix: {part: [0, 1, 2]}}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with: {go-version-file: go.mod, cache: false}
+      - run: python3 tmpci/mut.py ${{ matrix.part }}
+  heal:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with: {go-version-file: go.mod, cache: false}
+      - run: mkdir /tmp/w; W=/tmp/w bash tmpci/heal.sh
+  old:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with: {fetch-depth: 0}
+      - uses: actions/setup-go@v6
+        with: {go-version-file: go.mod, cache: false}
+      - name: old code, must fail
+        run: |
+          git fetch -q origin 96b1dd8640d3595b6db8efa1e96ef67884eb6076
+          mkdir /tmp/t; cp tmpci/*.txt /tmp/t; rm -rf tmpci
+          T(){ go test -vet=off -count=1 -v "$@" 2>&1 | grep -aE -A3 '^\s*--- |^ok|^FAIL|Error|_test\.go:[0-9]+|expected|actual' | cut -c1-400 | head -60 || true; }
+          echo "=== head before this commit"; git checkout -qf --detach 848833a8dfc3c5578a909447fadd2c3d342ae2df
+          cp /tmp/t/snapshotcmd_test.go.txt cmd/opera/launcher/snapshotcmd_test.go; cp /tmp/t/pruner_test.go.txt gossip/evmstore/evmpruner/pruner_test.go
+          T -run TestPruneState ./cmd/opera/launcher; T -run TestPruneAfterInterruption ./gossip/evmstore/evmpruner
+          for c in 96b1dd8640d3595b6db8efa1e96ef67884eb6076 1abce62ba19c05cd67aea4182d4f533e9824807c; do
+            echo "=== $c"; git clean -fdq; git checkout -qf $c; cp /tmp/t/assembly_test.go.txt integration/assembly_test.go
+            [ $c = 1abce62ba19c05cd67aea4182d4f533e9824807c ] || { cp /tmp/t/old_test.go.txt gossip/evmstore/evmpruner/old_test.go; T -run TestPruneAfterInterruption ./gossip/evmstore/evmpruner; }
+            sed -i 's/lostAndFound/"lost+found"/g; /^func TestDropAllDBs/,$d' integration/assembly_test.go
+            T -run TestMakeEngine ./integration
+            sed -i '/os.Mkdir(path.Join(chaindata, "lost+found"), 0)/d' integration/assembly_test.go
+            echo "== without lost+found"; T -run TestMakeEngine ./integration
+          done

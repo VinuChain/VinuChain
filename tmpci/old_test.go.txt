@@ -1,0 +1,38 @@
+package evmpruner
+
+import (
+	"math/big"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/core/state"
+	"github.com/ethereum/go-ethereum/core/state/snapshot"
+	"github.com/stretchr/testify/require"
+)
+
+func TestPruneAfterInterruption(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	sdb := state.NewDatabase(db)
+	st, err := state.New(common.Hash{}, sdb, nil)
+	require.NoError(t, err)
+	st.SetBalance(common.Address{1}, big.NewInt(1))
+	root, err := st.Commit(false)
+	require.NoError(t, err)
+	require.NoError(t, sdb.TrieDB().Commit(root, false, nil))
+	snaps, err := snapshot.New(db, sdb.TrieDB(), 16, root, false, true, false)
+	require.NoError(t, err)
+	_, err = snaps.Journal(root)
+	require.NoError(t, err)
+
+	dir := t.TempDir()
+	bloom, err := NewProbabilisticSet(256)
+	require.NoError(t, err)
+	require.NoError(t, snapshot.GenerateTrie(snaps, root, db, bloom))
+	name := bloomFilterName(dir, root)
+	require.NoError(t, bloom.Commit(name, name+stateBloomFileTempSuffix))
+
+	p, err := NewPruner(db, common.Hash{}, root, dir, bloom)
+	require.NoError(t, err)
+	require.NoError(t, p.Prune(common.Hash{}))
+}
