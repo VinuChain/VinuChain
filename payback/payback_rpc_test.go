@@ -13,10 +13,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/vm"
 )
 
-// rpcStubStore is a Store that returns rules with Podgorica inactive so that
-// GetAvailablePaybackByAddressRPC returns zero before ever touching the EVM.
-// This lets us exercise the RPC entrypoint's preconditions without setting up
-// a full EVM + deployed contracts.
+// rpcStubStore is a Store with a fixed epoch and fixed rules.
 type rpcStubStore struct {
 	stubStore
 	epoch idx.Epoch
@@ -96,8 +93,8 @@ func TestGetAvailablePaybackByAddressRPC_DoesNotMutateBlkCtx(t *testing.T) {
 	before := *pc.blkCtx
 	pc.mu.RUnlock()
 
-	// The nil EVM panics in the first contract call. That is fine: this test only
-	// checks that the call writes nothing to blkCtx.
+	// The nil EVM panics in the first contract call, so this test only covers the code
+	// before that call.
 	func() {
 		defer func() { _ = recover() }()
 		_, _ = pc.GetAvailablePaybackByAddressRPC(context.Background(), common.HexToAddress("0xABCDEF"), (*vm.EVM)(nil))

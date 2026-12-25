@@ -54,8 +54,8 @@ func (e *mockEvent) AnyMisbehaviourProofs() bool   { return false }
 func (e *mockEvent) PayloadHash() hash.Hash        { return hash.Hash{} }
 
 // TestCalcGasPower_GasRefundSaturation checks that a saturated GasRefund gives the
-// maximum gas power. Two additions could wrap around instead, and peers would then
-// reject the validator's events: GasRefund plus the gas left from the last epoch, and
+// maximum gas power. Two additions could wrap around instead, and the validator would
+// then lose most of its gas power: GasRefund plus the gas left from the last epoch, and
 // that sum plus the gas for the elapsed time.
 func TestCalcGasPower_GasRefundSaturation(t *testing.T) {
 	const (
@@ -77,7 +77,6 @@ func TestCalcGasPower_GasRefundSaturation(t *testing.T) {
 		AllocPerSec:     1_000_000,
 		MaxAllocPeriod:  inter.Timestamp(time.Hour),
 		MinEnsuredAlloc: 1_000_000,
-		// No startup gas, because it could hide a wrapped value.
 	}
 	ctx := &ValidationContext{
 		Epoch:           epoch,
