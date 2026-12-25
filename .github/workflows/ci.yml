@@ -161,7 +161,7 @@ jobs:
       # consensus-critical paths are always race-checked even if the full
       # -race run is ever trimmed for time.
       - name: go test -race (fork delta)
-        run: go test -count=1 -race ./payback/... ./opera/... ./evmcore/... ./gossip/...
+        run: go test -count=1 -race ./payback/... ./opera/... ./evmcore/... ./gossip/... ./valkeystore/...
 
       - name: Save Go caches (elemont pushes only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/elemont'
