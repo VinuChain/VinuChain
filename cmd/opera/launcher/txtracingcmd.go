@@ -202,7 +202,11 @@ func exportTraceToFile(fn string, gdb *gossip.Store, from, to idx.Block) (err er
 	if !strings.HasSuffix(fn, ".gz") {
 		return exportTraceTo(fh, gdb, from, to)
 	}
-	writer := gzip.NewWriter(fh)
+	return exportTraceGz(fh, gdb, from, to)
+}
+
+func exportTraceGz(w io.Writer, gdb *gossip.Store, from, to idx.Block) error {
+	writer := gzip.NewWriter(w)
 	return errors.Join(exportTraceTo(writer, gdb, from, to), writer.Close())
 }
 

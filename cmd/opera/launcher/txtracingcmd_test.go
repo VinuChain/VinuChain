@@ -146,6 +146,19 @@ func TestDeleteTraces(t *testing.T) {
 	require.Equal(t, 1, savedTraces(t, store))
 }
 
+// fullWriter only has space for the first writes.
+type fullWriter struct{ writes int }
+
+var errFull = errors.New("no space")
+
+func (w *fullWriter) Write(data []byte) (int, error) {
+	if w.writes == 0 {
+		return 0, errFull
+	}
+	w.writes--
+	return len(data), nil
+}
+
 func TestExportTraces(t *testing.T) {
 	store, db, hashes := newTracesStore(t)
 	export := func(from, to idx.Block) (res []common.Hash) {
@@ -181,6 +194,9 @@ func TestExportTraces(t *testing.T) {
 		}
 	}
 	db.getErr, db.iterErr = nil, nil
+	// gzip writes its header at once, and the rest when it is closed
+	require.ErrorIs(t, exportTraceGz(&fullWriter{0}, store, 1, 3), errFull)
+	require.ErrorIs(t, exportTraceGz(&fullWriter{1}, store, 1, 3), errFull)
 	if _, err := os.Stat("/dev/full"); err == nil {
 		require.NoError(t, os.Symlink("/dev/full", filepath.Join(dir, "full.gz")))
 		require.ErrorContains(t, exportTraceToFile(filepath.Join(dir, "full.gz"), store, 1, 3), "no space left")
