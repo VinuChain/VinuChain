@@ -95,3 +95,8 @@ func TestSfcV2Patch7_TestnetActivated(t *testing.T) {
 	require.True(t, VinuChainTestNetRules().Upgrades.SfcV2Patch7,
 		"VinuChainTestNetRules.Upgrades.SfcV2Patch7 must be true to reflash Cycle-162 reward-cursor bytecode and run the one-shot cursor backfill")
 }
+
+// Staging derives its rules from mainnet, so it must not stage SfcV2Patch7 either.
+func TestSfcV2Patch7_StagingFollowsMainnet(t *testing.T) {
+	require.False(t, MainNetRulesForNetwork(VinuChainStagingNetworkID).Upgrades.SfcV2Patch7)
+}

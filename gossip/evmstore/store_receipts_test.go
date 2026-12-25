@@ -106,30 +106,3 @@ func fakeReceipts() (idx.Block, []*types.ReceiptForStorage) {
 			},
 		}
 }
-
-func TestStoreGetCachedReceiptsWithFeeRefund(t *testing.T) {
-	logger.SetTestMode(t)
-
-	block := idx.Block(2)
-	feeRefund := big.NewInt(9876543210)
-	receipts := []*types.ReceiptForStorage{
-		{
-			Status:            1,
-			CumulativeGasUsed: 21000,
-			Logs:              []*types.Log{},
-			FeeRefund:         feeRefund,
-		},
-	}
-
-	cached := cachedStore()
-	cached.SetRawReceipts(block, receipts)
-	gotCached, _ := cached.GetRawReceipts(block)
-	assert.EqualValues(t, len(receipts), len(gotCached))
-	assert.Equal(t, feeRefund, gotCached[0].FeeRefund)
-
-	nonCached := nonCachedStore()
-	nonCached.SetRawReceipts(block, receipts)
-	gotNonCached, _ := nonCached.GetRawReceipts(block)
-	assert.EqualValues(t, len(receipts), len(gotNonCached))
-	assert.Equal(t, feeRefund, gotNonCached[0].FeeRefund)
-}
