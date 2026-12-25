@@ -136,7 +136,7 @@ var (
 	GCModeFlag = cli.StringFlag{
 		Name:  "gcmode",
 		Usage: `Blockchain garbage collection mode ("light", "full", "archive")`,
-		Value: "full",
+		Value: "light",
 	}
 
 	ExitWhenAgeFlag = cli.DurationFlag{

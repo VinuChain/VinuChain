@@ -26,7 +26,7 @@ type (
 		TrieCleanJournal string
 		// Whether to disable trie write caching and GC altogether (archive node)
 		TrieDirtyDisabled bool
-		// Memory limit (MB) at which to start flushing dirty trie nodes to disk
+		// Memory limit (bytes) at which to start flushing dirty trie nodes to disk
 		TrieDirtyLimit uint
 		// Whether to enable greedy gc mode
 		GreedyGC bool
