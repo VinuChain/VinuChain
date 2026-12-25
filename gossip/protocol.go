@@ -112,7 +112,7 @@ type TxPool interface {
 	OnlyNotExisting(hashes []common.Hash) []common.Hash
 	SampleHashes(max int) []common.Hash
 
-	Nonce(addr common.Address) uint64
+	Nonce(addr common.Address) (uint64, error)
 	Stats() (int, int)
 	Content() (map[common.Address]types.Transactions, map[common.Address]types.Transactions)
 	ContentFrom(addr common.Address) (types.Transactions, types.Transactions)
