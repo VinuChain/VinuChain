@@ -25,12 +25,13 @@ linters:
           - staticcheck
         path: '^(valkeystore|cmd/opera/launcher)/'
         text: '\.D has been deprecated since Go 1\.26'
-      # Upstream code that nothing here uses. It stays the same as upstream so
-      # that changes are easy to compare.
+      # Files from upstream with code that the linter reports as unused. We keep
+      # that code so that upstream changes are easy to compare.
       - linters:
           - unused
-        path: '^(evmcore/(chain_makers|state_prefetcher)|gossip/protocols/snap/snapstream/snapleecher/(leecher|peer|statesync))\.go$'
-      # Upstream's exported error names do not start with "Err".
+        path: '^(cmd/opera/launcher/metrics/metrics|evmcore/(chain_makers|state_prefetcher)|gossip/protocols/snap/snapstream/snapleecher/(leecher|peer|statesync))\.go$'
+      # Seven of upstream's exported error names here do not start with "Err".
+      # Other packages use them, so we keep the names.
       - linters:
           - staticcheck
         path: '^eventcheck/basiccheck/basic_check\.go$'
