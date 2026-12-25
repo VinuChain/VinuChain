@@ -91,9 +91,8 @@ two version states are available: genesis and the specific one.
 The default pruning target is the HEAD state.
 
 WARNING: It's necessary to delete the trie clean cache after the pruning.
-If you specify another directory for the trie clean cache via "--cache.trie.journal"
-during the use of opera, please also specify it here for correct deletion. Otherwise
-the trie clean cache with default directory will be deleted.
+If you set TrieCleanJournal in the config file, delete that path yourself after
+pruning. opera does not delete it.
 `,
 			},
 			{
