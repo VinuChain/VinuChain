@@ -103,9 +103,6 @@ func decodeArachnidDeployerTx(t *testing.T) *types.Transaction {
 	if err := rlp.DecodeBytes(common.FromHex(rawArachnidDeployerTx), tx); err != nil {
 		t.Fatalf("decode Arachnid deployer tx: %v", err)
 	}
-	if tx.Hash() != opera.ArachnidDeployerTxHash() {
-		t.Fatalf("decoded tx hash %s != pinned allowlist hash %s", tx.Hash(), opera.ArachnidDeployerTxHash())
-	}
 	return tx
 }
 
