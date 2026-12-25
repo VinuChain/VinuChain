@@ -60,7 +60,7 @@ func requireEVMForks(t *testing.T, n int, rules *opera.Rules) {
 	t.Helper()
 	require.NotNil(t, rules)
 	for i, fork := range evmForks {
-		require.Equal(t, i < n, *fork.flag(&rules.Upgrades), fork.name)
+		require.Equal(t, i < n, *fork.flag(&rules.Upgrades), "%s, with the first %d forks expected on", fork.name, n)
 	}
 }
 
@@ -120,6 +120,7 @@ func TestSfcV2BytecodeSwapAfterRuntimeActivation(t *testing.T) {
 
 	env := newPreElemontTestEnv()
 	defer env.Close()
+	require.NotEqual(t, sfc.GetGenesisContractBin(), sfc.GetLatestContractBin(), "the two SFC versions must differ")
 	requireSfcCode(t, env, sfc.GetGenesisContractBin())
 
 	sealTestEpoch(t, env)
@@ -133,7 +134,8 @@ func TestSfcV2BytecodeSwapAfterRuntimeActivation(t *testing.T) {
 
 // TestRuntimeActivationSurvivesGovernanceUpdate checks that a governance rules update
 // between staging and the epoch seal can't turn the staged upgrades off. The driver
-// listener applies such an update to DirtyRules with opera.UpdateRules.
+// listener applies such an update to DirtyRules with opera.UpdateRules. The update also
+// changes the block gas limit, to show that the seal uses the updated rules.
 func TestRuntimeActivationSurvivesGovernanceUpdate(t *testing.T) {
 	logger.SetTestMode(t)
 
@@ -143,7 +145,7 @@ func TestRuntimeActivationSurvivesGovernanceUpdate(t *testing.T) {
 	bs, es := env.store.GetBlockEpochState()
 	requireElemontForks(t, bs.DirtyRules)
 
-	updated, err := opera.UpdateRules(*bs.DirtyRules, []byte(`{"Upgrades":{"SfcV2":false,"Podgorica":false,"Elemont":false}}`))
+	updated, err := opera.UpdateRules(*bs.DirtyRules, []byte(`{"Blocks":{"MaxBlockGas":21000000},"Upgrades":{"SfcV2":false,"Podgorica":false,"Elemont":false}}`))
 	require.NoError(t, err)
 	requireElemontForks(t, &updated)
 	bs.DirtyRules = &updated
@@ -154,6 +156,7 @@ func TestRuntimeActivationSurvivesGovernanceUpdate(t *testing.T) {
 	requireSfcCode(t, env, sfc.GetLatestContractBin())
 	es = env.store.GetEpochState()
 	requireElemontForks(t, &es.Rules)
+	require.Equal(t, uint64(21000000), es.Rules.Blocks.MaxBlockGas, "the seal must use the updated rules")
 }
 
 // TestRuntimeActivationSequencesEVMForks checks that a node that skipped several binaries
