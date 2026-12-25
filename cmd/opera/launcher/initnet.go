@@ -172,10 +172,10 @@ func newVinuChainNetwork(ctx *cli.Context) error {
 		log.Debug("creating node", "validator", val.ID)
 		node, _, nodeCloser := makeNodeFromGenesis(ctx, tmpCfg, genesisStore)
 
-		defer nodeCloser()
 		fmt.Printf("Node %s created (validator %d)\n", node.Config().P2P.ListenAddr, val.ID)
 		_ = node.Close()
 		node.Wait()
+		nodeCloser()
 	}
 
 	return nil

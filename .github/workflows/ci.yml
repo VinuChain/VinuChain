@@ -163,6 +163,11 @@ jobs:
       - name: go test -race (fork delta)
         run: go test -count=1 -race ./payback/... ./opera/... ./evmcore/... ./gossip/... ./valkeystore/...
 
+      # Creates, closes and starts nodes, so it sees whether anything still
+      # uses a node's databases while they close.
+      - name: go test -race (create a network)
+        run: go test -count=1 -race -run '^TestNetworkNew$' ./cmd/opera/launcher
+
       - name: Save Go caches (elemont pushes only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/elemont'
         uses: actions/cache/save@v6
