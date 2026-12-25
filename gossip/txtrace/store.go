@@ -47,13 +47,15 @@ func (s *Store) RemoveTxTrace(txID common.Hash) error {
 	return s.mainDB.Delete(txID.Bytes())
 }
 
-// ForEachTxtrace iterates over all transaction traces in db.
-func (s *Store) ForEachTxtrace(onEvent func(key common.Hash, traces []byte) bool) {
+// ForEachTxtrace iterates over all transaction traces in db. It returns an error
+// if they can't all be read.
+func (s *Store) ForEachTxtrace(onEvent func(key common.Hash, traces []byte) bool) error {
 	it := s.mainDB.NewIterator(nil, nil)
 	defer it.Release()
 	for it.Next() {
 		if !onEvent(common.BytesToHash(it.Key()), it.Value()) {
-			return
+			return nil
 		}
 	}
+	return it.Error()
 }

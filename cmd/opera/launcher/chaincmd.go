@@ -160,7 +160,7 @@ be gzipped.
 			{
 				Name:      "txtraces",
 				Usage:     "Delete transaction traces",
-				ArgsUsage: "[<blockFrom> <blockTo>]",
+				ArgsUsage: "<blockFrom> <blockTo>",
 				Action:    utils.MigrateFlags(deleteTxTraces),
 				Flags: []cli.Flag{
 					DataDirFlag,
@@ -168,8 +168,9 @@ be gzipped.
 				Description: `
     opera delete txtraces
 
-Optional first and second arguments control the first and
-last block to delete transaction traces from.
+Requires the first and the last block to delete transaction traces from.
+A node can only make them again if it still has the state of these blocks. Use
+'opera export txtraces' first to keep a copy.
 `,
 			},
 		},

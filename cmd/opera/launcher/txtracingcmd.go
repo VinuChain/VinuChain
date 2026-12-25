@@ -110,8 +110,33 @@ func importTxTraces(ctx *cli.Context) error {
 	return nil
 }
 
+// parseBlockRange parses the first and the last block of a range. Both are
+// required.
+func parseBlockRange(args []string) (from, to idx.Block, err error) {
+	if len(args) != 2 {
+		return 0, 0, errors.New("the first and the last block are required")
+	}
+	first, err := parseBlockNumber(args[0])
+	if err != nil {
+		return 0, 0, fmt.Errorf("invalid from block: %w", err)
+	}
+	last, err := parseBlockNumber(args[1])
+	if err != nil {
+		return 0, 0, fmt.Errorf("invalid to block: %w", err)
+	}
+	if first > last {
+		return 0, 0, fmt.Errorf("the first block %d is after the last block %d", first, last)
+	}
+	return idx.Block(first), idx.Block(last), nil
+}
+
 // deleteTxTraces removes transaction traces for the specified block range.
 func deleteTxTraces(ctx *cli.Context) error {
+	from, to, err := parseBlockRange(ctx.Args())
+	if err != nil {
+		return err
+	}
+
 	cfg := makeAllConfigs(ctx)
 
 	rawDbs := makeDirectDBsProducer(cfg)
@@ -121,29 +146,9 @@ func deleteTxTraces(ctx *cli.Context) error {
 	}
 	defer gdb.Close()
 
-	from := idx.Block(1)
-	if len(ctx.Args()) > 0 {
-		n, err := parseBlockNumber(ctx.Args().Get(0))
-		if err != nil {
-			return fmt.Errorf("invalid from block: %w", err)
-		}
-		from = idx.Block(n)
-	}
-	to := gdb.GetLatestBlockIndex()
-	if len(ctx.Args()) > 1 {
-		n, err := parseBlockNumber(ctx.Args().Get(1))
-		if err != nil {
-			return fmt.Errorf("invalid to block: %w", err)
-		}
-		to = idx.Block(n)
-	}
-
 	log.Info("Deleting transaction traces", "from block", from, "to block", to)
 
-	if err := deleteTraces(gdb, from, to); err != nil {
-		utils.Fatalf("Deleting traces error: %v\n", err)
-	}
-	return nil
+	return deleteTraces(gdb, from, to)
 }
 
 // exportTxTraces exports transaction traces for the specified block range to a file.
@@ -160,20 +165,6 @@ func exportTxTraces(ctx *cli.Context) error {
 		log.Crit("DB opening error", "datadir", cfg.Node.DataDir, "err", err)
 	}
 	defer gdb.Close()
-
-	fn := ctx.Args().First()
-
-	fh, err := os.OpenFile(fn, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = fh.Close() }()
-
-	var writer io.Writer = fh
-	if strings.HasSuffix(fn, ".gz") {
-		writer = gzip.NewWriter(writer)
-		defer func() { _ = writer.(*gzip.Writer).Close() }()
-	}
 
 	from := idx.Block(1)
 	if len(ctx.Args()) > 1 {
@@ -192,12 +183,27 @@ func exportTxTraces(ctx *cli.Context) error {
 		to = idx.Block(n)
 	}
 
-	log.Info("Exporting transaction traces to file", "file", fn)
+	return exportTraceToFile(ctx.Args().First(), gdb, from, to)
+}
 
-	if err := exportTraceTo(writer, gdb, from, to); err != nil {
-		utils.Fatalf("Export error: %v\n", err)
+// exportTraceToFile returns an error if the file doesn't have all the traces.
+func exportTraceToFile(fn string, gdb *gossip.Store, from, to idx.Block) (err error) {
+	log.Info("Exporting transaction traces to file", "file", fn)
+	fh, err := os.OpenFile(fn, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	if err != nil {
+		return err
 	}
-	return nil
+	defer func() {
+		if err = errors.Join(err, fh.Close()); err != nil {
+			err = fmt.Errorf("%s is not complete: %w", fn, err)
+		}
+	}()
+
+	if !strings.HasSuffix(fn, ".gz") {
+		return exportTraceTo(fh, gdb, from, to)
+	}
+	writer := gzip.NewWriter(fh)
+	return errors.Join(exportTraceTo(writer, gdb, from, to), writer.Close())
 }
 
 // makeGossipStoreTrace opens a gossip store with trace transactions enabled.
@@ -211,7 +217,8 @@ func makeGossipStoreTrace(producer kvdb.FlushableDBProducer, cfg *config) (*goss
 }
 
 func exportTraceTo(w io.Writer, gdb *gossip.Store, from, to idx.Block) error {
-	if from == 1 && to == gdb.GetLatestBlockIndex() {
+	latest := gdb.GetLatestBlockIndex()
+	if from <= 1 && to >= latest {
 		return exportAllTraceTo(w, gdb)
 	}
 	start, reported := time.Now(), time.Now()
@@ -219,7 +226,7 @@ func exportTraceTo(w io.Writer, gdb *gossip.Store, from, to idx.Block) error {
 		counter int
 		block   *inter.Block
 	)
-	for i := from; i <= to; i++ {
+	for i := from; i <= min(to, latest); i++ {
 		block = gdb.GetBlock(i)
 		if block == nil {
 			continue
@@ -227,8 +234,7 @@ func exportTraceTo(w io.Writer, gdb *gossip.Store, from, to idx.Block) error {
 		for _, tx := range gdb.GetBlockTxs(i, block) {
 			traces, traceErr := gdb.TxTraceStore().GetTx(tx.Hash())
 			if traceErr != nil {
-				log.Error("Failed to read tx trace", "tx", tx.Hash(), "err", traceErr)
-				continue
+				return fmt.Errorf("failed to read trace for tx %s: %w", tx.Hash(), traceErr)
 			}
 			if len(traces) > 0 {
 				counter++
@@ -251,7 +257,7 @@ func exportAllTraceTo(w io.Writer, gdb *gossip.Store) error {
 	var counter int
 	var exportErr error
 
-	gdb.TxTraceStore().ForEachTxtrace(func(key common.Hash, traces []byte) bool {
+	readErr := gdb.TxTraceStore().ForEachTxtrace(func(key common.Hash, traces []byte) bool {
 		counter++
 		exportErr = rlp.Encode(w, TracePayload{key, traces})
 		if exportErr != nil {
@@ -263,23 +269,32 @@ func exportAllTraceTo(w io.Writer, gdb *gossip.Store) error {
 		}
 		return true
 	})
+	if err := errors.Join(exportErr, readErr); err != nil {
+		return err
+	}
 	log.Info("Exported all transaction traces", "exported", counter, "elapsed", common.PrettyDuration(time.Since(start)))
-	return exportErr
+	return nil
 }
 
 func deleteTraces(gdb *gossip.Store, from, to idx.Block) error {
 	start, reported := time.Now(), time.Now()
 	var counter int
 
-	for i := from; i <= to; i++ {
+	for i := from; i <= min(to, gdb.GetLatestBlockIndex()); i++ {
 		blk := gdb.GetBlock(i)
 		if blk == nil {
 			continue
 		}
 		for _, tx := range gdb.GetBlockTxs(i, blk) {
-			if existing, _ := gdb.TxTraceStore().GetTx(tx.Hash()); existing != nil {
+			existing, err := gdb.TxTraceStore().GetTx(tx.Hash())
+			if err != nil {
+				return fmt.Errorf("failed to read trace for tx %s: %w", tx.Hash(), err)
+			}
+			if existing != nil {
+				if err := gdb.TxTraceStore().RemoveTxTrace(tx.Hash()); err != nil {
+					return fmt.Errorf("failed to delete trace for tx %s: %w", tx.Hash(), err)
+				}
 				counter++
-				_ = gdb.TxTraceStore().RemoveTxTrace(tx.Hash())
 				if time.Since(reported) >= statsReportLimit {
 					log.Info("Deleting traces", "deleted", counter, "elapsed", common.PrettyDuration(time.Since(start)))
 					reported = time.Now()
