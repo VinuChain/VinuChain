@@ -80,23 +80,14 @@ func TestValidate_AcceptsCanonical(t *testing.T) {
 	require.NoError(pk.Validate())
 }
 
-func TestValidate_RejectsEmpty(t *testing.T) {
-	require := require.New(t)
-	pk := PubKey{}
-	require.ErrorIs(pk.Validate(), ErrMalformedPubkey)
-}
-
-func TestValidate_RejectsWrongTypeOnly(t *testing.T) {
-	require := require.New(t)
-	pk := PubKey{Type: 0x04, Raw: make([]byte, 65)}
-	require.ErrorIs(pk.Validate(), ErrMalformedPubkey)
-}
-
-func TestValidate_RejectsWrongRawLengthOnly(t *testing.T) {
-	require := require.New(t)
-	for _, n := range []int{64, 66} {
-		pk := PubKey{Type: Types.Secp256k1, Raw: make([]byte, n)}
-		require.ErrorIs(pk.Validate(), ErrMalformedPubkey, "%d raw bytes", n)
+func TestValidate_RejectsMalformed(t *testing.T) {
+	for name, pk := range map[string]PubKey{
+		"empty":      {},
+		"wrong type": {Type: 0x04, Raw: make([]byte, 65)},
+		"too short":  {Type: Types.Secp256k1, Raw: make([]byte, 64)},
+		"too long":   {Type: Types.Secp256k1, Raw: make([]byte, 66)},
+	} {
+		require.ErrorIs(t, pk.Validate(), ErrMalformedPubkey, name)
 	}
 }
 
