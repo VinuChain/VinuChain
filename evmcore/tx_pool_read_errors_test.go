@@ -310,19 +310,25 @@ func TestPoolKeepsJournalAfterReadErrors(t *testing.T) {
 		name     string
 		failRoot bool
 		resend   func(*TxPool, *types.Transaction) error // sends the waiting transaction again
+		cheaper  bool                                    // sends one with the same nonce and a lower price instead
 		err      string
 		added    int
 		known    int
 	}{
-		{"account cannot be read", false, nil, readError, 1, 0},
-		{"state cannot be opened", true, nil, "missing trie node", 1, 0},
-		{"user sends the transaction again", false, (*TxPool).AddLocal, readError, 0, 1},
-		{"peer sends the transaction again", false, (*TxPool).addRemoteSync, readError, 0, 1},
+		{"account cannot be read", false, nil, false, readError, 1, 0},
+		{"state cannot be opened", true, nil, false, "missing trie node", 1, 0},
+		{"user sends the transaction again", false, (*TxPool).AddLocal, false, readError, 0, 1},
+		{"peer sends the transaction again", false, (*TxPool).addRemoteSync, false, readError, 0, 1},
+		{"peer sends a cheaper version", false, (*TxPool).addRemoteSync, true, readError, 1, 0},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			chain, keys := newUnreliableChain(t)
 			addr := crypto.PubkeyToAddress(keys[0].PublicKey)
-			valid := transaction(readErrorsNonce, 100000, keys[0])
+			valid := pricedTransaction(readErrorsNonce, 100000, big.NewInt(2), keys[0])
+			resent := valid
+			if test.cheaper {
+				resent = transaction(readErrorsNonce, 100000, keys[0])
+			}
 			old := transaction(readErrorsNonce-1, 100000, keys[1])
 			both := []common.Hash{valid.Hash(), old.Hash()}
 
@@ -372,7 +378,7 @@ func TestPoolKeepsJournalAfterReadErrors(t *testing.T) {
 			require.NoError(t, pool.AddLocal(tx))
 			requireStats(t, pool, 1, 0)
 			if test.resend != nil {
-				require.NoError(t, test.resend(pool, valid))
+				require.NoError(t, test.resend(pool, resent))
 				requireStats(t, pool, 2, 0)
 			}
 
@@ -391,4 +397,84 @@ func TestPoolKeepsJournalAfterReadErrors(t *testing.T) {
 			require.ElementsMatch(t, []common.Hash{valid.Hash(), tx.Hash()}, journaledTxs(t, config.Journal))
 		})
 	}
+}
+
+// newPoolWithJournal returns a pool that couldn't check the transactions in its
+// journal file yet, because their accounts couldn't be read. Now it can.
+func newPoolWithJournal(t *testing.T, config TxPoolConfig, chain *unreliableChain, txs ...*types.Transaction) *TxPool {
+	journal := newTxJournal(config.Journal)
+	require.NoError(t, journal.rotate(map[common.Address]types.Transactions{{}: txs}))
+	require.NoError(t, journal.close())
+	chain.db.fail.Store(true)
+	pool := NewTxPool(config, params.TestChainConfig, chain)
+	t.Cleanup(pool.Stop)
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	require.Len(t, pool.journal.unchecked, len(txs))
+	chain.db.fail.Store(false)
+	return pool
+}
+
+// With a full pool, the retry of a journaled transaction must not push out
+// another one that a peer has sent again.
+func TestPoolKeepsKnownJournaledTransactionWhenFull(t *testing.T) {
+	chain, keys := newUnreliableChain(t)
+	config := testTxPoolConfig
+	config.Journal = filepath.Join(t.TempDir(), "transactions.rlp")
+	config.GlobalSlots, config.GlobalQueue = 1, 1
+	known := transaction(readErrorsNonce, 100000, keys[0])
+	waiting := transaction(readErrorsNonce, 100000, keys[1])
+	pool := newPoolWithJournal(t, config, chain, known, waiting)
+
+	require.NoError(t, pool.addRemoteSync(known))
+	other := pricedTransaction(0, 100000, big.NewInt(2), keys[2])
+	require.NoError(t, pool.addRemoteSync(other))
+	<-pool.requestReset(nil, nil)
+
+	require.NotNil(t, pool.Get(known.Hash()), "the known transaction")
+	require.NotNil(t, pool.Get(waiting.Hash()), "the waiting transaction")
+	require.Nil(t, pool.Get(other.Hash()), "the transaction of a peer")
+	require.ElementsMatch(t, []common.Hash{known.Hash(), waiting.Hash()}, journaledTxs(t, config.Journal))
+}
+
+// The metric must have the number of local transactions after every kind of
+// change, also when remote ones become local.
+func TestLocalTransactionsGauge(t *testing.T) {
+	previous := localGauge
+	t.Cleanup(func() { localGauge = previous }) // after the pool has stopped
+	localGauge = &metrics.StandardGauge{}
+	chain, keys := newUnreliableChain(t)
+	config := testTxPoolConfig
+	config.Journal = filepath.Join(t.TempDir(), "transactions.rlp")
+	config.AccountQueue = 2
+	journaled := transaction(readErrorsNonce, 100000, keys[0])
+	pool := newPoolWithJournal(t, config, chain, journaled)
+	check := func(want int, step string) {
+		t.Helper()
+		require.EqualValues(t, want, localGauge.Value(), step)
+		require.Equal(t, want, pool.all.LocalCount(), step)
+	}
+
+	require.NoError(t, pool.addRemoteSync(journaled))
+	require.NoError(t, pool.addRemoteSync(transaction(readErrorsNonce+1, 100000, keys[0])))
+	check(0, "remote transactions")
+	<-pool.requestReset(nil, nil)
+	check(2, "the retry makes the sender local")
+	require.NoError(t, pool.addRemoteSync(transaction(readErrorsNonce+3, 100000, keys[0])))
+	check(3, "a peer sends one of a local account, which has to wait")
+	require.NoError(t, pool.AddLocal(pricedTransaction(readErrorsNonce+3, 100000, big.NewInt(2), keys[0])))
+	check(3, "a waiting one is replaced")
+	require.NoError(t, pool.AddLocal(pricedTransaction(readErrorsNonce, 100000, big.NewInt(2), keys[0])))
+	check(3, "a pending one is replaced")
+
+	require.NoError(t, pool.addRemoteSync(transaction(0, 100000, keys[2])))
+	check(3, "another account")
+	require.NoError(t, pool.AddLocal(pricedTransaction(0, 100000, big.NewInt(2), keys[2])))
+	check(4, "a local one replaces a remote one")
+	pool.mu.Lock()
+	for hash := range pool.all.locals {
+		pool.removeTx(hash, true)
+	}
+	pool.mu.Unlock()
+	check(0, "all are removed")
 }
