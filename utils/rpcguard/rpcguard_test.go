@@ -32,6 +32,7 @@ func startNode(t *testing.T, modules ...string) *node.Node {
 	RemoveAdmin(cfg)
 	stack, err := node.New(cfg)
 	require.NoError(t, err)
+	RefuseNewServers(stack)
 	ProtectDebug(stack)
 	require.NoError(t, stack.Start())
 	t.Cleanup(func() { _ = stack.Close() })
@@ -86,5 +87,33 @@ func TestRemoveAdmin(t *testing.T) {
 		RemoveAdmin(cfg)
 		require.Equal(t, test.want, cfg.HTTPModules)
 		require.Equal(t, test.want, cfg.WSModules)
+	}
+}
+
+// A server that starts later must not get around the guards.
+func TestNoNewServers(t *testing.T) {
+	cfg := &node.Config{}
+	cfg.P2P.NoDiscovery = true
+	RemoveAdmin(cfg)
+	stack, err := node.New(cfg)
+	require.NoError(t, err)
+	defer func() { _ = stack.Close() }()
+	RefuseNewServers(stack)
+	require.NoError(t, stack.Start())
+	client, err := stack.Attach()
+	require.NoError(t, err)
+	defer client.Close()
+
+	modules := "admin,debug,personal"
+	for method, args := range map[string][]interface{}{
+		"admin_startHTTP": {"127.0.0.1", 0, "", modules, "*"},
+		"admin_startRPC":  {"127.0.0.1", 0, "", modules, "*"},
+		"admin_startWS":   {"127.0.0.1", 0, "*", modules},
+	} {
+		require.EqualError(t, client.Call(nil, method, args...), errNoNewServer.Error(), method)
+		require.EqualError(t, client.Call(nil, method), errNoNewServer.Error(), method)
+	}
+	for _, method := range []string{"admin_stopHTTP", "admin_stopWS", "admin_datadir"} {
+		require.NoError(t, client.Call(nil, method), method)
 	}
 }

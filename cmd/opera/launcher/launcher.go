@@ -441,6 +441,7 @@ func makeConfigNode(ctx *cli.Context, cfg *node.Config) *node.Node {
 	if err != nil {
 		utils.Fatalf("Failed to create the protocol stack: %v", err)
 	}
+	rpcguard.RefuseNewServers(stack)
 
 	return stack
 }

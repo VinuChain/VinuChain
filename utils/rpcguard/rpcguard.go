@@ -52,6 +52,22 @@ func ProtectDebug(stack *node.Node) {
 	}
 }
 
+var errNoNewServer = errors.New("can't start an RPC server on a running node: restart it with --http or --ws")
+
+// RefuseNewServers makes the admin calls that start an HTTP or WebSocket server
+// return an error. Such a server would offer the calls that RemoveAdmin and
+// ProtectDebug keep off the servers that start with the node.
+func RefuseNewServers(stack *node.Node) {
+	// Replaces the methods with the same names
+	stack.RegisterAPIs([]rpc.API{{Namespace: "admin", Version: "1.0", Service: blockedAdminAPI{}}})
+}
+
+type blockedAdminAPI struct{}
+
+func (blockedAdminAPI) StartHTTP(_, _, _, _, _ param) error { return errNoNewServer }
+func (blockedAdminAPI) StartRPC(_, _, _, _, _ param) error  { return errNoNewServer }
+func (blockedAdminAPI) StartWS(_, _, _, _ param) error      { return errNoNewServer }
+
 // param accepts any argument, or none.
 type param = *json.RawMessage
 
