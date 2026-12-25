@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math/big"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -15,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Fantom-foundation/go-opera/ethapi"
+	"github.com/Fantom-foundation/go-opera/evmcore"
 	"github.com/Fantom-foundation/go-opera/logger"
 )
 
@@ -113,4 +115,50 @@ func TestStateReadErrorsReachRPCClient(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Calls that use the transaction pool must return an error too if the pool
+// failed to read the sender, and must work again as soon as reads do.
+func TestPoolReadErrorsReachRPCClient(t *testing.T) {
+	logger.SetTestMode(t)
+	require := require.New(t)
+
+	env := newTestEnv(2, 3)
+	defer env.Close()
+
+	var (
+		ctx     = context.Background()
+		from    = env.Address(1)
+		pending = rpc.BlockNumberOrHashWithNumber(rpc.PendingBlockNumber)
+		root    = common.Hash(env.store.GetBlockState().FinalizedStateRoot)
+		nonce   = env.State().GetNonce(from)
+		api     = ethapi.NewPublicTransactionPoolAPI(env.EthAPI, new(ethapi.AddrLocker))
+		fail    atomic.Bool
+	)
+	raw, err := env.Transfer(1, 2, common.Big1).MarshalBinary()
+	require.NoError(err)
+
+	env.store.evm.Snaps = nil // read from the state trie
+	env.store.evm.EvmState = state.NewDatabase(failingReads{env.store.evm.EvmDb, func(key common.Hash) bool {
+		return fail.Load() && key != root
+	}})
+	config := evmcore.DefaultTxPoolConfig
+	config.Journal = ""
+	reader := env.Service.GetEvmStateReader()
+	pool := evmcore.NewTxPool(config, reader.Config(), reader)
+	defer pool.Stop()
+	env.txpool = pool
+
+	fail.Store(true)
+	_, err = api.GetTransactionCount(ctx, from, pending)
+	require.ErrorContains(err, "getDeleteStateObject")
+	_, err = api.SendRawTransaction(ctx, raw)
+	require.ErrorContains(err, "getDeleteStateObject")
+
+	fail.Store(false)
+	got, err := api.GetTransactionCount(ctx, from, pending)
+	require.NoError(err)
+	require.Equal(nonce, uint64(*got))
+	_, err = api.SendRawTransaction(ctx, raw)
+	require.NoError(err)
 }

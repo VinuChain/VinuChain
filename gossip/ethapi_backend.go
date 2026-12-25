@@ -401,7 +401,7 @@ func (b *EthAPIBackend) GetTransaction(ctx context.Context, txHash common.Hash) 
 }
 
 func (b *EthAPIBackend) GetPoolNonce(ctx context.Context, addr common.Address) (uint64, error) {
-	return b.svc.txpool.Nonce(addr), nil
+	return b.svc.txpool.Nonce(addr)
 }
 
 func (b *EthAPIBackend) Stats() (pending int, queued int) {
