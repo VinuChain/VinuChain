@@ -5,6 +5,10 @@ name: fuzz-nightly
 # ci.yml deliberately excludes. The generated corpus is persisted across runs as
 # a workflow artifact (30-day retention, independent of actions/cache eviction,
 # which drops entries unused for 7 days).
+#
+# GitHub disables scheduled workflows in public repos after 60 days without repo
+# activity. This one then stays off until someone runs
+# `gh workflow enable fuzz-nightly.yml`.
 
 on:
   schedule:

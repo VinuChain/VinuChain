@@ -1,0 +1,100 @@
+name: Keep CI caches warm
+
+# GitHub evicts a cache that has not been used for 7 days, and CI on elemont can
+# be idle for longer than that. This workflow restores the newest elemont Go
+# cache of each ci.yml job, which counts as use, so the first run after a quiet
+# spell is still fast and the fuzz job keeps its accumulated corpus.
+#
+# It only restores. It never saves a cache, builds, tests or fuzzes. On elemont a
+# job fails unless it finds the exact cache that ci.yml saved for the same commit.
+# Otherwise a changed key, path or job id in ci.yml would go unnoticed: this
+# workflow would keep the old caches alive while the new ones expire. If the
+# cache is just missing, re-run the latest elemont CI run (possible for 30 days),
+# or wait for the next push to elemont.
+#
+# GitHub disables scheduled workflows in public repos after 60 days without repo
+# activity. This one then stays off, and the caches expire, until someone runs
+# `gh workflow enable keep-ci-caches-warm.yml`. fuzz-nightly.yml needs the same.
+
+on:
+  schedule:
+    - cron: '41 3 */3 * *'      # every 3 days, so one missed run is harmless
+  workflow_dispatch: {}
+  pull_request:                 # PRs restore elemont's caches too
+    paths:
+      - '.github/workflows/keep-ci-caches-warm.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  restore:
+    name: restore ${{ matrix.job }} cache
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        # The ids of the ci.yml jobs that save a Go cache.
+        job: [build-test, race, vulncheck, lint, coverage, fuzz]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      # Must match "Locate Go caches" in ci.yml, including the order of the two
+      # paths below: GitHub finds a cache by its key and its exact path list.
+      - name: Locate Go caches
+        id: gocache
+        env:
+          JOB: ${{ matrix.job }}
+          GOSUM_HASH: ${{ hashFiles('go.sum') }}
+        run: |
+          base="go-${RUNNER_OS}-${RUNNER_ARCH}-${ImageOS}-$(go env GOVERSION)-${JOB}"
+          {
+            echo "mod=$(go env GOMODCACHE)"
+            echo "build=$(go env GOCACHE)"
+            echo "base=${base}"
+            echo "prefix=${base}-${GOSUM_HASH}"
+            echo "key=${base}-${GOSUM_HASH}-${GITHUB_SHA}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Restore Go caches
+        id: restore
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ${{ steps.gocache.outputs.mod }}
+            ${{ steps.gocache.outputs.build }}
+          key: ${{ steps.gocache.outputs.key }}
+          restore-keys: |
+            ${{ steps.gocache.outputs.prefix }}-
+            ${{ steps.gocache.outputs.base }}-
+
+      - name: Report
+        env:
+          JOB: ${{ matrix.job }}
+          EXPECTED: ${{ steps.gocache.outputs.key }}
+          MATCHED: ${{ steps.restore.outputs.cache-matched-key }}
+          EXACT: ${{ steps.restore.outputs.cache-hit }}
+          REF: ${{ github.ref }}
+        run: |
+          echo "Expected ${EXPECTED}"
+          echo "Matched  ${MATCHED:-none}"
+          fix="Re-run the latest elemont CI run (possible for 30 days), or wait for the next push to elemont."
+          if [ "$EXACT" = "true" ]; then
+            echo "Restored the cache of this commit."
+          elif [ "$REF" = "refs/heads/elemont" ]; then
+            echo "::error::The ${JOB} cache of this commit was not found. Check that the key, paths and job ids match ci.yml. If they do: ${fix}"
+            exit 1
+          elif [ -z "$MATCHED" ]; then
+            echo "::warning::No elemont Go cache found for the ${JOB} job. ${fix}"
+          else
+            echo "Restored an earlier cache, as expected outside elemont."
+          fi
