@@ -287,8 +287,7 @@ const startupBanner = `
 
 func printStartupBanner() {
 	fmt.Fprint(os.Stderr, startupBanner)
-	fmt.Fprintf(os.Stderr, "  Version: %d.%d.%d-%s\n\n",
-		params.VersionMajor, params.VersionMinor, params.VersionPatch, params.VersionMeta)
+	fmt.Fprintf(os.Stderr, "  Version: %s\n\n", params.VersionWithMeta())
 }
 
 // vinuChainMain is the main entry point into the system if no special subcommand is run.
