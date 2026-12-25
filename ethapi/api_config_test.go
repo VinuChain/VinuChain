@@ -36,27 +36,24 @@ func (b *configStubBackend) HeaderByNumber(_ context.Context, number rpc.BlockNu
 	return b.headers[uint64(number)], nil
 }
 
-func TestEthConfigReportsCurrentNextAndLastForks(t *testing.T) {
+// ethConfigTestChainConfig returns a config with every fork up to Prague active from
+// block 0, and the two Vinu forks active from the given blocks.
+func ethConfigTestChainConfig(vinuBLSBlock, vinuLatestEVMBlock int64) *params.ChainConfig {
 	cfg := *params.TestChainConfig
 	cfg.ChainID = big.NewInt(206)
-	cfg.HomesteadBlock = common.Big0
-	cfg.EIP150Block = common.Big0
-	cfg.EIP155Block = common.Big0
-	cfg.EIP158Block = common.Big0
-	cfg.ByzantiumBlock = common.Big0
-	cfg.ConstantinopleBlock = common.Big0
-	cfg.PetersburgBlock = common.Big0
-	cfg.IstanbulBlock = common.Big0
-	cfg.BerlinBlock = common.Big0
-	cfg.LondonBlock = common.Big0
 	cfg.ShanghaiBlock = common.Big0
 	cfg.CancunBlock = common.Big0
 	cfg.PragueBlock = common.Big0
-	cfg.VinuBLSBlock = big.NewInt(10)
-	cfg.VinuLatestEVMBlock = big.NewInt(20)
+	cfg.VinuBLSBlock = big.NewInt(vinuBLSBlock)
+	cfg.VinuLatestEVMBlock = big.NewInt(vinuLatestEVMBlock)
+	return &cfg
+}
+
+func TestEthConfigReportsCurrentNextAndLastForks(t *testing.T) {
+	cfg := ethConfigTestChainConfig(10, 20)
 
 	backend := &configStubBackend{
-		config: &cfg,
+		config: cfg,
 		current: evmcore.NewEvmBlock(&evmcore.EvmHeader{
 			Number: big.NewInt(12),
 			Hash:   common.HexToHash("0x12"),
@@ -103,26 +100,10 @@ func TestEthConfigReportsCurrentNextAndLastForks(t *testing.T) {
 }
 
 func TestEthConfigReportsDistinctNextAndLastFutureForks(t *testing.T) {
-	cfg := *params.TestChainConfig
-	cfg.ChainID = big.NewInt(206)
-	cfg.HomesteadBlock = common.Big0
-	cfg.EIP150Block = common.Big0
-	cfg.EIP155Block = common.Big0
-	cfg.EIP158Block = common.Big0
-	cfg.ByzantiumBlock = common.Big0
-	cfg.ConstantinopleBlock = common.Big0
-	cfg.PetersburgBlock = common.Big0
-	cfg.IstanbulBlock = common.Big0
-	cfg.BerlinBlock = common.Big0
-	cfg.LondonBlock = common.Big0
-	cfg.ShanghaiBlock = common.Big0
-	cfg.CancunBlock = common.Big0
-	cfg.PragueBlock = common.Big0
-	cfg.VinuBLSBlock = big.NewInt(10)
-	cfg.VinuLatestEVMBlock = big.NewInt(20)
+	cfg := ethConfigTestChainConfig(10, 20)
 
 	backend := &configStubBackend{
-		config: &cfg,
+		config: cfg,
 		current: evmcore.NewEvmBlock(&evmcore.EvmHeader{
 			Number: big.NewInt(5),
 			Hash:   common.HexToHash("0x05"),
@@ -150,23 +131,7 @@ func TestEthConfigReportsDistinctNextAndLastFutureForks(t *testing.T) {
 }
 
 func TestEthConfigHasNoNextAfterLastConfiguredFork(t *testing.T) {
-	cfg := *params.TestChainConfig
-	cfg.ChainID = big.NewInt(206)
-	cfg.HomesteadBlock = common.Big0
-	cfg.EIP150Block = common.Big0
-	cfg.EIP155Block = common.Big0
-	cfg.EIP158Block = common.Big0
-	cfg.ByzantiumBlock = common.Big0
-	cfg.ConstantinopleBlock = common.Big0
-	cfg.PetersburgBlock = common.Big0
-	cfg.IstanbulBlock = common.Big0
-	cfg.BerlinBlock = common.Big0
-	cfg.LondonBlock = common.Big0
-	cfg.ShanghaiBlock = common.Big0
-	cfg.CancunBlock = common.Big0
-	cfg.PragueBlock = common.Big0
-	cfg.VinuBLSBlock = common.Big0
-	cfg.VinuLatestEVMBlock = common.Big0
+	cfg := ethConfigTestChainConfig(0, 0)
 
 	header := &evmcore.EvmHeader{
 		Number: big.NewInt(25),
@@ -174,7 +139,7 @@ func TestEthConfigHasNoNextAfterLastConfiguredFork(t *testing.T) {
 		Time:   inter.FromUnix(250),
 	}
 	backend := &configStubBackend{
-		config:  &cfg,
+		config:  cfg,
 		current: evmcore.NewEvmBlock(header, nil),
 		headers: map[uint64]*evmcore.EvmHeader{
 			0:  {Number: big.NewInt(0), Hash: common.HexToHash("0x01"), Time: inter.FromUnix(1)},
