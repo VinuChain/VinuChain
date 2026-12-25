@@ -247,6 +247,11 @@ func (s *PublicTxTraceAPI) traceBlock(ctx context.Context, block *evmcore.EvmBlo
 							log.Debug("Cannot save sfc tx trace", "txHash", tx.Hash().String(), "err", saveErr)
 						}
 					}
+					if txHash == nil {
+						if err := s.replayTx(blockCtx, msg, stateDB, tx, i, receipts[i]); err != nil {
+							return nil, err
+						}
+					}
 				} else {
 					txTraces, err := s.traceTx(ctx, blockCtx, msg, stateDB, block, tx, index, receipts[i], s.b.ChainConfig())
 					// the state treats a failed read as empty, so the traces would be wrong
