@@ -20,7 +20,6 @@ import (
 	"crypto/ecdsa"
 	"errors"
 	"fmt"
-
 	"math/big"
 	"math/rand"
 	"os"

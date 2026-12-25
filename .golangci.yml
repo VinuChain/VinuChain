@@ -38,6 +38,21 @@ linters:
         path: '^eventcheck/basiccheck/basic_check\.go$'
         text: 'ST1012'
 
+formatters:
+  enable:
+    - gofmt
+  settings:
+    gofmt:
+      # Plain gofmt, without the extra rewrites of `gofmt -s`.
+      simplify: false
+  exclusions:
+    generated: lax
+    paths:
+      - gossip/contract
+      - payback/contract
+      # From upstream, which never formatted them.
+      - ^debug/trace(_fallback)?\.go$
+
 issues:
   # Cap so a single noisy file cannot hide everything else.
   max-issues-per-linter: 0

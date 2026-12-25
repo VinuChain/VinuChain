@@ -173,9 +173,9 @@ func TestSealEpoch_ElemontEmptyPubkeyValidatorSkipped(t *testing.T) {
 	rules := defaultRules()
 	rules.Upgrades.Elemont = true
 	s := newTestSealer(t, rules, []idx.ValidatorID{1}, iblockproc.ValidatorProfiles{
-		1: profile(100, []byte{0x01}),                            // valid pubkey
-		2: profile(100, nil),                                     // empty pubkey — must be skipped
-		3: profile(200, []byte{0x03, 0x04}),                      // valid pubkey
+		1: profile(100, []byte{0x01}),       // valid pubkey
+		2: profile(100, nil),                // empty pubkey — must be skipped
+		3: profile(200, []byte{0x03, 0x04}), // valid pubkey
 	})
 
 	_, newES := s.SealEpoch()
@@ -215,9 +215,9 @@ func TestSealEpoch_ElemontPubkeyValidationMalformedSkipped(t *testing.T) {
 	rules.Upgrades.Elemont = true
 	rules.Upgrades.ElemontPubkeyValidation = true
 	s := newTestSealer(t, rules, []idx.ValidatorID{1}, iblockproc.ValidatorProfiles{
-		1: profile(100, make([]byte, 65)),  // canonical-shape pubkey: type already 0xc0 in profile()
-		2: malformedProfile(100),           // val-16 shape: type=0x04, len(Raw)=64 — must be skipped
-		3: profile(200, make([]byte, 65)),  // canonical-shape pubkey
+		1: profile(100, make([]byte, 65)), // canonical-shape pubkey: type already 0xc0 in profile()
+		2: malformedProfile(100),          // val-16 shape: type=0x04, len(Raw)=64 — must be skipped
+		3: profile(200, make([]byte, 65)), // canonical-shape pubkey
 	})
 
 	_, newES := s.SealEpoch()
@@ -256,7 +256,7 @@ func TestSealEpoch_ElemontPubkeyValidation_StillSkipsEmpty(t *testing.T) {
 	rules.Upgrades.ElemontPubkeyValidation = true
 	s := newTestSealer(t, rules, []idx.ValidatorID{1}, iblockproc.ValidatorProfiles{
 		1: profile(100, make([]byte, 65)), // canonical: type=0xc0 + 65 raw bytes
-		2: profile(100, nil),               // empty — must be skipped
+		2: profile(100, nil),              // empty — must be skipped
 		3: profile(200, make([]byte, 65)), // canonical
 	})
 

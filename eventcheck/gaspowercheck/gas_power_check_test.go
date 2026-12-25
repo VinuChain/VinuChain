@@ -24,34 +24,34 @@ type mockEvent struct {
 }
 
 // dag.Event interface
-func (e *mockEvent) Epoch() idx.Epoch           { return e.epoch }
-func (e *mockEvent) Creator() idx.ValidatorID   { return e.creator }
-func (e *mockEvent) SelfParent() *hash.Event    { return e.selfParent }
-func (e *mockEvent) MedianTime() inter.Timestamp { return e.medianTime }
+func (e *mockEvent) Epoch() idx.Epoch                 { return e.epoch }
+func (e *mockEvent) Creator() idx.ValidatorID         { return e.creator }
+func (e *mockEvent) SelfParent() *hash.Event          { return e.selfParent }
+func (e *mockEvent) MedianTime() inter.Timestamp      { return e.medianTime }
 func (e *mockEvent) GasPowerLeft() inter.GasPowerLeft { return e.gasPowerLeft }
-func (e *mockEvent) GasPowerUsed() uint64        { return e.gasPowerUsed }
-func (e *mockEvent) Seq() idx.Event              { return 1 }
-func (e *mockEvent) Frame() idx.Frame            { return 0 }
-func (e *mockEvent) Lamport() idx.Lamport        { return 0 }
-func (e *mockEvent) Parents() hash.Events        { return nil }
-func (e *mockEvent) IsSelfParent(hash.Event) bool { return false }
-func (e *mockEvent) ID() hash.Event              { return hash.Event{} }
-func (e *mockEvent) String() string              { return "mockEvent" }
-func (e *mockEvent) Size() int                   { return 0 }
+func (e *mockEvent) GasPowerUsed() uint64             { return e.gasPowerUsed }
+func (e *mockEvent) Seq() idx.Event                   { return 1 }
+func (e *mockEvent) Frame() idx.Frame                 { return 0 }
+func (e *mockEvent) Lamport() idx.Lamport             { return 0 }
+func (e *mockEvent) Parents() hash.Events             { return nil }
+func (e *mockEvent) IsSelfParent(hash.Event) bool     { return false }
+func (e *mockEvent) ID() hash.Event                   { return hash.Event{} }
+func (e *mockEvent) String() string                   { return "mockEvent" }
+func (e *mockEvent) Size() int                        { return 0 }
 
 // inter.EventI additional interface
-func (e *mockEvent) Version() uint8                    { return 1 }
-func (e *mockEvent) NetForkID() uint16                 { return 0 }
-func (e *mockEvent) CreationTime() inter.Timestamp     { return e.medianTime }
-func (e *mockEvent) PrevEpochHash() *hash.Hash         { return nil }
-func (e *mockEvent) Extra() []byte                     { return nil }
-func (e *mockEvent) HashToSign() hash.Hash             { return hash.Hash{} }
-func (e *mockEvent) Locator() inter.EventLocator       { return inter.EventLocator{} }
-func (e *mockEvent) AnyTxs() bool                      { return false }
-func (e *mockEvent) AnyBlockVotes() bool               { return false }
-func (e *mockEvent) AnyEpochVote() bool                { return false }
-func (e *mockEvent) AnyMisbehaviourProofs() bool       { return false }
-func (e *mockEvent) PayloadHash() hash.Hash            { return hash.Hash{} }
+func (e *mockEvent) Version() uint8                { return 1 }
+func (e *mockEvent) NetForkID() uint16             { return 0 }
+func (e *mockEvent) CreationTime() inter.Timestamp { return e.medianTime }
+func (e *mockEvent) PrevEpochHash() *hash.Hash     { return nil }
+func (e *mockEvent) Extra() []byte                 { return nil }
+func (e *mockEvent) HashToSign() hash.Hash         { return hash.Hash{} }
+func (e *mockEvent) Locator() inter.EventLocator   { return inter.EventLocator{} }
+func (e *mockEvent) AnyTxs() bool                  { return false }
+func (e *mockEvent) AnyBlockVotes() bool           { return false }
+func (e *mockEvent) AnyEpochVote() bool            { return false }
+func (e *mockEvent) AnyMisbehaviourProofs() bool   { return false }
+func (e *mockEvent) PayloadHash() hash.Hash        { return hash.Hash{} }
 
 // TestCalcGasPower_GasRefundSaturation verifies that when a validator's GasRefund
 // is math.MaxUint64 (saturated by DirtyGasRefund) and prevGasPowerLeft > 0, the
