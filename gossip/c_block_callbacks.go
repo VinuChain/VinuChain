@@ -143,16 +143,17 @@ const warmUpProgressInterval = 10000
 
 // WarmUpPaybackCache fills s.paybackCache from the sealed blocks of the previous epoch
 // (E-1) and the current epoch (E). The cache exists only in memory, and the fee refunds
-// in new blocks depend on it. Without this, a restarted node would seal a different
+// in new blocks depend on it. Without this, a restarted node could seal a different
 // block.Root than its peers.
 //
 // It stops the node if data is missing, for example receipts that were never stored
-// because TxIndex was off. Only blocks missing at the start of the range are skipped,
-// because pruned and genesis-imported nodes don't have them.
+// because TxIndex was off. Only data at the start of the range may be missing, because
+// pruned and genesis-imported nodes don't have all old data. Those blocks are skipped
+// with a warning. If no block is readable, the cache stays empty.
 //
-// Known limit: a block that seals an epoch can change Economy.QuotaCacheAddress halfway.
-// The warm-up uses the old rules for the whole block, so it can miss stakes in that block.
-// See docs/payback-cache-restart-determinism.md.
+// Known limit: PaybackV2 and PaybackV2Patch change Economy.QuotaCacheAddress inside a
+// block. The warm-up uses the old rules for that whole block, so it can miss stakes in
+// it or add wrong ones. See docs/payback-cache-restart-determinism.md.
 func (s *Service) WarmUpPaybackCache() {
 	if s.paybackCache == nil {
 		return

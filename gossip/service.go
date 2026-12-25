@@ -669,7 +669,8 @@ func (s *Service) Start() error {
 		return errors.New("cannot halt snapsync and start fullsync")
 	}
 	s.RecoverEVM()
-	// This must run after RecoverEVM and before the node seals a new block.
+	// Fee refunds in new blocks depend on this cache, so fill it before the node seals
+	// one. payback_restart_recovery_test.go also checks that it runs after RecoverEVM.
 	s.WarmUpPaybackCache()
 	root := s.store.GetBlockState().FinalizedStateRoot
 	if !s.store.evm.HasStateDB(root) {
