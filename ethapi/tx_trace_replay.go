@@ -28,7 +28,8 @@ type BlockReplay struct {
 	Txs      []ReplayTx
 	VMConfig vm.Config
 	// Conditions are the ways in which releases processed such a block, the most
-	// likely one first. The block doesn't always tell which release it was.
+	// likely one first. Close to an upgrade there may be a second one, because the
+	// block doesn't tell which release processed it.
 	Conditions []ReplayConditions
 }
 
