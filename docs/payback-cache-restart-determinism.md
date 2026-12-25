@@ -417,17 +417,18 @@ emitted every 10000 blocks during the replay itself.
 
 **`gossip/payback_restart_recovery_test.go`** (structural pins, updated to the
 NEW correct wiring)
-- Group A (fix wiring): `TestServiceWarmsPaybackCacheBeforeForwardSealing`
+- How the warm-up works: `TestServiceWarmsPaybackCacheBeforeForwardSealing`
   (Start() calls `WarmUpPaybackCache` after `RecoverEVM` and before the block
   processor starts), `TestWarmUpReplaysCurrentEpochIntoLiveCache` (replays into
   the live `s.paybackCache` via `PrepareForBlock`/`AddTransaction`/`FinishBlock`
   with the `GetHistoryEpochState(FindBlockEpoch(b))` epoch derivation),
   `TestGetConsensusCallbacksPassesLiveWarmedCache`.
-- Group B (still-correct facts): `TestReexecCacheIsLocalAndNotInstalledIntoLiveCache`
+- What recovery must leave alone: `TestReexecCacheIsLocalAndNotInstalledIntoLiveCache`
   (re-execution keeps its own local cache; warm-up is the separate dedicated
   path), `TestReexecutionDoesNotReseal`,
-  `TestRecoverEVMOnlyReexecutesTrailingUnpersistedBlocks`,
-  `TestLiveBlockPathSealsReceiptsExactlyOnce`.
+  `TestRecoverEVMOnlyReexecutesTrailingUnpersistedBlocks`.
+- Who stores the receipts: `TestLiveBlockPathStoresReceipts` (the live block
+  processor).
 
 **`gossip/payback_restart_simulation_test.go`** (end-to-end)
 - `TestWarmUpPaybackCacheConvergesWithNeverRestartedNode` — seals real blocks

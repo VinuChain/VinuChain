@@ -2,6 +2,7 @@ package payback
 
 import (
 	"crypto/ecdsa"
+	"maps"
 	"math/big"
 	"testing"
 	"time"
@@ -13,54 +14,10 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 )
 
-// ============================================================================
-// M1 PaybackCache restart-determinism — RESOLVED
-//
-// Audit findings A1 (HIGH) / T2 (HIGH):
-//   "PaybackCache is volatile yet feeds consensus state (restart-determinism
-//    hypothesis). A validator that restarts mid-epoch loses its accumulated
-//    PaybackUsedMap and would compute a *larger* available payback (quotaUsed=0)
-//    for subsequent blocks than a peer that never restarted."
-//
-// VERDICT: A1 CONFIRMED as a real consensus bug, then FIXED (Option A — replay
-// the previous and current epochs on startup, no schema change).
-//
-// The confirmed forward-sealing causal chain was:
-//
-//   1. On startup, svc.paybackCache is constructed EMPTY (service.go,
-//      NewPaybackCache with no warm-up). ReexecuteBlocks used a LOCAL
-//      reexecCache and did NOT install accumulated quotaUsed back into
-//      svc.paybackCache.
-//   2. GetConsensusCallbacks (via engine.Bootstrap) passed the still-empty
-//      svc.paybackCache into the block processor.
-//   3. The first NEW block sealed after restart read quotaUsed=0 →
-//      GetAvailablePaybackByAddress returned the FULL epoch quota →
-//      larger FeeRefund → larger AddBalance (state_transition.go) → different
-//      block.Root than non-restarted peers → consensus split.
-//
-// THE FIX (gossip/service.go Start() → gossip/c_block_callbacks.go
-// WarmUpPaybackCache): after RecoverEVM and before the engine starts sealing,
-// the already-sealed (tx, receipt) pairs of the previous and current epochs are
-// replayed through the LIVE svc.paybackCache via
-// PrepareForBlock/AddTransaction/FinishBlock — exactly the lifecycle the live
-// block processor uses, with the per-block epoch derived from
-// GetHistoryEpochState(FindBlockEpoch(b)).Epoch (the same derivation
-// ReexecuteBlocks uses). The warmed PaybackUsedMap and StakesMap therefore equal
-// a never-restarted node's for these epochs, so the first new block seals an
-// identical FeeRefund and block.Root.
-//
-// WHAT WAS NEVER BROKEN (and is still correct):
-//   - Already-sealed receipts are never recomputed post-restart (pinned in
-//     gossip/payback_restart_recovery_test.go).
-//   - At an epoch boundary PaybackUsedMap resets to zero, so its part of the
-//     bug was always bounded to one epoch
-//     (TestPaybackUsedMapResetsAtEpochBoundary). StakesMap keeps earlier epochs
-//     (TestWarmUpReconstructsStakesMapForPreviousEpoch).
-//
-// The tests below now assert CONVERGENCE: a restarted-then-warmed cache produces
-// the same quotaUsed (and therefore the same available payback / FeeRefund /
-// AddBalance / block.Root) as a never-restarted cache.
-// ============================================================================
+// The tests in this file check what a restarted node has in its new PaybackCache:
+// nothing until sealed blocks are replayed into it, then the same values as a node
+// that never restarted. With other values it could refund a different fee in a new
+// block and split from its peers. See docs/payback-cache-restart-determinism.md.
 
 // makeRefundTx builds a signed tx and a successful receipt carrying feeRefund
 // wei, with the sender cached so tx.From() returns the signer address — exactly
@@ -147,47 +104,11 @@ func signStakeTx(t *testing.T, key *ecdsa.PrivateKey, nonce uint64, stakeAmount 
 	}
 }
 
-// sumStakesForEpoch returns the per-address sum of recorded stake amounts for the
-// given epoch as decimal strings (pointer-identity-independent for require.Equal).
-func sumStakesForEpoch(pc *PaybackCache, epoch idx.Epoch) map[common.Address]string {
-	pc.mu.RLock()
-	defer pc.mu.RUnlock()
-	out := make(map[common.Address]string)
-	es, ok := pc.StakesMap[epoch]
-	if !ok {
-		return out
-	}
-	for addr, stakes := range es.StakesByAddress {
-		sum := big.NewInt(0)
-		for _, st := range stakes {
-			sum.Add(sum, st.Amount)
-		}
-		out[addr] = sum.String()
-	}
-	return out
-}
-
-// TestWarmUpReconstructsStakesMapForPreviousEpoch is the cache-layer property
-// test for StakesMap[E-1] reconstruction (audit rework). It pins that replaying
-// the already-sealed blocks of BOTH epoch E-1 and epoch E reconstructs StakesMap
-// for the PREVIOUS epoch E-1, not only the current epoch E.
-//
-// An address that staked in BOTH E-1 and E takes different branches in
-// calculateFullDurationLocked depending on whether StakesMap[E-1] is populated
-// (getSumStakeByAddressSplitLocked returns sumPrev>0 → prevEpochState.Duration()
-// branch; sumPrev==0 → time-since-last-stake branch). A warm-up that replayed
-// only epoch E would leave StakesMap[E-1] empty → wrong branch → wrong
-// fullDuration → wrong FeeRefund → consensus split.
-//
-// This is a cache-layer property check with an explicit CONTRAST leg: a third
-// cache replays only epoch E's blocks (the shape of a hypothetical broken
-// warm-up) and must end with StakesMap[E-1] empty — demonstrating in-test that
-// the E-1..E replay window is what the property hinges on, not merely that two
-// identical replays agree. The production start-block selection itself is
-// pinned by the gossip-level
-// TestWarmUpReconstructsStakesMapForPreviousEpochEndToEnd, which drives
-// WarmUpPaybackCache directly (the audit finding P1 claiming an epoch-E-only
-// start was REFUTED).
+// TestWarmUpReconstructsStakesMapForPreviousEpoch checks that replaying epochs E-1
+// and E rebuilds the stakes of both. calculateFullDurationLocked takes a different
+// branch when an address has stakes in both epochs. A third cache replays only
+// epoch E and must end without stakes for E-1, which shows that the replayed epochs
+// make the difference.
 func TestWarmUpReconstructsStakesMapForPreviousEpoch(t *testing.T) {
 	const prevEpoch = idx.Epoch(4)
 	const curEpoch = idx.Epoch(5)
@@ -245,9 +166,7 @@ func TestWarmUpReconstructsStakesMapForPreviousEpoch(t *testing.T) {
 	}
 	replayAll(restarted)
 
-	// CONTRAST LEG: an epoch-E-only replay (the hypothetical broken warm-up
-	// shape) must leave StakesMap[E-1] EMPTY — proving the property below is
-	// decided by the replay window, not satisfied by any replay whatsoever.
+	// Replaying only epoch E must leave E-1 without stakes.
 	eOnly, err := NewPaybackCache(&stubStore{}, 0)
 	if err != nil {
 		t.Fatalf("NewPaybackCache: %v", err)
@@ -264,17 +183,17 @@ func TestWarmUpReconstructsStakesMapForPreviousEpoch(t *testing.T) {
 		}
 		eOnly.FinishBlock()
 	}
-	if got := sumStakesForEpoch(eOnly, prevEpoch); len(got) != 0 {
-		t.Fatalf("epoch-E-only replay unexpectedly populated StakesMap[E-1] (%v); the convergence property below would be vacuous", got)
+	if got := eOnly.SnapshotStakesByEpoch(prevEpoch); len(got) != 0 {
+		t.Fatalf("epoch-E-only replay unexpectedly populated StakesMap[E-1] (%v)", got)
 	}
-	if got := sumStakesForEpoch(eOnly, curEpoch); len(got) == 0 {
-		t.Fatal("epoch-E-only replay must still populate StakesMap[E]; contrast leg is broken otherwise")
+	if got := eOnly.SnapshotStakesByEpoch(curEpoch); len(got) == 0 {
+		t.Fatal("epoch-E-only replay must still populate StakesMap[E]")
 	}
 
 	// The never-restarted node MUST hold StakesMap for BOTH E-1 and E
 	// (cleanupOldEpochsLocked preserves epoch >= E-2). Assert non-vacuously.
-	warmPrev := sumStakesForEpoch(warm, prevEpoch)
-	warmCur := sumStakesForEpoch(warm, curEpoch)
+	warmPrev := warm.SnapshotStakesByEpoch(prevEpoch)
+	warmCur := warm.SnapshotStakesByEpoch(curEpoch)
 	if len(warmPrev) == 0 {
 		t.Fatal("never-restarted cache must hold StakesMap[E-1]; test would be vacuous otherwise")
 	}
@@ -283,17 +202,13 @@ func TestWarmUpReconstructsStakesMapForPreviousEpoch(t *testing.T) {
 	}
 
 	// The restarted-then-warmed cache must reconstruct BOTH epochs identically.
-	gotPrev := sumStakesForEpoch(restarted, prevEpoch)
-	gotCur := sumStakesForEpoch(restarted, curEpoch)
+	gotPrev := restarted.SnapshotStakesByEpoch(prevEpoch)
+	gotCur := restarted.SnapshotStakesByEpoch(curEpoch)
 
-	if len(gotPrev) == 0 {
-		t.Fatal("CONVERGENCE FAILURE: warmed cache StakesMap[E-1] is EMPTY — the warm-up replayed only epoch E. " +
-			"An address that staked in both E-1 and E would take a different duration branch → different FeeRefund → split.")
-	}
-	if !equalStakeSums(warmPrev, gotPrev) {
+	if !maps.Equal(warmPrev, gotPrev) {
 		t.Fatalf("StakesMap[E-1] mismatch: never-restarted=%v warmed=%v", warmPrev, gotPrev)
 	}
-	if !equalStakeSums(warmCur, gotCur) {
+	if !maps.Equal(warmCur, gotCur) {
 		t.Fatalf("StakesMap[E] mismatch: never-restarted=%v warmed=%v", warmCur, gotCur)
 	}
 
@@ -309,40 +224,17 @@ func TestWarmUpReconstructsStakesMapForPreviousEpoch(t *testing.T) {
 	}
 }
 
-// equalStakeSums compares two address→decimal-string stake-sum maps.
-func equalStakeSums(a, b map[common.Address]string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for k, v := range a {
-		if b[k] != v {
-			return false
-		}
-	}
-	return true
-}
-
-// TestForwardSealingConvergesAfterMidEpochRestart is the success-criterion test
-// for the A1 fix. It models the exact production scenario:
-//
-//   - A never-restarted "warm" node accumulates quotaUsed across earlier
-//     intra-epoch blocks (via AddTransaction, the live mechanism).
-//   - A "restarted" node starts with an EMPTY cache (as svc.paybackCache is
-//     constructed) and then runs the warm-up: it replays the SAME already-sealed
-//     (tx, receipt) pairs of the current epoch through AddTransaction, as
-//     WarmUpPaybackCache does (which also replays the previous epoch).
-//
-// After warm-up, both caches must report the SAME quotaUsed for the next
-// (to-be-sealed) block. Identical quotaUsed → identical available payback →
-// identical FeeRefund → identical AddBalance → identical block.Root. No split.
+// TestForwardSealingConvergesAfterMidEpochRestart checks that a restarted cache,
+// after replaying the sealed blocks of the epoch, has the same quotaUsed for the
+// next block as a cache that never restarted.
 func TestForwardSealingConvergesAfterMidEpochRestart(t *testing.T) {
 	const epoch = idx.Epoch(5)
 	rules := opera.Rules{}
 	blockTime := time.Now()
 
 	// Two already-sealed blocks earlier in the epoch, each consuming quota for a
-	// different sender. PaybackUsedMap is keyed per address, so per-address
-	// convergence is the exact consensus property the fix must guarantee.
+	// different sender. PaybackUsedMap is keyed per address, so the two caches must
+	// agree for each address.
 	tx1, rcpt1, addr1 := makeRefundTx(t, big.NewInt(300))
 	tx2, rcpt2, addr2 := makeRefundTx(t, big.NewInt(200))
 	txs := []*types.Transaction{tx1, tx2}
@@ -360,20 +252,18 @@ func TestForwardSealingConvergesAfterMidEpochRestart(t *testing.T) {
 		}
 	}
 
-	// ---- Warm cache: node that never restarted. ----
+	// The node that never restarted.
 	warm, err := NewPaybackCache(&stubStore{}, 0)
 	if err != nil {
 		t.Fatalf("NewPaybackCache: %v", err)
 	}
 	replay(warm)
 
-	// ---- Restarted cache: starts empty, then runs the warm-up replay. ----
+	// The restarted node starts empty, then replays the same blocks.
 	restarted, err := NewPaybackCache(&stubStore{}, 0)
 	if err != nil {
 		t.Fatalf("NewPaybackCache: %v", err)
 	}
-	// Sanity: a fresh cache really is empty before warm-up (the pre-fix state
-	// that produced the divergence).
 	restarted.PrepareForBlock(epoch, rules, blockTime)
 	restarted.mu.RLock()
 	preWarm := restarted.getQuotaUsedLocked(addr1)
@@ -382,10 +272,9 @@ func TestForwardSealingConvergesAfterMidEpochRestart(t *testing.T) {
 	if preWarm.Sign() != 0 {
 		t.Fatalf("fresh cache must be empty before warm-up, got %s", preWarm)
 	}
-	// Warm-up: replay the SAME already-sealed blocks into the live cache.
 	replay(restarted)
 
-	// ---- Next block to be sealed: both caches must agree per address. ----
+	// Both caches must agree on the next block.
 	warm.PrepareForBlock(epoch, rules, blockTime)
 	restarted.PrepareForBlock(epoch, rules, blockTime)
 	defer warm.FinishBlock()
@@ -399,8 +288,7 @@ func TestForwardSealingConvergesAfterMidEpochRestart(t *testing.T) {
 		restartedUsed := restarted.getQuotaUsedLocked(a)
 		restarted.mu.RUnlock()
 		if warmUsed.Cmp(restartedUsed) != 0 {
-			t.Fatalf("CONVERGENCE FAILURE for %s: warm quotaUsed=%s, restarted (warmed) quotaUsed=%s — "+
-				"the A1 fix is broken; a mid-epoch restart would seal a different block.Root",
+			t.Fatalf("quotaUsed mismatch for %s: never-restarted=%s warmed=%s",
 				a.Hex(), warmUsed, restartedUsed)
 		}
 	}
@@ -420,9 +308,8 @@ func TestForwardSealingConvergesAfterMidEpochRestart(t *testing.T) {
 	}
 }
 
-// TestPaybackCacheIsVolatileWithinEpoch demonstrates the cache-layer volatility
-// as an isolated property: accumulated quotaUsed in a warm cache differs from a
-// freshly-constructed one at mid-epoch. This underpins the confirmed bug.
+// TestPaybackCacheIsVolatileWithinEpoch shows why the warm-up is needed: a new
+// cache does not have the quota already used in the epoch.
 func TestPaybackCacheIsVolatileWithinEpoch(t *testing.T) {
 	const epoch = idx.Epoch(5)
 	rules := opera.Rules{}
