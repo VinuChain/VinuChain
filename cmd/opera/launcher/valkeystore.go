@@ -14,6 +14,7 @@ import (
 
 	"github.com/Fantom-foundation/go-opera/inter/validatorpk"
 	"github.com/Fantom-foundation/go-opera/valkeystore"
+	"github.com/Fantom-foundation/go-opera/valkeystore/encryption"
 )
 
 func addFakeValidatorKey(_ *cli.Context, key *ecdsa.PrivateKey, pubkey validatorpk.PubKey, valKeystore valkeystore.RawKeystoreI) {
@@ -24,6 +25,32 @@ func addFakeValidatorKey(_ *cli.Context, key *ecdsa.PrivateKey, pubkey validator
 			utils.Fatalf("Failed to add fake validator key: %v", err)
 		}
 	}
+}
+
+// storeValidatorKey adds a new key to the keystore and checks that it can be
+// read back. It clears every copy it used, including the given key, so the
+// caller must not use the key afterwards.
+func storeValidatorKey(valKeystore valkeystore.RawKeystoreI, key *ecdsa.PrivateKey, password string) (validatorpk.PubKey, error) {
+	pubkey := validatorpk.PubKey{
+		Raw:  crypto.FromECDSAPub(&key.PublicKey),
+		Type: validatorpk.Types.Secp256k1,
+	}
+	plain := &encryption.PrivateKey{
+		Type:    pubkey.Type,
+		Bytes:   crypto.FromECDSA(key),
+		Decoded: key,
+	}
+	defer plain.Zero()
+
+	if err := valKeystore.Add(pubkey, plain.Bytes, password); err != nil {
+		return validatorpk.PubKey{}, fmt.Errorf("failed to create account: %w", err)
+	}
+	readBack, err := valKeystore.Get(pubkey, password)
+	if err != nil {
+		return validatorpk.PubKey{}, fmt.Errorf("failed to decrypt the account: %w", err)
+	}
+	readBack.Zero()
+	return pubkey, nil
 }
 
 func getValKeystoreDir(cfg node.Config) string {

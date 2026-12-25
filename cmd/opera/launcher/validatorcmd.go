@@ -98,36 +98,11 @@ func validatorKeyCreate(ctx *cli.Context) error {
 	if err != nil {
 		utils.Fatalf("Failed to create account: %v", err)
 	}
-	privateKey := crypto.FromECDSA(privateKeyECDSA)
-	defer func() {
-		for i := range privateKey {
-			privateKey[i] = 0
-		}
-		if privateKeyECDSA.D != nil {
-			privateKeyECDSA.D.SetUint64(0)
-		}
-	}()
-	publicKey := validatorpk.PubKey{
-		Raw:  crypto.FromECDSAPub(&privateKeyECDSA.PublicKey),
-		Type: validatorpk.Types.Secp256k1,
-	}
 
 	valKeystore := valkeystore.NewDefaultFileRawKeystore(path.Join(getValKeystoreDir(cfg.Node), "validator"))
-	err = valKeystore.Add(publicKey, privateKey, password)
+	publicKey, err := storeValidatorKey(valKeystore, privateKeyECDSA, password)
 	if err != nil {
-		utils.Fatalf("Failed to create account: %v", err)
-	}
-
-	// Sanity check — wipe decrypted key immediately after verification
-	sanityKey, err := valKeystore.Get(publicKey, password)
-	if err != nil {
-		utils.Fatalf("Failed to decrypt the account: %v", err)
-	}
-	if sanityKey != nil {
-		for i := range sanityKey.Bytes {
-			sanityKey.Bytes[i] = 0
-		}
-		sanityKey.Decoded = nil
+		utils.Fatalf("%v", err)
 	}
 
 	fmt.Printf("\nYour new key was generated\n\n")

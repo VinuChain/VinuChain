@@ -17,6 +17,7 @@
 package launcher
 
 import (
+	"crypto/ecdsa"
 	"errors"
 	"fmt"
 
@@ -32,6 +33,8 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/log"
 	"gopkg.in/urfave/cli.v1"
+
+	"github.com/Fantom-foundation/go-opera/valkeystore/encryption"
 )
 
 var (
@@ -381,12 +384,19 @@ func accountImport(ctx *cli.Context) error {
 	passphrase := getPassPhrase("Your new account is locked with a password. Please give a password. Do not forget this password.", true, 0, utils.MakePasswordList(ctx))
 
 	ks := stack.AccountManager().Backends(keystore.KeyStoreType)[0].(*keystore.KeyStore)
-	acct, err := ks.ImportECDSA(key, passphrase)
+	acct, err := importAccountKey(ks, key, passphrase)
 	if err != nil {
 		utils.Fatalf("Could not create the account: %v", err)
 	}
 	fmt.Printf("Address: {%x}\n", acct.Address)
 	return nil
+}
+
+// importAccountKey adds the key to the keystore and clears it, so the caller
+// must not use the key afterwards.
+func importAccountKey(ks *keystore.KeyStore, key *ecdsa.PrivateKey, passphrase string) (accounts.Account, error) {
+	defer (&encryption.PrivateKey{Decoded: key}).Zero()
+	return ks.ImportECDSA(key, passphrase)
 }
 
 func FindAccountKeypath(addr common.Address, keydir string) (keypath string, err error) {

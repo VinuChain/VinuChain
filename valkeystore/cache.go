@@ -98,7 +98,7 @@ func (c *CachedKeystore) Lock(pubkey validatorpk.PubKey) {
 	idx := c.idxOf(pubkey)
 	if key, ok := c.cache[idx]; ok {
 		if key != nil {
-			zeroPrivateKey(key)
+			key.Zero()
 		}
 		delete(c.cache, idx)
 	}
