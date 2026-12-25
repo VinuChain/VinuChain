@@ -23,7 +23,7 @@ import (
 //    for subsequent blocks than a peer that never restarted."
 //
 // VERDICT: A1 CONFIRMED as a real consensus bug, then FIXED (Option A — replay
-// the current epoch on startup, no schema change).
+// the previous and current epochs on startup, no schema change).
 //
 // The confirmed forward-sealing causal chain was:
 //
@@ -32,7 +32,7 @@ import (
 //      reexecCache and did NOT install accumulated quotaUsed back into
 //      svc.paybackCache.
 //   2. GetConsensusCallbacks (via engine.Bootstrap) passed the still-empty
-//      svc.paybackCache into every future block processor.
+//      svc.paybackCache into the block processor.
 //   3. The first NEW block sealed after restart read quotaUsed=0 →
 //      GetAvailablePaybackByAddress returned the FULL epoch quota →
 //      larger FeeRefund → larger AddBalance (state_transition.go) → different
@@ -40,19 +40,22 @@ import (
 //
 // THE FIX (gossip/service.go Start() → gossip/c_block_callbacks.go
 // WarmUpPaybackCache): after RecoverEVM and before the engine starts sealing,
-// the current epoch's already-sealed (tx, receipt) pairs are replayed through
-// the LIVE svc.paybackCache via PrepareForBlock/AddTransaction/FinishBlock —
-// exactly the lifecycle the live block processor uses, with the per-block epoch
-// derived from GetHistoryEpochState(FindBlockEpoch(b)).Epoch (the same
-// derivation ReexecuteBlocks uses). The warmed PaybackUsedMap therefore equals a
-// never-restarted node's accumulation at head, so the first new block seals an
+// the already-sealed (tx, receipt) pairs of the previous and current epochs are
+// replayed through the LIVE svc.paybackCache via
+// PrepareForBlock/AddTransaction/FinishBlock — exactly the lifecycle the live
+// block processor uses, with the per-block epoch derived from
+// GetHistoryEpochState(FindBlockEpoch(b)).Epoch (the same derivation
+// ReexecuteBlocks uses). The warmed PaybackUsedMap and StakesMap therefore equal
+// a never-restarted node's for these epochs, so the first new block seals an
 // identical FeeRefund and block.Root.
 //
 // WHAT WAS NEVER BROKEN (and is still correct):
 //   - Already-sealed receipts are never recomputed post-restart (pinned in
 //     gossip/payback_restart_recovery_test.go).
-//   - At an epoch boundary all caches reset to zero, so the bug was always
-//     bounded to one epoch (TestPaybackUsedMapResetsAtEpochBoundary).
+//   - At an epoch boundary PaybackUsedMap resets to zero, so its part of the
+//     bug was always bounded to one epoch
+//     (TestPaybackUsedMapResetsAtEpochBoundary). StakesMap keeps earlier epochs
+//     (TestWarmUpReconstructsStakesMapForPreviousEpoch).
 //
 // The tests below now assert CONVERGENCE: a restarted-then-warmed cache produces
 // the same quotaUsed (and therefore the same available payback / FeeRefund /
@@ -235,7 +238,7 @@ func TestWarmUpReconstructsStakesMapForPreviousEpoch(t *testing.T) {
 	replayAll(warm)
 
 	// Restarted node: empty cache, then warm-up replays the SAME blocks
-	// (including epoch E-1's stake block — this is the P1 fix).
+	// (including epoch E-1's stake block).
 	restarted, err := NewPaybackCache(&stubStore{}, 0)
 	if err != nil {
 		t.Fatalf("NewPaybackCache: %v", err)
@@ -326,8 +329,8 @@ func equalStakeSums(a, b map[common.Address]string) bool {
 //     intra-epoch blocks (via AddTransaction, the live mechanism).
 //   - A "restarted" node starts with an EMPTY cache (as svc.paybackCache is
 //     constructed) and then runs the warm-up: it replays the SAME already-sealed
-//     (tx, receipt) pairs of the current epoch through AddTransaction — exactly
-//     what WarmUpPaybackCache does.
+//     (tx, receipt) pairs of the current epoch through AddTransaction, as
+//     WarmUpPaybackCache does (which also replays the previous epoch).
 //
 // After warm-up, both caches must report the SAME quotaUsed for the next
 // (to-be-sealed) block. Identical quotaUsed → identical available payback →
@@ -345,8 +348,8 @@ func TestForwardSealingConvergesAfterMidEpochRestart(t *testing.T) {
 	txs := []*types.Transaction{tx1, tx2}
 	rcpts := []*types.Receipt{rcpt1, rcpt2}
 
-	// replay mirrors WarmUpPaybackCache: one PrepareForBlock/AddTransaction/
-	// FinishBlock cycle per already-sealed block of the current epoch.
+	// replay mirrors the current-epoch part of WarmUpPaybackCache: one
+	// PrepareForBlock/AddTransaction/FinishBlock cycle per already-sealed block.
 	replay := func(pc *PaybackCache) {
 		for i := range txs {
 			pc.PrepareForBlock(epoch, rules, blockTime)
@@ -468,9 +471,9 @@ func TestPaybackCacheIsVolatileWithinEpoch(t *testing.T) {
 	}
 }
 
-// TestPaybackUsedMapResetsAtEpochBoundary proves that warm and fresh caches
-// converge at epoch boundaries. This bounds the A1 bug to within a single epoch:
-// a restart that lands ON or AFTER an epoch boundary cannot diverge at all.
+// TestPaybackUsedMapResetsAtEpochBoundary proves that the PaybackUsedMap of warm
+// and fresh caches converges at epoch boundaries: after a restart that lands on or
+// immediately after an epoch boundary, quotaUsed does not diverge.
 func TestPaybackUsedMapResetsAtEpochBoundary(t *testing.T) {
 	rules := opera.Rules{}
 	blockTime := time.Now()

@@ -1,6 +1,6 @@
 # PaybackCache Restart Determinism — Analysis, Confirmed Bug & Fix
 
-**Audit refs:** A1 (HIGH), T2 (HIGH) — `reports/vinuchain-audit-2026-06-10/01-VinuChain.md`
+**Audit refs:** A1 (HIGH), T2 (HIGH) — private audit report of 2026-06-10
 **Status:** hypothesis "a mid-epoch restart can change consensus output" — **CONFIRMED, then RESOLVED (Option A — startup replay, no schema change).**
 
 > **Revision note.** An earlier version of this document (commit 92abc8a) incorrectly
@@ -11,9 +11,8 @@
 >
 > **Fix note.** The forward-sealing divergence described below is now fixed by a
 > startup cache warm-up (`gossip/service.go` → `gossip/c_block_callbacks.go`
-> `WarmUpPaybackCache`). See **Resolution** at the bottom. The fix is committed on
-> branch `audit-impl` but **not pushed**; it requires owner fakenet/testnet
-> validation and a coordinated upgrade before any deploy.
+> `WarmUpPaybackCache`). See **Resolution** at the bottom. The fix is commit
+> `a253958`, first tagged in `v2.0.39-elemont`.
 
 ---
 
@@ -32,7 +31,7 @@ The question: does a mid-epoch restart cause a validator to compute different
 
 ## Confirmed bug — exact causal chain
 
-All file:line citations are to the `audit-impl` worktree.
+All file:line citations are to commit `6ed2591`, the one just before the fix.
 
 ### Step 1 — Live cache is constructed empty on startup
 
@@ -56,7 +55,7 @@ This `reexecCache` is a local variable. It accumulates `quotaUsed` across the
 re-derived trailing blocks — but it is **never assigned to `s.paybackCache`** and
 goes out of scope when `ReexecuteBlocks` returns. `s.paybackCache` remains empty.
 
-### Step 3 — GetConsensusCallbacks passes the still-empty live cache to every block processor
+### Step 3 — GetConsensusCallbacks passes the still-empty live cache to the block processor
 
 `gossip/c_block_callbacks.go:61`:
 ```go
@@ -64,7 +63,8 @@ s.paybackCache,   // ← this is the empty live cache
 ```
 is passed to `newBlockProcessor`. This is called once from
 `engine.Bootstrap(svc.GetConsensusCallbacks())` (`cmd/opera/launcher/launcher.go:398`),
-which happens **after** `RecoverEVM` completes in `Start()` — so by the time the
+which runs before `Start()` and delivers no blocks. Blocks are delivered
+once `Start()` has run `RecoverEVM` and started the handler — so by the time the
 engine begins delivering new blocks for sealing, the live cache is still empty.
 
 ### Step 4 — Empty cache produces excess FeeRefund in forward sealing
@@ -77,7 +77,7 @@ availablePayback := paybackCache.GetAvailablePaybackByAddress(msg.From(), evm)
 ```
 
 `GetAvailablePaybackByAddress` returns `paybackSum - quotaUsed`
-(`payback/payback_cache.go`).
+(`payback/payback_cache.go:561`).
 
 With a **warm** cache (non-restarted node): `quotaUsed = X` (accumulated over
 intra-epoch blocks) → `availablePayback = paybackSum - X`.
@@ -96,8 +96,11 @@ if feeRefund.Sign() > 0 {
 st.state.AddBalance(st.msg.From(), remaining)   // ← state trie mutation
 ```
 
-A larger `availablePayback` → larger `feeRefund` → larger `remaining` →
-`AddBalance` credits **more wei** to the sender's account.
+When the base fee is not above its floor, `refundGas` pays the smaller of the fee
+and `availablePayback` (above the floor it pays no refund). So when the fee is
+higher than the quota that is really left, a larger `availablePayback` → larger
+`feeRefund` → larger `remaining` → `AddBalance` credits **more wei** to the
+sender's account.
 
 ### Step 6 — The state trie difference is consensus-sealed
 
@@ -109,7 +112,7 @@ All `AddBalance` mutations are hashed into `newStateHash` → `evmBlock.Root` �
 `block.Root` (`gossip/block_processor.go:610`).
 
 `block.Root` is consensus-sealed. A different `AddBalance` → different
-`block.Root` → **receipts-root mismatch → full consensus split** (per CLAUDE.md).
+`block.Root` → **state-root mismatch → full consensus split**.
 
 ### Secondary effect — validator fee accounting also diverges
 
@@ -132,9 +135,11 @@ It does not call `SetReceipts` and commits trailing state under the already-seal
 therefore never overwritten. The bug is exclusively in **forward sealing** of
 new blocks after restart.
 
-At epoch boundaries all caches (warm or fresh) converge to zero
-(`cleanupOldEpochsLocked`), so a restart that lands on or immediately after an
-epoch boundary does not diverge.
+At epoch boundaries `PaybackUsedMap` is reset on every node
+(`cleanupOldEpochsLocked`), so `quotaUsed` does not diverge after a restart that
+lands on or immediately after an epoch boundary. `StakesMap` is different: it keeps
+earlier epochs, so such a restart still lost the previous epoch's stakes (see
+**The warm-up** below).
 
 ---
 
@@ -145,36 +150,34 @@ epoch boundary does not diverge.
 | **Scope** | State-root-affecting (not RPC-only) |
 | **Mechanism** | `AddBalance` before `statedb.Commit` → enters Merkle trie → `block.Root` |
 | **Consequence** | Chain split: restarted validator seals a different `block.Root` than peers |
-| **Preconditions** | (a) `Upgrades.Podgorica` active (FeeRefund enabled); (b) validator restarts mid-epoch; (c) an address that accumulated FeeRefund earlier in the epoch submits another tx post-restart |
-| **Epoch boundary** | No divergence if restart lands at or after an epoch boundary (PaybackUsedMap resets to zero for all nodes) |
-| **Practical frequency** | Mid-epoch restarts occur on every upgrade, crash recovery, or routine maintenance; condition (c) is met whenever any staking address transacts |
+| **Preconditions** | (a) `Upgrades.Podgorica` active (FeeRefund enabled); (b) a validator restarts; (c) after the restart, a transaction from an address that, before the restart, got a FeeRefund in the current epoch, or had a stake recorded in the current epoch but not in the previous one, or had a stake recorded in the previous epoch and another one since the restart. A stake is recorded for an address by its own `stake()` or by anyone's `stakeFor()`. Any other address also counts if `PaybackUsedMap` or `StakesMap` had reached its address limit (`QuotaCacheMaxAddresses`); (d) the transaction fee is higher than the available quota on the restarted node or on its peers |
+| **Epoch boundary** | No `quotaUsed` divergence if the restart lands at or immediately after an epoch boundary (`PaybackUsedMap` resets to zero for all nodes). Lost stakes still count in the next epoch, as `StakesMap[E-1]`. |
+| **Practical frequency** | Restarts occur on every upgrade, crash recovery, or routine maintenance; condition (c) is usually met by an address that used quota or staked shortly before the restart and is active again after it |
 
 ---
 
 ## Fix (Option A — replay on startup, IMPLEMENTED)
 
 Before the first new block is sealed after startup, `s.paybackCache` must reflect
-the accumulated `quotaUsed` of the current epoch. Two approaches were considered:
+the accumulated `quotaUsed` of the current epoch and the stakes of the previous and
+current epochs. Two approaches were considered:
 
 **Option A — Replay on startup (no schema change) — CHOSEN & IMPLEMENTED.**
-After `RecoverEVM` returns and before `engine.Bootstrap` delivers the first new
-block for sealing, iterate the already-sealed blocks of the current epoch,
+After `RecoverEVM` returns and before the handler starts delivering new blocks for
+sealing, iterate the already-sealed blocks of the previous and current epochs,
 retrieve each block's transactions and receipts, and replay them through
 `s.paybackCache.AddTransaction(tx, receipt)` — driven by the same
 `PrepareForBlock`/`FinishBlock` lifecycle the live block processor uses.
 
 **Option B — Persist/reload PaybackUsedMap (schema change):** rejected for this
-pass (higher storage overhead and a DB-format change). Option A is sufficient,
-self-correcting at epoch boundaries, and touches no on-disk schema.
-
-**Do not deploy unilaterally on a live mainnet without a coordinated upgrade and
-fakenet/testnet validation** — this is consensus-path code.
+pass (higher storage overhead and a DB-format change). Option A is sufficient
+and touches no on-disk schema.
 
 ---
 
 ## Resolution
 
-**Status: RESOLVED on branch `audit-impl` (committed, not pushed).**
+**Status: RESOLVED in commit `a253958`, first tagged in `v2.0.39-elemont`.**
 
 ### The seam
 
@@ -188,7 +191,7 @@ root := s.store.GetBlockState().FinalizedStateRoot
 
 `WarmUpPaybackCache` runs **after** `RecoverEVM` (so trailing EVM state exists)
 and **before** `s.blockProcTasks.Start(1)` and the engine's first delivered block
-(via `engine.Bootstrap(svc.GetConsensusCallbacks())` in `cmd/opera/launcher`).
+(blocks arrive only after `s.handler.Start`).
 
 ### The warm-up (`gossip/c_block_callbacks.go` `WarmUpPaybackCache`)
 
@@ -212,7 +215,7 @@ Accordingly the replay starts at the **first block of epoch E-1**, not epoch E:
 > **Epoch-index convention (and the refuted finding P1).** The audit rework finding
 > P1 claimed `GetHistoryBlockEpochState(E-1).LastBlock.Idx + 1` is the *first block
 > of epoch E* (so the original warm-up would leave `StakesMap[E-1]` empty). This was
-> **REFUTED**. `GetHistoryBlockEpochState(N)` is written when epoch N is sealed
+> **REFUTED**. `GetHistoryBlockEpochState(N)` is written when epoch N-1 is sealed
 > (`gossip/block_processor.go:739`, alongside `SetEpochBlock(idx+1, N)` at line 740),
 > with `LastBlock.Idx` = the last block of the `FindBlockEpoch==N-1` group.
 > Therefore `GetHistoryBlockEpochState(N).LastBlock.Idx + 1` == the **first block of
@@ -242,8 +245,8 @@ For every already-sealed block `b` in `[firstBlock(E-1), GetLatestBlockIndex()]`
 
 `PrepareForBlock`'s `cleanupOldEpochsLocked` zeroes `PaybackUsedMap` at the
 E-1→E boundary **during the replay** while `StakesMap[E-1]` survives (cutoff is
-`E-2`). The warmed cache therefore ends holding **exactly** what a never-restarted
-node holds at head: `PaybackUsedMap` for **E only**, `StakesMap` for **E-1 and E**.
+`E-2`). The warmed cache therefore ends holding **exactly** the consensus-relevant
+state a never-restarted node holds at head: `PaybackUsedMap` for **E only**, `StakesMap` for **E-1 and E**.
 
 ### Why this matches the live derivation bit-for-bit
 
@@ -390,7 +393,7 @@ emitted every 10000 blocks during the replay itself.
 - Convergence (end-to-end, StakesMap[E-1]): `gossip/.../TestWarmUpReconstructsStakesMapForPreviousEpochEndToEnd`
   — seals real `stake()` txs to the fakenet `QuotaCacheAddress` across an epoch
   boundary, simulates a restart, and asserts the warmed `StakesMap[E-1]` matches
-  the never-restarted node's (fails against the old epoch-E-only warm-up).
+  the never-restarted node's (fails if the replay starts at epoch E instead).
 
 ---
 
@@ -400,14 +403,17 @@ emitted every 10000 blocks during the replay itself.
 - `TestForwardSealingConvergesAfterMidEpochRestart` — **success-criterion test
   for the fix** (replaces the former `…Diverges…` characterisation test). Drives
   real signed txs + non-zero-FeeRefund receipts: a restarted cache that replays
-  the epoch's already-sealed `(tx, receipt)` pairs via `AddTransaction` (exactly
-  what `WarmUpPaybackCache` does) reports the **same** per-address `quotaUsed` as
-  a never-restarted cache. Fails loudly if the warm-up is removed or warms to the
-  wrong value.
+  the epoch's already-sealed `(tx, receipt)` pairs via `AddTransaction` (as
+  `WarmUpPaybackCache` does, which also replays the previous epoch) reports the
+  **same** per-address `quotaUsed` as a never-restarted cache. Fails if the replay
+  gives a wrong or zero value. It does not call `WarmUpPaybackCache` itself; the
+  end-to-end `gossip` tests below do.
 - `TestPaybackCacheIsVolatileWithinEpoch` — proves the cache IS volatile
   mid-epoch (the premise the fix addresses is real).
-- `TestPaybackUsedMapResetsAtEpochBoundary` — proves convergence at epoch
-  boundaries (the warm-up's per-epoch reset relies on this).
+- `TestPaybackUsedMapResetsAtEpochBoundary` — proves that `PaybackUsedMap`
+  converges at epoch boundaries (the warm-up's per-epoch reset relies on this).
+- `TestWarmUpReconstructsStakesMapForPreviousEpoch` — proves that replaying epochs
+  E-1 and E reconstructs `StakesMap[E-1]`, and that replaying only E does not.
 
 **`gossip/payback_restart_recovery_test.go`** (structural pins, updated to the
 NEW correct wiring)
@@ -423,8 +429,11 @@ NEW correct wiring)
   `TestRecoverEVMOnlyReexecutesTrailingUnpersistedBlocks`,
   `TestLiveBlockPathSealsReceiptsExactlyOnce`.
 
-**`gossip/payback_restart_simulation_test.go`** (new, end-to-end)
+**`gossip/payback_restart_simulation_test.go`** (end-to-end)
 - `TestWarmUpPaybackCacheConvergesWithNeverRestartedNode` — seals real blocks
   through the live block processor, simulates a mid-epoch restart by replacing
   `svc.paybackCache` with a fresh empty cache, runs `WarmUpPaybackCache`, and
   asserts the rebuilt `PaybackUsedMap` equals the never-restarted snapshot.
+- `TestWarmUpReconstructsStakesMapForPreviousEpochEndToEnd` — seals real `stake()`
+  txs across an epoch boundary, simulates a restart, and asserts that the warmed
+  `StakesMap[E-1]` and `StakesMap[E]` match the never-restarted node's.

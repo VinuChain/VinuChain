@@ -402,7 +402,7 @@ func (s *Service) WarmUpPaybackCache() {
 //
 // Epoch-index convention (verified against block_processor.go sealing +
 // store_block.go FindBlockEpoch): GetHistoryBlockEpochState(N) is written when
-// epoch N is sealed, with LastBlock.Idx = the last block of the blocks whose
+// epoch N-1 is sealed, with LastBlock.Idx = the last block of the blocks whose
 // FindBlockEpoch == N-1. Therefore GetHistoryBlockEpochState(N).LastBlock.Idx + 1
 // == the FIRST block whose FindBlockEpoch == N. With currentEpoch == E ==
 // FindBlockEpoch(head), GetHistoryBlockEpochState(E-1).LastBlock.Idx + 1 is the
