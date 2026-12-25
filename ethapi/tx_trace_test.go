@@ -82,6 +82,7 @@ func TestFilterWorkerCrash(t *testing.T) {
 	errCh := make(chan error, 1)
 	filterWorker(3, &PublicTxTraceAPI{b: crashingBackend{}}, context.Background(), blocks, nil, nil, nil, errCh)
 
+	require.Len(t, errCh, 1)
 	require.EqualError(t, <-errCh, "trace_filter worker crashed")
 	require.Len(t, records, 1)
 	require.Contains(t, records[0].Msg, "damaged entry")
