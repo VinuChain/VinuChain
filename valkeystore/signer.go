@@ -48,14 +48,19 @@ func (s *Signer) Sign(pubkey validatorpk.PubKey, digest []byte) ([]byte, error) 
 	return sigRS, nil
 }
 
-// zeroPrivateKey overwrites the key material in a PrivateKey copy so it
-// doesn't persist on the Go heap waiting for GC.
+// zeroPrivateKey overwrites the key material in a PrivateKey so it doesn't
+// persist on the Go heap waiting for GC. The scalar's words are overwritten
+// one by one because setting a big.Int to 0 only shortens its slice.
 func zeroPrivateKey(key *encryption.PrivateKey) {
 	for i := range key.Bytes {
 		key.Bytes[i] = 0
 	}
 	if ecKey, ok := key.Decoded.(*ecdsa.PrivateKey); ok && ecKey != nil && ecKey.D != nil {
-		ecKey.D.SetUint64(0)
+		words := ecKey.D.Bits()
+		for i := range words {
+			words[i] = 0
+		}
+		ecKey.D.SetInt64(0)
 	}
 	key.Decoded = nil
 }
