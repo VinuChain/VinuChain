@@ -1,0 +1,33 @@
+name: tmp-120
+on:
+  push:
+    branches: [ci/tmp-120]
+defaults:
+  run:
+    shell: bash
+permissions:
+  contents: read
+jobs:
+  new:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with: {go-version-file: go.mod, cache: false}
+      - run: go vet ./ethapi ./gossip ./txtrace
+      - run: go test -race -count=3 -run 'TestTraceReplay' ./gossip
+      - run: go test -v -run 'TestTraceReplayOfSfc|MatchBlockProcessing/SFC' ./gossip | grep -E '^ *---|^ok'
+  old:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+        with: {fetch-depth: 3}
+      - uses: actions/setup-go@v6
+        with: {go-version-file: go.mod, cache: false}
+      - name: old code, must fail
+        run: |
+          git checkout -q 2ac6c54cac79641319dd8c77ec78f82ab085a359 -- ethapi txtrace
+          go test -vet=off -v -run 'TestTraceReplay' ./gossip > out.txt 2>&1 && exit 1
+          grep -aE '^ *--- FAIL|Error:|sfc tx|^ok|^FAIL' out.txt | cut -c1-200 | head -40
