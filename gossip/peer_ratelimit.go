@@ -50,8 +50,8 @@ func (r *peerRateLimiter) RemovePeer(peerID string) {
 // in the heavy check queue. This prevents a single peer from monopolizing
 // the validation pipeline.
 type peerEventQuota struct {
-	mu       sync.Mutex
-	pending  map[string]int
+	mu         sync.Mutex
+	pending    map[string]int
 	maxPerPeer int
 }
 

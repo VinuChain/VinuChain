@@ -18,7 +18,6 @@ package filters
 
 import (
 	"context"
-
 	"math/big"
 	"os"
 	"path"

@@ -28,11 +28,11 @@ type stubBackend struct {
 	extRPC bool
 }
 
-func (b *stubBackend) ExtRPCEnabled() bool                             { return b.extRPC }
-func (b *stubBackend) Progress() PeerProgress                          { return PeerProgress{} }
+func (b *stubBackend) ExtRPCEnabled() bool                                   { return b.extRPC }
+func (b *stubBackend) Progress() PeerProgress                                { return PeerProgress{} }
 func (b *stubBackend) SuggestGasTipCap(_ context.Context, _ uint64) *big.Int { return new(big.Int) }
-func (b *stubBackend) EffectiveMinGasPrice(_ context.Context) *big.Int { return new(big.Int) }
-func (b *stubBackend) ChainDb() ethdb.Database                         { return nil }
+func (b *stubBackend) EffectiveMinGasPrice(_ context.Context) *big.Int       { return new(big.Int) }
+func (b *stubBackend) ChainDb() ethdb.Database                               { return nil }
 func (b *stubBackend) AccountManager() *accounts.Manager {
 	return accounts.NewManager(&accounts.Config{})
 }
@@ -66,8 +66,8 @@ func (b *stubBackend) GetTd(_ common.Hash) *big.Int { return nil }
 func (b *stubBackend) GetEVM(_ context.Context, _ evmcore.Message, _ *state.StateDB, _ *evmcore.EvmHeader, _ *vm.Config) (*vm.EVM, func() error, error) {
 	return nil, nil, nil
 }
-func (b *stubBackend) MinGasPrice() *big.Int { return new(big.Int) }
-func (b *stubBackend) MaxGasLimit() uint64   { return 0 }
+func (b *stubBackend) MinGasPrice() *big.Int                                { return new(big.Int) }
+func (b *stubBackend) MaxGasLimit() uint64                                  { return 0 }
 func (b *stubBackend) SendTx(_ context.Context, _ *types.Transaction) error { return nil }
 func (b *stubBackend) GetTransaction(_ context.Context, _ common.Hash) (*types.Transaction, uint64, uint64, error) {
 	return nil, 0, 0, nil
@@ -87,8 +87,10 @@ func (b *stubBackend) TxPoolContentFrom(_ common.Address) (types.Transactions, t
 func (b *stubBackend) SubscribeNewTxsNotify(_ chan<- evmcore.NewTxsNotify) event.Subscription {
 	return nil
 }
-func (b *stubBackend) ChainConfig() *params.ChainConfig       { return &params.ChainConfig{ChainID: new(big.Int)} }
-func (b *stubBackend) CurrentBlock() *evmcore.EvmBlock         { return nil }
+func (b *stubBackend) ChainConfig() *params.ChainConfig {
+	return &params.ChainConfig{ChainID: new(big.Int)}
+}
+func (b *stubBackend) CurrentBlock() *evmcore.EvmBlock { return nil }
 func (b *stubBackend) GetEventPayload(_ context.Context, _ string) (*inter.EventPayload, error) {
 	return nil, nil
 }

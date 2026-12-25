@@ -388,7 +388,7 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 		toBlock = rpc.BlockNumber(s.b.CurrentBlock().NumberU64())
 	}
 
-	const maxFilterBlockRange   = 1000
+	const maxFilterBlockRange = 1000
 	const maxFilterResultCount = 10000
 	if toBlock > fromBlock && uint64(toBlock-fromBlock) >= maxFilterBlockRange {
 		return nil, fmt.Errorf("block range too large: %d blocks requested, maximum is %d", uint64(toBlock-fromBlock)+1, maxFilterBlockRange)

@@ -186,7 +186,9 @@ func Setup(ctx *cli.Context) error {
 	verbosity := ctx.GlobalInt(verbosityFlag.Name)
 	glogger.Verbosity(log.Lvl(verbosity))
 	vmodule := ctx.GlobalString(vmoduleFlag.Name)
-	if err := glogger.Vmodule(vmodule); err != nil { log.Warn("vmodule parse failed", "err", err) }
+	if err := glogger.Vmodule(vmodule); err != nil {
+		log.Warn("vmodule parse failed", "err", err)
+	}
 
 	debug := ctx.GlobalBool(debugFlag.Name)
 	if ctx.GlobalIsSet(legacyDebugFlag.Name) {
@@ -206,7 +208,9 @@ func Setup(ctx *cli.Context) error {
 	if b := ctx.GlobalString(backtraceAtFlag.Name); b != "" {
 		backtrace = b
 	}
-	if err := glogger.BacktraceAt(backtrace); err != nil { log.Warn("backtrace parse failed", "err", err) }
+	if err := glogger.BacktraceAt(backtrace); err != nil {
+		log.Warn("backtrace parse failed", "err", err)
+	}
 
 	log.Root().SetHandler(glogger)
 

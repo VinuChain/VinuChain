@@ -43,13 +43,13 @@ type (
 func DefaultStoreConfig(scale cachescale.Func) StoreConfig {
 	return StoreConfig{
 		Cache: StoreCacheConfig{
-			ReceiptsSize:      scale.U(4 * opt.MiB),
-			ReceiptsBlocks:    scale.I(4000),
-			TxPositions:       scale.I(20000),
-			EvmDatabase:       scale.I(32 * opt.MiB),
-			EvmSnap:           scale.I(32 * opt.MiB),
-			EvmBlocksNum:      scale.I(5000),
-			EvmBlocksSize:     scale.U(6 * opt.MiB),
+			ReceiptsSize:   scale.U(4 * opt.MiB),
+			ReceiptsBlocks: scale.I(4000),
+			TxPositions:    scale.I(20000),
+			EvmDatabase:    scale.I(32 * opt.MiB),
+			EvmSnap:        scale.I(32 * opt.MiB),
+			EvmBlocksNum:   scale.I(5000),
+			EvmBlocksSize:  scale.U(6 * opt.MiB),
 			// Archive nodes should set this to true for full trie persistence per block.
 			// For normal validators, false enables the dirty cache for batched writes.
 			TrieDirtyDisabled: false,

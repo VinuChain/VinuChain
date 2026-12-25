@@ -61,10 +61,10 @@ func (m *DriverTxListenerModule) Start(block iblockproc.BlockCtx, bs iblockproc.
 }
 
 type DriverTxListener struct {
-	block          iblockproc.BlockCtx
-	es             iblockproc.EpochState
-	bs             iblockproc.BlockState
-	statedb        *state.StateDB
+	block            iblockproc.BlockCtx
+	es               iblockproc.EpochState
+	bs               iblockproc.BlockState
+	statedb          *state.StateDB
 	blockMinGasPrice *big.Int // snapshotted at block start; governance DirtyRules cannot change this mid-block
 }
 

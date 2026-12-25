@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-
 	"os"
 
 	"github.com/ethereum/go-ethereum/accounts/keystore"
