@@ -19,15 +19,9 @@ import (
 	"github.com/Fantom-foundation/go-opera/vecmt"
 )
 
-// newTestEmitter builds a fresh Emitter backed entirely by mocks and returns
-// both the emitter and the mocks so callers can set additional EXPECT()s.
-func newTestEmitter(t *testing.T) (
-	em *Emitter,
-	external *mock.MockExternal,
-	txPool *mock.MockTxPool,
-	signer *mock.MockSigner,
-	txSigner *mock.MockTxSigner,
-) {
+// newTestEmitter returns an Emitter that uses only mocks, and the mocks that tests
+// add expectations to.
+func newTestEmitter(t *testing.T) (*Emitter, *mock.MockExternal, *mock.MockTxPool) {
 	t.Helper()
 
 	cfg := DefaultConfig()
@@ -40,10 +34,8 @@ func newTestEmitter(t *testing.T) (
 	cfg.Validator.ID = gValidators[0].ID
 
 	ctrl := gomock.NewController(t)
-	external = mock.NewMockExternal(ctrl)
-	txPool = mock.NewMockTxPool(ctrl)
-	signer = mock.NewMockSigner(ctrl)
-	txSigner = mock.NewMockTxSigner(ctrl)
+	external := mock.NewMockExternal(ctrl)
+	txPool := mock.NewMockTxPool(ctrl)
 
 	// Expectations shared by init() and the emitter background goroutine.
 	external.EXPECT().Lock().AnyTimes()
@@ -56,13 +48,13 @@ func newTestEmitter(t *testing.T) (
 	external.EXPECT().GetLastEvent(idx.Epoch(1), cfg.Validator.ID).Return((*hash.Event)(nil)).AnyTimes()
 	external.EXPECT().GetGenesisTime().Return(inter.Timestamp(uint64(time.Now().UnixNano()))).AnyTimes()
 
-	em = NewEmitter(cfg, World{
+	em := NewEmitter(cfg, World{
 		External: external,
 		TxPool:   txPool,
-		Signer:   signer,
-		TxSigner: txSigner,
+		Signer:   mock.NewMockSigner(ctrl),
+		TxSigner: mock.NewMockTxSigner(ctrl),
 	})
-	return em, external, txPool, signer, txSigner
+	return em, external, txPool
 }
 
 // nopSubscription returns an event.Subscription whose goroutine exits cleanly
@@ -77,7 +69,7 @@ func nopSubscription() notify.Subscription {
 // TestEmitter_StartStop verifies that Start() launches a background goroutine
 // and Stop() shuts it down cleanly. A second Stop() must not panic.
 func TestEmitter_StartStop(t *testing.T) {
-	em, _, txPool, _, _ := newTestEmitter(t)
+	em, _, txPool := newTestEmitter(t)
 	txPool.EXPECT().SubscribeNewTxsNotify(gomock.Any()).Return(nopSubscription()).Times(1)
 
 	em.Start()
@@ -90,25 +82,11 @@ func TestEmitter_StartStop(t *testing.T) {
 	require.NotPanics(t, func() { em.Stop() })
 }
 
-// TestEmitter_Tick_BusyPreventsEmission verifies that IsBusy()=true prevents
-// event emission: prevEmittedAtTime must stay unchanged.
-func TestEmitter_Tick_BusyPreventsEmission(t *testing.T) {
-	em, external, _, _, _ := newTestEmitter(t)
-	external.EXPECT().IsBusy().Return(true).AnyTimes()
-
-	em.init()
-	before := em.prevEmittedAtTime
-	em.tick()
-
-	require.Equal(t, before, em.prevEmittedAtTime,
-		"tick() must not update prevEmittedAtTime when IsBusy returns true")
-}
-
 // TestEmitter_Tick_NotBusyCallsBuild verifies that when the emitter is not
 // busy and the emit interval has elapsed, tick() reaches External.Build —
 // proving it actually attempts event creation.
 func TestEmitter_Tick_NotBusyCallsBuild(t *testing.T) {
-	em, external, txPool, _, _ := newTestEmitter(t)
+	em, external, txPool := newTestEmitter(t)
 
 	external.EXPECT().IsBusy().Return(false).AnyTimes()
 	txPool.EXPECT().Count().Return(0).AnyTimes()

@@ -7,12 +7,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestPeerRateLimiter_AllowCountsEachCall verifies that Allow increments the
-// counter on every call, so a rate-limited peer is always tracked regardless
-// of call order relative to other subsystems (e.g. semaphore acquire). If
-// the rate limiter were called only after a semaphore acquire that fails, the
-// counter would not be incremented for dropped messages — weakening the
-// disconnect-on-abuse guarantee under load.
 func TestPeerRateLimiter_AllowCountsEachCall(t *testing.T) {
 	r := newPeerRateLimiter()
 

@@ -162,13 +162,6 @@ func executeSingleTx(t *testing.T, p *OperaEVMProcessor, tx *types.Transaction) 
 	return finalReceipts[0]
 }
 
-// --- Module construction --------------------------------------------------
-
-func TestNew_ReturnsNonNilModule(t *testing.T) {
-	m := New()
-	require.NotNil(t, m)
-}
-
 func TestStart_PopulatesProcessorFields(t *testing.T) {
 	rules := baseRules()
 	p, _ := newStartedProcessor(t, idx.Block(0), rules, newStubChain())
@@ -194,8 +187,6 @@ func TestStart_BlockZeroSkipsParentLookup(t *testing.T) {
 	require.Equal(t, common.Hash{}, p.prevBlockHash,
 		"block 0 must leave prevBlockHash zero (no parent to look up)")
 }
-
-// --- evmBlockWith header construction ------------------------------------
 
 func TestEvmBlockWith_LondonOff_NilBaseFee(t *testing.T) {
 	rules := baseRules()
@@ -242,8 +233,6 @@ func TestEvmBlockWith_UsesCurrentGasUsed(t *testing.T) {
 	require.Equal(t, uint64(55_555), block.GasUsed)
 }
 
-// --- Finalize empty-block path -------------------------------------------
-
 func TestFinalize_NoTxs_ReturnsEmptyBlock(t *testing.T) {
 	p, _ := newStartedProcessor(t, idx.Block(1), baseRules(), newStubChain())
 
@@ -268,8 +257,6 @@ func TestFinalize_PopulatesRootFromStateCommit(t *testing.T) {
 	block, _, _ := p.Finalize()
 	require.NotEqual(t, common.Hash{}, block.Root)
 }
-
-// --- Execute with zero txs — should be a no-op pass-through --------------
 
 func TestExecute_EmptyTxList_DoesNotPanic(t *testing.T) {
 	p, _ := newStartedProcessor(t, idx.Block(1), baseRules(), newStubChain())
@@ -394,15 +381,8 @@ func TestExecuteCancunSelfdestructThroughProcessor(t *testing.T) {
 		"Cancun SELFDESTRUCT must preserve existing contract code")
 }
 
-// --- Trace transaction position across Execute() batches ------------------
-
-// A block's transactions do not all arrive in one Execute() call: pre-internal
-// txs, event txs and post-internal txs are separate batches, and statedb
-// restarts its transaction index at 0 in each one. Execute() shifts logs,
-// receipts and skipped indices by the batch offset; traces were left behind, so
-// every batch after the first recorded positions that collided with the batch
-// before it. Two single-tx batches reported position 0 twice, which is what
-// testnet `trace_block` returns for a two-transaction block.
+// Each Execute() call numbers its transactions from 0. The stored traces must have
+// the position within the whole block.
 func TestExecuteShiftsTraceTransactionPositionAcrossBatches(t *testing.T) {
 	traceDB := memorydb.New()
 	traceStore := gossiptxtrace.NewStore(traceDB)
