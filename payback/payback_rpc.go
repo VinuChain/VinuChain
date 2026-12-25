@@ -7,12 +7,50 @@ import (
 	"time"
 
 	"github.com/Fantom-foundation/go-opera/inter/iblockproc"
+	"github.com/Fantom-foundation/go-opera/opera"
 	sfcContract "github.com/Fantom-foundation/go-opera/opera/contracts/sfc"
 	"github.com/Fantom-foundation/lachesis-base/inter/idx"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/log"
 )
+
+// BlockStakeReads returns a function that repeats the contract reads which
+// GetAvailablePaybackByAddress makes before a transaction of a block with these
+// rules. Call it for each transaction, in the order of the block. A read makes
+// later reads of the same storage in that transaction cheaper, so a replay of
+// the block needs them to use the same gas. It doesn't use the state of block
+// processing.
+func (pc *PaybackCache) BlockStakeReads(rules opera.Rules) func(sender common.Address, evm *vm.EVM) {
+	contractAddr := rules.Economy.QuotaCacheAddress
+	if !rules.Upgrades.Podgorica || contractAddr == (common.Address{}) {
+		return func(common.Address, *vm.EVM) {}
+	}
+	totalsRead := false // calculateStakeDetails reads them once per block
+	return func(sender common.Address, evm *vm.EVM) {
+		if sender == (common.Address{}) {
+			return
+		}
+		stake, err := pc.getAddressTotalStake(sender, evm, contractAddr)
+		if err != nil {
+			return
+		}
+		minStake, err := pc.getMinStake(evm, contractAddr)
+		if err != nil || stake.Cmp(minStake) < 0 || totalsRead {
+			return
+		}
+		if _, err := pc.getBaseRewardPerSecond(evm); err != nil {
+			return
+		}
+		if _, err := pc.getTotalStake(sender, sfcContract.ContractAddress, evm); err != nil {
+			return
+		}
+		if _, err := pc.getTotalStake(sender, contractAddr, evm); err != nil {
+			return
+		}
+		totalsRead = true
+	}
+}
 
 // GetAvailablePaybackByAddressRPC computes the currently available payback
 // balance for an address in an RPC-safe manner.

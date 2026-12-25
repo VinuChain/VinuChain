@@ -28,6 +28,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Fantom-foundation/lachesis-base/inter/idx"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/state"
@@ -58,7 +59,7 @@ func NewPublicTxTraceAPI(b Backend) *PublicTxTraceAPI {
 func (s *PublicTxTraceAPI) traceTx(
 	ctx context.Context, blockCtx vm.BlockContext, msg types.Message,
 	state *state.StateDB, block *evmcore.EvmBlock, tx *types.Transaction, index uint64,
-	receipt *types.Receipt, chainConfig *params.ChainConfig) (*[]txtrace.ActionTrace, error) {
+	receipt *types.Receipt, chainConfig *params.ChainConfig, readStakes stakeReads) (*[]txtrace.ActionTrace, error) {
 
 	status := receipt.Status
 
@@ -91,6 +92,7 @@ func (s *PublicTxTraceAPI) traceTx(
 
 	gp := new(evmcore.GasPool).AddGas(msg.Gas())
 	state.Prepare(tx.Hash(), int(index))
+	readStakes(blockCtx, msg.From(), state, chainConfig)
 	result, err := evmcore.ApplyMessage(vmenv, msg, gp, replayQuota(receipt))
 
 	if result != nil {
@@ -127,6 +129,18 @@ func (s *PublicTxTraceAPI) traceTx(
 	return traceActions, nil
 }
 
+// stakeReads repeats the stake reads that block processing made before a
+// transaction. They must not appear in its trace, so they get their own EVM.
+type stakeReads func(blockCtx vm.BlockContext, sender common.Address, stateDB *state.StateDB, chainConfig *params.ChainConfig)
+
+func newStakeReads(b Backend, block idx.Block) stakeReads {
+	read := b.BlockStakeReads(block)
+	return func(blockCtx vm.BlockContext, sender common.Address, stateDB *state.StateDB, chainConfig *params.ChainConfig) {
+		txCtx := vm.TxContext{GasPrice: new(big.Int)}
+		read(sender, vm.NewEVM(blockCtx, txCtx, stateDB, chainConfig, opera.DefaultVMConfig))
+	}
+}
+
 // replayQuota returns the quota that makes a replay refund the same fee as the
 // receipt.
 func replayQuota(receipt *types.Receipt) *big.Int {
@@ -138,8 +152,9 @@ func replayQuota(receipt *types.Receipt) *big.Int {
 
 // replayTx applies a transaction to the state without a trace. It returns an
 // error if the state can't be used for later transactions.
-func (s *PublicTxTraceAPI) replayTx(blockCtx vm.BlockContext, msg types.Message, stateDB *state.StateDB, tx *types.Transaction, index int, receipt *types.Receipt) error {
+func (s *PublicTxTraceAPI) replayTx(blockCtx vm.BlockContext, msg types.Message, stateDB *state.StateDB, tx *types.Transaction, index int, receipt *types.Receipt, readStakes stakeReads) error {
 	stateDB.Prepare(tx.Hash(), index)
+	readStakes(blockCtx, msg.From(), stateDB, s.b.ChainConfig())
 	vmConfig := opera.DefaultVMConfig
 	vmConfig.NoBaseFee = true
 	vmConfig.Debug = false
@@ -225,6 +240,7 @@ func (s *PublicTxTraceAPI) traceBlock(ctx context.Context, block *evmcore.EvmBlo
 			Actions: make([]txtrace.ActionTrace, 0),
 		}
 
+		readStakes := newStakeReads(s.b, idx.Block(block.NumberU64()))
 		for i, tx := range block.Transactions {
 			if i > last {
 				if saved[i] != nil {
@@ -250,12 +266,12 @@ func (s *PublicTxTraceAPI) traceBlock(ctx context.Context, block *evmcore.EvmBlo
 						}
 					}
 					if i < last {
-						if err := s.replayTx(blockCtx, msg, stateDB, tx, i, receipts[i]); err != nil {
+						if err := s.replayTx(blockCtx, msg, stateDB, tx, i, receipts[i], readStakes); err != nil {
 							return nil, err
 						}
 					}
 				} else {
-					txTraces, err := s.traceTx(ctx, blockCtx, msg, stateDB, block, tx, index, receipts[i], s.b.ChainConfig())
+					txTraces, err := s.traceTx(ctx, blockCtx, msg, stateDB, block, tx, index, receipts[i], s.b.ChainConfig(), readStakes)
 					// the state treats a failed read as empty, so the traces would be wrong
 					if stateErr := stateDB.Error(); stateErr != nil {
 						return nil, fmt.Errorf("cannot replay tx %s: %w", tx.Hash().String(), stateErr)
@@ -280,7 +296,7 @@ func (s *PublicTxTraceAPI) traceBlock(ctx context.Context, block *evmcore.EvmBlo
 				if err != nil {
 					return nil, fmt.Errorf("cannot decode tx %s: %w", tx.Hash().String(), err)
 				}
-				if err := s.replayTx(blockCtx, msg, stateDB, tx, i, receipts[i]); err != nil {
+				if err := s.replayTx(blockCtx, msg, stateDB, tx, i, receipts[i], readStakes); err != nil {
 					return nil, err
 				}
 			}
