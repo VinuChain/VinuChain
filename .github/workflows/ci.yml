@@ -292,6 +292,11 @@ jobs:
         with:
           version: v2.12.2
 
+      # `golangci-lint run` skips files that don't build on Linux. This checks the
+      # format of every file that .golangci.yml doesn't exclude.
+      - name: golangci-lint fmt
+        run: golangci-lint fmt --diff
+
       - name: Save Go caches (elemont pushes only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/elemont'
         uses: actions/cache/save@v6

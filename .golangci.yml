@@ -50,7 +50,8 @@ formatters:
     paths:
       - gossip/contract
       - payback/contract
-      # From upstream, which never formatted them.
+      # gofmt would add `//go:build` lines here. In trace.go, that also lowers the
+      # file's Go language version from 1.26 to 1.21.
       - ^debug/trace(_fallback)?\.go$
 
 issues:
