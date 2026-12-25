@@ -169,7 +169,7 @@ func TestSealEpoch_PubkeyChecks(t *testing.T) {
 	valid := profile(100, make([]byte, 65))
 	empty := profile(100, nil)
 	short := profile(100, []byte{0x01})
-	// The malformed pubkey of testnet validator 16.
+	// The shape of testnet validator 16's malformed pubkey: type 0x04 and 64 raw bytes.
 	malformed := drivertype.Validator{
 		Weight: big.NewInt(100),
 		PubKey: validatorpk.PubKey{Type: 0x04, Raw: make([]byte, 64)},
@@ -186,6 +186,8 @@ func TestSealEpoch_PubkeyChecks(t *testing.T) {
 		{"empty, Elemont", true, false, empty, false},
 		{"empty, Elemont and pubkey validation", true, true, empty, false},
 		{"short, Elemont", true, false, short, true},
+		{"short, Elemont and pubkey validation", true, true, short, false},
+		{"malformed, before Elemont", false, false, malformed, true},
 		// Testnet admitted validator 16 before the validation flag, so a replay of those
 		// epochs must admit it too.
 		{"malformed, Elemont", true, false, malformed, true},
