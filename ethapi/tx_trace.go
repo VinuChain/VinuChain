@@ -232,7 +232,7 @@ func (s *PublicTxTraceAPI) traceBlock(ctx context.Context, block *evmcore.EvmBlo
 			if txHash == nil || *txHash == tx.Hash() {
 				log.Debug("Replaying transaction", "txHash", tx.Hash().String())
 				index := uint64(i)
-				msg, err := tx.AsMessage(signer, block.BaseFee)
+				msg, err := evmcore.TxAsMessage(tx, signer, block.BaseFee)
 				if err != nil {
 					callTrace.AddTrace(txtrace.GetErrorTrace(block.Hash, *block.Number, nil, tx.To(), tx.Hash(), index, errors.New("not able to decode tx")))
 					continue
@@ -270,7 +270,7 @@ func (s *PublicTxTraceAPI) traceBlock(ctx context.Context, block *evmcore.EvmBlo
 				}
 			} else {
 				log.Debug("Replaying transaction without trace", "txHash", tx.Hash().String())
-				msg, err := tx.AsMessage(signer, block.BaseFee)
+				msg, err := evmcore.TxAsMessage(tx, signer, block.BaseFee)
 				if err != nil {
 					return nil, fmt.Errorf("cannot decode tx %s: %w", tx.Hash().String(), err)
 				}
