@@ -11,6 +11,8 @@ below are written as they were before the window. For what happened, see the
 [seal table](https://vinu.gitbook.io/vinuchain/technical-docs/vinuchain-mainnet/elemont-upgrade#activation-sequence).
 If a node missed the upgrade, follow the
 [snapshot recovery guide](https://vinu.gitbook.io/vinuchain/technical-docs/vinuchain-mainnet/snapshot-recovery).
+To start a new node, follow the
+[API node guide](https://vinu.gitbook.io/vinuchain/technical-docs/nodes-and-validators/api-node).
 
 This is the protocol-coordination runbook for the ELEMONT mainnet activation.
 Host-specific commands belong in the public `VinuChain-Docs` Mainnet Upgrade
