@@ -2,8 +2,7 @@
 
 Fuzzing hardens the code that parses untrusted input. Here it targets the P2P
 message-handling path (`gossip/handler.handleMsg`), which decodes messages from
-network peers. It uses Go's built-in fuzzing (`go test -fuzz`), not the
-abandoned `dvyukov/go-fuzz` toolchain.
+network peers. It uses Go's built-in fuzzing (`go test -fuzz`).
 
 ### Run locally
 

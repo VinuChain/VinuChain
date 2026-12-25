@@ -109,7 +109,6 @@ func (s *Store) pruneOneEpoch(epoch idx.Epoch, firstBlock idx.Block) (int, idx.B
 	// Retrieve block range for this epoch before deleting BlockEpochStateHistory.
 	bs, _ := s.GetHistoryBlockEpochState(epoch)
 
-	// Delete epoch-prefixed tables.
 	for _, tbl := range []kvdb.Store{
 		s.table.Events,
 		s.table.LlrBlockVotes,
@@ -123,7 +122,7 @@ func (s *Store) pruneOneEpoch(epoch idx.Epoch, firstBlock idx.Block) (int, idx.B
 		count += n
 	}
 
-	// Delete single-key epoch entries.
+	// These tables have one entry per epoch, and the epoch is the whole key.
 	for _, tbl := range []kvdb.Store{s.table.LlrEpochResults, s.table.BlockEpochStateHistory} {
 		if err := tbl.Delete(prefix); err != nil {
 			return count, 0, err
@@ -155,7 +154,6 @@ func (s *Store) pruneOneEpoch(epoch idx.Epoch, firstBlock idx.Block) (int, idx.B
 		}
 	}
 
-	// Evict deleted entries from LRU caches.
 	for _, id := range eventIDs {
 		s.cache.Events.Remove(id)
 		s.cache.EventsHeaders.Remove(id)

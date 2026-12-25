@@ -8,8 +8,7 @@ import (
 )
 
 // FakeKey must be a pure function of n: fakenet validators and tests rely on
-// every call (and every process) seeing the same key. Go 1.26 ignores the
-// reader passed to ecdsa.GenerateKey, so the old seeded derivation broke this.
+// every call (and every process) seeing the same key.
 func TestFakeKeyDeterministic(t *testing.T) {
 	seen := map[string]int{}
 	for n := 0; n < 32; n++ {
