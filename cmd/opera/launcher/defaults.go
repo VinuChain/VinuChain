@@ -161,10 +161,7 @@ func isUnusedDataDir(dir string) bool {
 // describes a directory nothing will open.
 func LogDefaultDataDirNote(dataDir string) {
 	def, note := defaultDataDir()
-	if note == "" || def == "" {
-		return
-	}
-	if !usesDefaultDataDir(dataDir, def) {
+	if note == "" || !usesDefaultDataDir(dataDir, def) {
 		return
 	}
 	log.Warn(note)
