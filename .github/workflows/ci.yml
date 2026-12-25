@@ -14,10 +14,16 @@ name: CI
 # coverage runs use -count=1, and `go test -fuzz` is never cached. The fuzz job
 # still fuzzes for the full -fuzztime.
 #
+# Release-tag runs restore no Go cache: a release is always checked from freshly
+# downloaded modules and a clean build, because Go does not re-verify the
+# contents of a restored GOMODCACHE or GOCACHE. (golangci-lint-action keeps its
+# own small analysis cache, which is separate from these.)
+#
 # GitHub evicts caches unused for 7 days (and the oldest ones over the repo
-# limit), so runs after an idle spell start cold. Each save contains what it
+# limit), so runs after an idle spell start cold. So do runs after a Go version
+# bump or a new runner image, which change the key. Each save contains what it
 # restored: Go trims old build objects, but old module versions and fuzz corpus
-# entries accumulate until an eviction or a Go version bump starts a fresh cache.
+# entries accumulate until one of these starts a fresh cache.
 
 on:
   push:
@@ -52,14 +58,16 @@ jobs:
 
       # setup-go's built-in cache is off: it uses one key for every job (so the
       # -race/-cover/-fuzz jobs would share whichever job saved first) and saves
-      # from PR runs. See the header comment for the cache policy.
+      # from PR runs. See the header comment for the cache policy. The key holds
+      # the architecture and runner image (ImageOS, set by GitHub's images), as
+      # Go does not notice changes to the system C headers used through cgo.
       - name: Locate Go caches
         id: gocache
         env:
           JOB: ${{ github.job }}
           GOSUM_HASH: ${{ hashFiles('go.sum') }}
         run: |
-          base="go-${RUNNER_OS}-$(go env GOVERSION)-${JOB}"
+          base="go-${RUNNER_OS}-${RUNNER_ARCH}-${ImageOS}-$(go env GOVERSION)-${JOB}"
           {
             echo "mod=$(go env GOMODCACHE)"
             echo "build=$(go env GOCACHE)"
@@ -68,7 +76,8 @@ jobs:
             echo "key=${base}-${GOSUM_HASH}-${GITHUB_SHA}"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Restore Go caches
+      - name: Restore Go caches (never on release tags)
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         uses: actions/cache/restore@v6
         with:
           path: |
@@ -115,14 +124,16 @@ jobs:
 
       # setup-go's built-in cache is off: it uses one key for every job (so the
       # -race/-cover/-fuzz jobs would share whichever job saved first) and saves
-      # from PR runs. See the header comment for the cache policy.
+      # from PR runs. See the header comment for the cache policy. The key holds
+      # the architecture and runner image (ImageOS, set by GitHub's images), as
+      # Go does not notice changes to the system C headers used through cgo.
       - name: Locate Go caches
         id: gocache
         env:
           JOB: ${{ github.job }}
           GOSUM_HASH: ${{ hashFiles('go.sum') }}
         run: |
-          base="go-${RUNNER_OS}-$(go env GOVERSION)-${JOB}"
+          base="go-${RUNNER_OS}-${RUNNER_ARCH}-${ImageOS}-$(go env GOVERSION)-${JOB}"
           {
             echo "mod=$(go env GOMODCACHE)"
             echo "build=$(go env GOCACHE)"
@@ -131,7 +142,8 @@ jobs:
             echo "key=${base}-${GOSUM_HASH}-${GITHUB_SHA}"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Restore Go caches
+      - name: Restore Go caches (never on release tags)
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         uses: actions/cache/restore@v6
         with:
           path: |
@@ -173,14 +185,16 @@ jobs:
 
       # setup-go's built-in cache is off: it uses one key for every job (so the
       # -race/-cover/-fuzz jobs would share whichever job saved first) and saves
-      # from PR runs. See the header comment for the cache policy.
+      # from PR runs. See the header comment for the cache policy. The key holds
+      # the architecture and runner image (ImageOS, set by GitHub's images), as
+      # Go does not notice changes to the system C headers used through cgo.
       - name: Locate Go caches
         id: gocache
         env:
           JOB: ${{ github.job }}
           GOSUM_HASH: ${{ hashFiles('go.sum') }}
         run: |
-          base="go-${RUNNER_OS}-$(go env GOVERSION)-${JOB}"
+          base="go-${RUNNER_OS}-${RUNNER_ARCH}-${ImageOS}-$(go env GOVERSION)-${JOB}"
           {
             echo "mod=$(go env GOMODCACHE)"
             echo "build=$(go env GOCACHE)"
@@ -189,7 +203,8 @@ jobs:
             echo "key=${base}-${GOSUM_HASH}-${GITHUB_SHA}"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Restore Go caches
+      - name: Restore Go caches (never on release tags)
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         uses: actions/cache/restore@v6
         with:
           path: |
@@ -231,14 +246,16 @@ jobs:
 
       # setup-go's built-in cache is off: it uses one key for every job (so the
       # -race/-cover/-fuzz jobs would share whichever job saved first) and saves
-      # from PR runs. See the header comment for the cache policy.
+      # from PR runs. See the header comment for the cache policy. The key holds
+      # the architecture and runner image (ImageOS, set by GitHub's images), as
+      # Go does not notice changes to the system C headers used through cgo.
       - name: Locate Go caches
         id: gocache
         env:
           JOB: ${{ github.job }}
           GOSUM_HASH: ${{ hashFiles('go.sum') }}
         run: |
-          base="go-${RUNNER_OS}-$(go env GOVERSION)-${JOB}"
+          base="go-${RUNNER_OS}-${RUNNER_ARCH}-${ImageOS}-$(go env GOVERSION)-${JOB}"
           {
             echo "mod=$(go env GOMODCACHE)"
             echo "build=$(go env GOCACHE)"
@@ -247,7 +264,8 @@ jobs:
             echo "key=${base}-${GOSUM_HASH}-${GITHUB_SHA}"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Restore Go caches
+      - name: Restore Go caches (never on release tags)
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         uses: actions/cache/restore@v6
         with:
           path: |
@@ -290,14 +308,16 @@ jobs:
 
       # setup-go's built-in cache is off: it uses one key for every job (so the
       # -race/-cover/-fuzz jobs would share whichever job saved first) and saves
-      # from PR runs. See the header comment for the cache policy.
+      # from PR runs. See the header comment for the cache policy. The key holds
+      # the architecture and runner image (ImageOS, set by GitHub's images), as
+      # Go does not notice changes to the system C headers used through cgo.
       - name: Locate Go caches
         id: gocache
         env:
           JOB: ${{ github.job }}
           GOSUM_HASH: ${{ hashFiles('go.sum') }}
         run: |
-          base="go-${RUNNER_OS}-$(go env GOVERSION)-${JOB}"
+          base="go-${RUNNER_OS}-${RUNNER_ARCH}-${ImageOS}-$(go env GOVERSION)-${JOB}"
           {
             echo "mod=$(go env GOMODCACHE)"
             echo "build=$(go env GOCACHE)"
@@ -306,7 +326,8 @@ jobs:
             echo "key=${base}-${GOSUM_HASH}-${GITHUB_SHA}"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Restore Go caches
+      - name: Restore Go caches (never on release tags)
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         uses: actions/cache/restore@v6
         with:
           path: |
@@ -370,14 +391,16 @@ jobs:
 
       # setup-go's built-in cache is off: it uses one key for every job (so the
       # -race/-cover/-fuzz jobs would share whichever job saved first) and saves
-      # from PR runs. See the header comment for the cache policy.
+      # from PR runs. See the header comment for the cache policy. The key holds
+      # the architecture and runner image (ImageOS, set by GitHub's images), as
+      # Go does not notice changes to the system C headers used through cgo.
       - name: Locate Go caches
         id: gocache
         env:
           JOB: ${{ github.job }}
           GOSUM_HASH: ${{ hashFiles('go.sum') }}
         run: |
-          base="go-${RUNNER_OS}-$(go env GOVERSION)-${JOB}"
+          base="go-${RUNNER_OS}-${RUNNER_ARCH}-${ImageOS}-$(go env GOVERSION)-${JOB}"
           {
             echo "mod=$(go env GOMODCACHE)"
             echo "build=$(go env GOCACHE)"
@@ -386,7 +409,8 @@ jobs:
             echo "key=${base}-${GOSUM_HASH}-${GITHUB_SHA}"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Restore Go caches
+      - name: Restore Go caches (never on release tags)
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         uses: actions/cache/restore@v6
         with:
           path: |

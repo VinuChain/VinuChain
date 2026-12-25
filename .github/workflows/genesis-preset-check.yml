@@ -31,9 +31,13 @@ on:
       - '.github/workflows/genesis-preset-check.yml'
   workflow_dispatch:
 
+# Only superseded PR runs are cancelled. Every push gets its own group (keyed by
+# SHA): a later merge must not cancel the check of an earlier commit, because
+# tag pushes do not re-run this workflow. cancel-in-progress: false alone would
+# still drop an older run that is waiting in the same group.
 concurrency:
-  group: genesis-preset-check-${{ github.ref }}
-  cancel-in-progress: true
+  group: genesis-preset-check-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read

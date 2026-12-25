@@ -15,9 +15,14 @@ permissions:
   contents: read
   actions: read                 # to pull the previous run's corpus artifact
 
+# One run at a time, because each run resumes the corpus artifact of the previous
+# successful run: parallel runs would start from the same corpus and only one
+# result would be carried forward. queue: max keeps every waiting run (up to
+# 100); by default a newly queued run replaces the one already waiting.
 concurrency:
   group: fuzz-nightly
   cancel-in-progress: false
+  queue: max
 
 jobs:
   deep-fuzz:
