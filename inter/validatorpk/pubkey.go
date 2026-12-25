@@ -46,11 +46,11 @@ func FromBytes(b []byte) (PubKey, error) {
 	return PubKey{b[0], b[1:]}, nil
 }
 
-// ErrMalformedPubkey is returned by Validate when a
-// pubkey deviates from the canonical secp256k1 layout (1 type byte 0xc0 +
-// 65 raw bytes). FromBytes intentionally does NOT use this — it must remain
-// backward-compatible so chain replay reproduces existing on-chain state
-// (including the malformed validator admitted on testnet at epoch 5682).
+// ErrMalformedPubkey is returned by Validate when a pubkey deviates from the
+// canonical secp256k1 layout (1 type byte 0xc0 + 65 raw bytes). FromBytes
+// intentionally does NOT use this — it must remain backward-compatible so
+// chain replay reproduces existing on-chain state (including the malformed
+// validator admitted on testnet at epoch 5682).
 var ErrMalformedPubkey = errors.New("malformed pubkey")
 
 // Validate returns ErrMalformedPubkey if the parsed pubkey is not the

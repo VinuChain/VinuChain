@@ -94,8 +94,10 @@ func TestValidate_RejectsWrongTypeOnly(t *testing.T) {
 
 func TestValidate_RejectsWrongRawLengthOnly(t *testing.T) {
 	require := require.New(t)
-	pk := PubKey{Type: Types.Secp256k1, Raw: make([]byte, 64)}
-	require.ErrorIs(pk.Validate(), ErrMalformedPubkey)
+	for _, n := range []int{64, 66} {
+		pk := PubKey{Type: Types.Secp256k1, Raw: make([]byte, n)}
+		require.ErrorIs(pk.Validate(), ErrMalformedPubkey, "%d raw bytes", n)
+	}
 }
 
 func TestFromBytes_PreservesEmptyError(t *testing.T) {

@@ -884,7 +884,6 @@ func (pc *PaybackCache) getSumStakeByAddressSplitLocked(address common.Address, 
 	return current, prev
 }
 
-// cleanupOldEpochsLocked removes epoch data older than 2 epochs and resets the
 // cleanupOldEpochsLocked prunes stale epoch data from StakesMap and resets
 // PaybackUsedMap. Quotas are per-epoch, so used amounts must be zeroed when
 // the epoch advances. Called from PrepareForBlock before inBlockProcessing
