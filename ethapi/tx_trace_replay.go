@@ -49,7 +49,9 @@ type ReplayConditions struct {
 
 // replayBlock runs all transactions of the block again. It returns the traces of
 // those for which trace is set, by their position in the block, and only if the
-// whole block had the same results as when it was processed.
+// whole block had the same results as when it was processed. It stops when ctx
+// ends: the RPC server gives each request one time limit (--rpc.timeout), and
+// cancels it if the client leaves.
 func (s *PublicTxTraceAPI) replayBlock(ctx context.Context, block *evmcore.EvmBlock, receipts types.Receipts, trace []bool) ([]*[]txtrace.ActionTrace, error) {
 	replay, err := s.b.BlockReplay(block)
 	if err != nil {
@@ -64,6 +66,9 @@ func (s *PublicTxTraceAPI) replayBlock(ctx context.Context, block *evmcore.EvmBl
 		traces, err := r.run(ctx, receipts, trace)
 		if err == nil {
 			return traces, nil
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, fmt.Errorf("the replay of block %v exceeds the time limit for a request: %w", block.Number, err)
 		}
 		if !errors.Is(err, errReplayMismatch) {
 			return nil, err
@@ -129,8 +134,6 @@ func (r *blockReplayer) run(ctx context.Context, receipts types.Receipts, trace 
 
 // apply runs a transaction with the given fee refund quota.
 func (r *blockReplayer) apply(ctx context.Context, msg types.Message, tx *types.Transaction, index int, vmConfig vm.Config, quota *big.Int) (*evmcore.ExecutionResult, error) {
-	ctx, cancel := context.WithTimeout(ctx, r.api.txTimeout)
-	defer cancel()
 	config, txContext := r.api.b.ChainConfig(), evmcore.NewEVMTxContext(msg)
 	r.state.Prepare(tx.Hash(), index)
 	// the stake reads aren't part of the trace, so they get their own EVM
@@ -141,9 +144,6 @@ func (r *blockReplayer) apply(ctx context.Context, msg types.Message, tx *types.
 	defer stop()
 	result, err := evmcore.ApplyMessage(evm, msg, new(evmcore.GasPool).AddGas(msg.Gas()), quota)
 	if evm.Cancelled() {
-		if ctx.Err() == context.DeadlineExceeded {
-			return nil, fmt.Errorf("timeout after %s: %w", r.api.txTimeout, ctx.Err())
-		}
 		return nil, ctx.Err()
 	}
 	return result, err
@@ -189,8 +189,8 @@ func (r *blockReplayer) runTx(ctx context.Context, tx *types.Transaction, index 
 
 	result, err := r.apply(ctx, msg, tx, index, vmConfig, quota)
 	if result == nil {
-		if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
-			return nil, err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
 		return nil, fmt.Errorf("%w: not executed, but it has a receipt: %v", errReplayMismatch, err)
 	}

@@ -38,13 +38,12 @@ import (
 
 // PublicTxTraceAPI provides an API to access transaction tracing.
 type PublicTxTraceAPI struct {
-	b         Backend
-	txTimeout time.Duration // for the replay of one transaction
+	b Backend
 }
 
 // NewPublicTxTraceAPI creates a new transaction trace API.
 func NewPublicTxTraceAPI(b Backend) *PublicTxTraceAPI {
-	return &PublicTxTraceAPI{b, 5 * time.Second}
+	return &PublicTxTraceAPI{b}
 }
 
 // traceBlock returns the traces of the block's transactions, or only of txHash.

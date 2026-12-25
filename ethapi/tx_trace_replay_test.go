@@ -29,8 +29,15 @@ type endlessBackend struct {
 
 func (b *endlessBackend) ChainConfig() *params.ChainConfig { return params.TestChainConfig }
 func (b *endlessBackend) CurrentBlock() *evmcore.EvmBlock  { return b.block }
+func (b *endlessBackend) BlockByNumber(context.Context, rpc.BlockNumber) (*evmcore.EvmBlock, error) {
+	return b.block, nil
+}
 func (b *endlessBackend) GetReceiptsByNumber(context.Context, rpc.BlockNumber) (types.Receipts, error) {
-	return types.Receipts{{Status: types.ReceiptStatusSuccessful}}, nil
+	var receipts types.Receipts
+	for range b.block.Transactions {
+		receipts = append(receipts, &types.Receipt{Status: types.ReceiptStatusSuccessful})
+	}
+	return receipts, nil
 }
 func (b *endlessBackend) StateAndHeaderByNumberOrHash(context.Context, rpc.BlockNumberOrHash) (*state.StateDB, *evmcore.EvmHeader, error) {
 	return b.state.Copy(), nil, nil
@@ -41,8 +48,12 @@ func (b *endlessBackend) TxTraceSave(context.Context, common.Hash, []byte) error
 }
 func (b *endlessBackend) BlockReplay(*evmcore.EvmBlock) (*BlockReplay, error) {
 	blockContext := evmcore.NewEVMBlockContext(&b.block.EvmHeader, nil, nil)
+	var txs []ReplayTx
+	for _, tx := range b.block.Transactions {
+		txs = append(txs, ReplayTx{Tx: tx})
+	}
 	return &BlockReplay{
-		Txs: []ReplayTx{{Tx: b.block.Transactions[0]}},
+		Txs: txs,
 		Conditions: []ReplayConditions{{
 			Context:       blockContext,
 			NewStakeReads: func() func(common.Address, *vm.EVM) { return func(common.Address, *vm.EVM) {} },
@@ -50,8 +61,8 @@ func (b *endlessBackend) BlockReplay(*evmcore.EvmBlock) (*BlockReplay, error) {
 	}, nil
 }
 
-// Every replayed transaction has a time limit, with or without a trace.
-func TestReplayTimeout(t *testing.T) {
+// A replay ends with its request, also in the middle of a transaction.
+func TestReplayEndsWithRequest(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
 	contract := common.Address{1}
@@ -61,24 +72,40 @@ func TestReplayTimeout(t *testing.T) {
 	statedb, err := state.New(common.Hash{}, state.NewDatabase(rawdb.NewMemoryDatabase()), nil)
 	require.NoError(t, err)
 	statedb.SetCode(contract, common.FromHex("5b600056")) // jumps to its start
+	backend := &endlessBackend{state: statedb, block: evmcore.NewEvmBlock(&evmcore.EvmHeader{Number: big.NewInt(10)}, types.Transactions{tx, tx, tx})}
+	api := NewPublicTxTraceAPI(backend)
 
-	backend := &endlessBackend{state: statedb, block: evmcore.NewEvmBlock(&evmcore.EvmHeader{Number: big.NewInt(10)}, types.Transactions{tx})}
-	api := &PublicTxTraceAPI{b: backend, txTimeout: 100 * time.Millisecond}
 	receipts, err := backend.GetReceiptsByNumber(context.Background(), 10)
 	require.NoError(t, err)
 	for _, trace := range []bool{true, false} {
-		_, err := api.replayBlock(context.Background(), backend.block, receipts, []bool{trace})
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		_, err := api.replayBlock(ctx, backend.block, receipts, []bool{trace, trace, trace})
+		cancel()
 		require.ErrorIs(t, err, context.DeadlineExceeded)
-		require.ErrorContains(t, err, "timeout after 100ms")
+		require.ErrorContains(t, err, "the replay of block 10 exceeds the time limit for a request")
 	}
 
-	// a request can also be cancelled while a transaction runs
-	api.txTimeout = time.Minute
 	ctx, cancel := context.WithCancel(context.Background())
 	time.AfterFunc(100*time.Millisecond, cancel)
 	start := time.Now()
 	_, err = api.traceBlock(ctx, backend.block, nil, nil)
 	require.ErrorIs(t, err, context.Canceled)
 	require.Less(t, time.Since(start), 30*time.Second)
+
+	// the RPC server has one limit for the whole request, not for each transaction
+	server := rpc.NewServer()
+	defer server.Stop()
+	require.NoError(t, server.RegisterName("trace", api))
+	client := rpc.DialInProc(server)
+	defer client.Close()
+	for method, args := range map[string][]interface{}{
+		"trace_block":  {"0xa"},
+		"trace_filter": {map[string]interface{}{"fromBlock": "0xa", "toBlock": "0xa"}},
+	} {
+		start = time.Now()
+		var result interface{}
+		require.ErrorContains(t, client.Call(&result, method, args...), "exceeds the time limit for a request")
+		require.Less(t, time.Since(start), 9*time.Second, "the default limit is 5 seconds")
+	}
 	require.Zero(t, backend.saved)
 }
