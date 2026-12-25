@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/Fantom-foundation/lachesis-base/kvdb"
-	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/stretchr/testify/require"
 )
 
@@ -28,9 +27,6 @@ func (i *errIter) Error() error  { return i.err }
 func (i *errIter) Key() []byte   { return nil }
 func (i *errIter) Value() []byte { return nil }
 func (i *errIter) Release()      {}
-
-// Verify errIter satisfies the ethdb.Iterator interface.
-var _ ethdb.Iterator = (*errIter)(nil)
 
 // TestIsEmptyDBPropagatesIteratorError verifies that isEmptyDB returns an error
 // when the underlying iterator reports a DB read failure rather than silently

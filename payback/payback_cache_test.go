@@ -406,7 +406,6 @@ func TestPaybackCache_GetAvailablePayback_Race(t *testing.T) {
 	var wg sync.WaitGroup
 	wg.Add(goroutines)
 	for g := 0; g < goroutines; g++ {
-		g := g
 		go func() {
 			defer wg.Done()
 			addr := common.BigToAddress(big.NewInt(int64(g)))

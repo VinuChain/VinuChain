@@ -24,7 +24,6 @@ func TestCheckUnprotectedTxsPolicy(t *testing.T) {
 		{"fakenet + flag on is allowed", true, opera.VinuChainNewNetworkID, false},
 	}
 	for _, tc := range cases {
-		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			err := checkUnprotectedTxsPolicy(tc.allow, tc.networkID)
 			if tc.wantErr && err == nil {

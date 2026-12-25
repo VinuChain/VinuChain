@@ -15,21 +15,10 @@ import (
 	"github.com/Fantom-foundation/go-opera/inter"
 )
 
-// TestIsAllowedToEmit_IdleGate_OptimisticPreCheck documents the contract for
-// the pre-check in createEvent. The pre-check intentionally passes eTxs=true
-// (optimistic: "assume I will have txs") so that an idle validator with
-// pending txs in the pool is not blocked by the idle gate. The real gate is
-// the post-check with the actual tx count. Reverts audit finding E-04
-// (cycle 53), which flipped the pre-check to eTxs=false and caused idle
-// validators to stall pending txs until the Max-interval force-emit fired
-// (60-second tx inclusion cliff on testnet).
-//
-// With eTxs=true, isAllowedToEmit must return true for an idle validator
-// whose previous emission was recent (well under intervals.Max).
-// With eTxs=false, isAllowedToEmit must return false under the same
-// conditions — this is the regression the pre-check was bypassing.
+// TestIsAllowedToEmit_IdleGate_OptimisticPreCheck checks that an idle validator
+// that emitted a moment ago may emit an event with txs, but not an empty one.
 func TestIsAllowedToEmit_IdleGate_OptimisticPreCheck(t *testing.T) {
-	em, external, _, _, _ := newTestEmitter(t)
+	em, external, _ := newTestEmitter(t)
 
 	// isAllowedToEmit queries the world for the latest block index to
 	// compute passedBlocks. Return 0 so passedBlocks == 0 and no
@@ -65,38 +54,15 @@ func TestIsAllowedToEmit_IdleGate_OptimisticPreCheck(t *testing.T) {
 	require.True(t, em.idle(),
 		"precondition: emitter must be idle (empty originatedTxs buffer)")
 
-	// Optimistic pre-check: eTxs=true must pass the idle gate even though
-	// idle()==true and passedTime << intervals.Max. This is the behaviour
-	// createEvent relies on so that addTxs can attach pending pool txs.
-	require.True(t,
-		em.isAllowedToEmit(e, true, metric, nil),
-		"eTxs=true: idle validator with recent prior emission must be allowed "+
-			"— the pre-check is intentionally optimistic so addTxs can run")
-
-	// Pessimistic pre-check: eTxs=false must be blocked by the idle gate
-	// (passedTime < intervals.Max && em.idle() && !eTxs). This is the
-	// regression path: when createEvent passed eTxs=false here, every
-	// pre-check returned nil, pending txs never reached addTxs, and
-	// inclusion stalled until the Max-interval force-emit fired.
-	require.False(t,
-		em.isAllowedToEmit(e, false, metric, nil),
-		"eTxs=false: idle gate must block emission — if this returns true "+
-			"the idle gate is broken, if createEvent's pre-check passes "+
-			"eTxs=false here the testnet tx-inclusion stall regresses")
+	require.True(t, em.isAllowedToEmit(e, true, metric, nil),
+		"an idle validator must be allowed to emit an event with txs")
+	require.False(t, em.isAllowedToEmit(e, false, metric, nil),
+		"an idle validator must not emit an empty event before the maximum interval")
 }
 
-// TestCreateEvent_PreCheckUsesOptimisticETxs is a source-level regression
-// guard for audit finding E-04 (cycle 53). The pre-check in createEvent must
-// invoke isAllowedToEmit with eTxs=true. Combined with
-// TestIsAllowedToEmit_IdleGate_OptimisticPreCheck (which pins the contract
-// of isAllowedToEmit under idle+eTxs=true vs idle+eTxs=false), this guards
-// against re-regression of the 60-second testnet tx-inclusion stall that
-// shipped when the pre-check was flipped to eTxs=false.
-//
-// Rationale for a source-level test: exercising the full createEvent path
-// requires a live quorum indexer, a non-nil DagIndex, and a selfParent —
-// scaffolding that is fragile and noisy. The pre-check is a one-line
-// invariant and is worth pinning directly.
+// TestCreateEvent_PreCheckUsesOptimisticETxs pins that createEvent calls
+// isAllowedToEmit with eTxs=true before it adds txs. It reads the source code,
+// because running createEvent needs a real quorum indexer and DAG index.
 func TestCreateEvent_PreCheckUsesOptimisticETxs(t *testing.T) {
 	src, err := os.ReadFile("emitter.go")
 	require.NoError(t, err, "must be able to read emitter.go from package dir")
@@ -109,9 +75,6 @@ func TestCreateEvent_PreCheckUsesOptimisticETxs(t *testing.T) {
 	match := preCheck.FindSubmatch(src)
 	require.NotNil(t, match, "could not locate the createEvent pre-check in emitter.go")
 	require.Equal(t, "true", string(match[1]),
-		"createEvent pre-check must pass eTxs=true (optimistic): "+
-			"eTxs=false causes idle validators to stall pending txs until "+
-			"the Max-interval force-emit fires (E-04 regression, cycle 53). "+
-			"See TestIsAllowedToEmit_IdleGate_OptimisticPreCheck for the "+
-			"contract this guard protects.")
+		"the pre-check must pass eTxs=true, or an idle validator holds back "+
+			"its pending txs until the maximum emit interval")
 }

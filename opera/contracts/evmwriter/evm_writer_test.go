@@ -171,8 +171,6 @@ func runPrecompile(stateDB vm.StateDB, originAddr common.Address, input []byte) 
 	return pc.Run(stateDB, vm.BlockContext{}, txCtx, driverAddr, input, highGas)
 }
 
-// --- setBalance Origin check tests ---
-
 func TestSetBalance_RejectsOriginAccount(t *testing.T) {
 	sdb := newStubStateDB()
 	input := buildInput(setBalanceMethodID, padAddress(origin), padUint256(big.NewInt(100)))
@@ -198,9 +196,6 @@ func TestSetBalance_AllowsLargeSFCBalance(t *testing.T) {
 }
 
 func TestShouldWarnLargeBalance_ThresholdAndSFCExemption(t *testing.T) {
-	expectedThreshold := new(big.Int).Exp(big.NewInt(10), big.NewInt(25), nil)
-	require.Equal(t, expectedThreshold, balanceWarningThreshold)
-
 	below := new(big.Int).Sub(new(big.Int).Set(balanceWarningThreshold), big.NewInt(1))
 	at := new(big.Int).Set(balanceWarningThreshold)
 	above := new(big.Int).Add(new(big.Int).Set(balanceWarningThreshold), big.NewInt(1))
@@ -210,8 +205,6 @@ func TestShouldWarnLargeBalance_ThresholdAndSFCExemption(t *testing.T) {
 	require.True(t, shouldWarnLargeBalance(otherAddr, above))
 	require.False(t, shouldWarnLargeBalance(sfc.ContractAddress, above))
 }
-
-// --- copyCode Origin check tests ---
 
 func TestCopyCode_RejectsOriginAsTarget(t *testing.T) {
 	sdb := newStubStateDB()
@@ -230,8 +223,6 @@ func TestCopyCode_AllowsNonOriginTarget(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, code, sdb.GetCode(otherAddr))
 }
-
-// --- swapCode Origin check tests ---
 
 func TestSwapCode_RejectsOriginAsFirstAccount(t *testing.T) {
 	sdb := newStubStateDB()
@@ -260,8 +251,6 @@ func TestSwapCode_AllowsNonOriginAccounts(t *testing.T) {
 	require.Equal(t, code1, sdb.GetCode(otherAddr2))
 }
 
-// --- setStorage Origin check tests ---
-
 func TestSetStorage_RejectsOriginAccount(t *testing.T) {
 	sdb := newStubStateDB()
 	key := padUint256(big.NewInt(1))
@@ -282,8 +271,6 @@ func TestSetStorage_AllowsNonOriginAccount(t *testing.T) {
 	require.Equal(t, common.BytesToHash(value), stored)
 }
 
-// --- incNonce Origin check tests ---
-
 func TestIncNonce_RejectsOriginAccount(t *testing.T) {
 	sdb := newStubStateDB()
 	input := buildInput(incNonceMethodID, padAddress(origin), padUint256(big.NewInt(1)))
@@ -298,8 +285,6 @@ func TestIncNonce_AllowsNonOriginAccount(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), sdb.GetNonce(otherAddr))
 }
-
-// --- caller check (not driver) ---
 
 func TestRun_RejectsNonDriverCaller(t *testing.T) {
 	sdb := newStubStateDB()

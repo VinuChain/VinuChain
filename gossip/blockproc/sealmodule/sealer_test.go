@@ -67,8 +67,6 @@ func profile(weight int64, pubkey []byte) drivertype.Validator {
 	}
 }
 
-// --- EpochSealing triggers ------------------------------------------------
-
 func TestEpochSealing_GasThresholdReached(t *testing.T) {
 	rules := defaultRules()
 	s := newTestSealer(t, rules, []idx.ValidatorID{1}, iblockproc.ValidatorProfiles{})
@@ -103,8 +101,6 @@ func TestEpochSealing_NoConditionsMet(t *testing.T) {
 	s.block.Time = s.es.EpochStart + 1 // far below MaxEpochDuration
 	require.False(t, s.EpochSealing(), "below thresholds must not seal")
 }
-
-// --- SealEpoch mechanics --------------------------------------------------
 
 func TestSealEpoch_BumpsEpochAndResetsGasAndCheaters(t *testing.T) {
 	s := newTestSealer(t, defaultRules(), []idx.ValidatorID{1}, iblockproc.ValidatorProfiles{
@@ -312,8 +308,6 @@ func TestSealEpoch_PrevEpochStartSnapshotted(t *testing.T) {
 		"PrevEpochStart must capture the previous EpochStart before overwrite")
 	require.Equal(t, s.block.Time, newES.EpochStart)
 }
-
-// --- Start / Update lifecycle --------------------------------------------
 
 func TestStart_InstantiatesProcessor(t *testing.T) {
 	m := New()

@@ -31,7 +31,6 @@ func TestPaybackV2ActivationActuallyMovesQuotaCacheAddress(t *testing.T) {
 		{"testnet", VinuChainTestNetworkID, VinuChainTestNetRules()},
 	}
 	for _, c := range cases {
-		c := c
 		t.Run(c.name, func(t *testing.T) {
 			if !c.rules.Upgrades.PaybackV2 {
 				t.Skip("PaybackV2 not enabled on this network")
