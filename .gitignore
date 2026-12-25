@@ -8,7 +8,6 @@ package-lock.json
 .DS_Store
 gitignore/
 .claude/
-CLAUDE.md
 docs/*
 # Committed, sanitized design docs are tracked explicitly (audit Doc1/Theme 4).
 !docs/payback-cache-restart-determinism.md
@@ -25,8 +24,6 @@ x-ray/
 .omc/
 .codex/
 .agents/
-AGENTS.md
-agents.md
 CODEX.md
 codex.md
 static_analysis_semgrep_*/
