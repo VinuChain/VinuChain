@@ -96,7 +96,8 @@ if feeRefund.Sign() > 0 {
 st.state.AddBalance(st.msg.From(), remaining)   // ← state trie mutation
 ```
 
-`refundGas` pays the smaller of the fee and `availablePayback`. So when the fee is
+When the base fee is not above its floor, `refundGas` pays the smaller of the fee
+and `availablePayback` (above the floor it pays no refund). So when the fee is
 higher than the quota that is really left, a larger `availablePayback` → larger
 `feeRefund` → larger `remaining` → `AddBalance` credits **more wei** to the
 sender's account.
@@ -149,9 +150,9 @@ earlier epochs, so such a restart still lost the previous epoch's stakes (see
 | **Scope** | State-root-affecting (not RPC-only) |
 | **Mechanism** | `AddBalance` before `statedb.Commit` → enters Merkle trie → `block.Root` |
 | **Consequence** | Chain split: restarted validator seals a different `block.Root` than peers |
-| **Preconditions** | (a) `Upgrades.Podgorica` active (FeeRefund enabled); (b) a validator restarts; (c) after the restart, a transaction from an address that, before the restart, got a FeeRefund in the current epoch, or staked in the current epoch but not in the previous one, or staked in the previous epoch and has staked again since the restart; (d) the transaction fee is higher than the available quota on at least one of the two nodes |
+| **Preconditions** | (a) `Upgrades.Podgorica` active (FeeRefund enabled); (b) a validator restarts; (c) after the restart, a transaction from an address that, before the restart, got a FeeRefund in the current epoch, or had a stake recorded in the current epoch but not in the previous one, or had a stake recorded in the previous epoch and another one since the restart. A stake is recorded for an address by its own `stake()` or by anyone's `stakeFor()`. Any other address also counts if `PaybackUsedMap` or `StakesMap` had reached its address limit (`QuotaCacheMaxAddresses`); (d) the transaction fee is higher than the available quota on the restarted node or on its peers |
 | **Epoch boundary** | No `quotaUsed` divergence if the restart lands at or immediately after an epoch boundary (`PaybackUsedMap` resets to zero for all nodes). Lost stakes still count in the next epoch, as `StakesMap[E-1]`. |
-| **Practical frequency** | Restarts occur on every upgrade, crash recovery, or routine maintenance; condition (c) needs an address that used quota or staked shortly before the restart and is active again after it |
+| **Practical frequency** | Restarts occur on every upgrade, crash recovery, or routine maintenance; condition (c) is usually met by an address that used quota or staked shortly before the restart and is active again after it |
 
 ---
 
@@ -392,7 +393,7 @@ emitted every 10000 blocks during the replay itself.
 - Convergence (end-to-end, StakesMap[E-1]): `gossip/.../TestWarmUpReconstructsStakesMapForPreviousEpochEndToEnd`
   — seals real `stake()` txs to the fakenet `QuotaCacheAddress` across an epoch
   boundary, simulates a restart, and asserts the warmed `StakesMap[E-1]` matches
-  the never-restarted node's (fails against the old epoch-E-only warm-up).
+  the never-restarted node's (fails if the replay starts at epoch E instead).
 
 ---
 
@@ -404,8 +405,9 @@ emitted every 10000 blocks during the replay itself.
   real signed txs + non-zero-FeeRefund receipts: a restarted cache that replays
   the epoch's already-sealed `(tx, receipt)` pairs via `AddTransaction` (as
   `WarmUpPaybackCache` does, which also replays the previous epoch) reports the
-  **same** per-address `quotaUsed` as a never-restarted cache. Fails loudly if the warm-up is removed or warms to the
-  wrong value.
+  **same** per-address `quotaUsed` as a never-restarted cache. Fails if the replay
+  gives a wrong or zero value. It does not call `WarmUpPaybackCache` itself; the
+  end-to-end `gossip` tests below do.
 - `TestPaybackCacheIsVolatileWithinEpoch` — proves the cache IS volatile
   mid-epoch (the premise the fix addresses is real).
 - `TestPaybackUsedMapResetsAtEpochBoundary` — proves that `PaybackUsedMap`

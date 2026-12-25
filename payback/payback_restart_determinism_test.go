@@ -238,7 +238,7 @@ func TestWarmUpReconstructsStakesMapForPreviousEpoch(t *testing.T) {
 	replayAll(warm)
 
 	// Restarted node: empty cache, then warm-up replays the SAME blocks
-	// (including epoch E-1's stake block — this is the P1 fix).
+	// (including epoch E-1's stake block).
 	restarted, err := NewPaybackCache(&stubStore{}, 0)
 	if err != nil {
 		t.Fatalf("NewPaybackCache: %v", err)
