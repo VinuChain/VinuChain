@@ -190,23 +190,24 @@ func (s *PublicTxTraceAPI) traceBlock(ctx context.Context, block *evmcore.EvmBlo
 	signer := gsignercache.Wrap(types.MakeSigner(s.b.ChainConfig(), block.Number))
 	blockCtx := s.b.GetBlockContext(block.Header())
 
-	allTxOK := true
-	for _, tx := range block.Transactions {
-		traces, err := s.b.TxTraceByHash(ctx, tx.Hash())
-		if err == nil {
-			if txHash == nil || *txHash == tx.Hash() {
-				callTrace.AddTraces(traces, traceIndex)
-				if txHash != nil {
-					break
-				}
-			}
-		} else {
-			allTxOK = false
-			break
+	// a transaction with a saved trace keeps it, and is only replayed for its
+	// effects on later transactions
+	saved := make([]*[]txtrace.ActionTrace, len(block.Transactions))
+	last := -1 // the last transaction to trace
+	for i, tx := range block.Transactions {
+		if txHash != nil && *txHash != tx.Hash() {
+			continue
 		}
+		traces, err := s.b.TxTraceByHash(ctx, tx.Hash())
+		if err != nil {
+			last = i
+			continue
+		}
+		saved[i] = traces
+		callTrace.AddTraces(traces, traceIndex)
 	}
 
-	if !allTxOK {
+	if last >= 0 {
 		stateDB, _, err := s.b.StateAndHeaderByNumberOrHash(ctx, rpc.BlockNumberOrHash{BlockNumber: &parentBlockNr})
 		if err != nil {
 			return nil, fmt.Errorf("cannot get state for block %v, error: %v", block.NumberU64(), err.Error())
@@ -225,7 +226,13 @@ func (s *PublicTxTraceAPI) traceBlock(ctx context.Context, block *evmcore.EvmBlo
 		}
 
 		for i, tx := range block.Transactions {
-			if txHash == nil || *txHash == tx.Hash() {
+			if i > last {
+				if saved[i] != nil {
+					callTrace.AddTraces(saved[i], traceIndex)
+				}
+				continue
+			}
+			if saved[i] == nil && (txHash == nil || *txHash == tx.Hash()) {
 				log.Debug("Replaying transaction", "txHash", tx.Hash().String())
 				index := uint64(i)
 				msg, err := evmcore.TxAsMessage(tx, signer, block.BaseFee)
@@ -242,7 +249,7 @@ func (s *PublicTxTraceAPI) traceBlock(ctx context.Context, block *evmcore.EvmBlo
 							log.Debug("Cannot save sfc tx trace", "txHash", tx.Hash().String(), "err", saveErr)
 						}
 					}
-					if txHash == nil {
+					if i < last {
 						if err := s.replayTx(blockCtx, msg, stateDB, tx, i, receipts[i]); err != nil {
 							return nil, err
 						}
@@ -264,11 +271,11 @@ func (s *PublicTxTraceAPI) traceBlock(ctx context.Context, block *evmcore.EvmBlo
 						log.Error("Cannot save tx trace to store", "txHash", tx.Hash().String(), "err", saveErr)
 					}
 				}
-				if txHash != nil {
-					break
-				}
 			} else {
 				log.Debug("Replaying transaction without trace", "txHash", tx.Hash().String())
+				if saved[i] != nil {
+					callTrace.AddTraces(saved[i], traceIndex)
+				}
 				msg, err := evmcore.TxAsMessage(tx, signer, block.BaseFee)
 				if err != nil {
 					return nil, fmt.Errorf("cannot decode tx %s: %w", tx.Hash().String(), err)
