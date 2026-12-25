@@ -251,7 +251,7 @@ type TxPool struct {
 	prague        bool // Fork indicator whether Prague/EIP-7702 transaction validation is active.
 	vinuLatestEVM bool // Fork indicator whether VinuLatestEVM transaction caps are active.
 
-	currentState  *state.StateDB // Current state in the blockchain head
+	currentState  *state.StateDB // Current state in the blockchain head, nil until it can be opened
 	pendingNonces *txNoncer      // Pending state tracking virtual nonces
 	currentMaxGas uint64         // Current gas limit for transaction caps
 
@@ -701,18 +701,28 @@ func (pool *TxPool) validateTx(tx *types.Transaction, local bool) error {
 	return nil
 }
 
+// stateReadError is the reason why a transaction could not be checked. It says
+// nothing about the transaction itself.
+type stateReadError struct{ err error }
+
+func (e *stateReadError) Error() string { return e.err.Error() }
+func (e *stateReadError) Unwrap() error { return e.err }
+
 // readAccount returns the nonce and balance of an account in the current state.
 // The state treats an account that cannot be read as empty, so the values must
 // not be used after an error. The pool lock must be held.
 func (pool *TxPool) readAccount(addr common.Address) (uint64, *big.Int, error) {
 	statedb, err := usableState(pool.currentState, pool.reopenState)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, &stateReadError{err}
 	}
 	pool.currentState = statedb
 
 	nonce, balance := statedb.GetNonce(addr), statedb.GetBalance(addr)
-	return nonce, balance, statedb.Error()
+	if err := statedb.Error(); err != nil {
+		return 0, nil, &stateReadError{err}
+	}
+	return nonce, balance, nil
 }
 
 func (pool *TxPool) validateSetCodePoolPolicy(from common.Address, tx *types.Transaction) error {
@@ -722,7 +732,7 @@ func (pool *TxPool) validateSetCodePoolPolicy(from common.Address, tx *types.Tra
 		}
 		code := pool.currentState.GetCode(from)
 		if err := pool.currentState.Error(); err != nil {
-			return err
+			return &stateReadError{err}
 		}
 		if _, ok := types.ParseDelegation(code); !ok {
 			return ErrSenderNoEOA
@@ -940,6 +950,24 @@ func (pool *TxPool) journalTx(from common.Address, tx *types.Transaction) {
 	}
 	if err := pool.journal.insert(tx); err != nil {
 		log.Warn("Failed to journal local transaction", "err", err)
+	}
+}
+
+// retryJournal adds the journaled transactions that could not be checked before,
+// because their accounts could not be read. The pool lock must be held.
+func (pool *TxPool) retryJournal() {
+	if pool.journal == nil || len(pool.journal.unchecked) == 0 {
+		return
+	}
+	txs := pool.journal.unchecked
+	errs, _ := pool.addTxsLocked(txs, true)
+	pool.journal.unchecked = nil
+	if pool.journal.keepUnchecked(txs, errs) == len(txs) {
+		return
+	}
+	// Remove the transactions that turned out to be invalid
+	if err := pool.journal.rotate(pool.local()); err != nil {
+		log.Warn("Failed to rotate local tx journal", "err", err)
 	}
 }
 
@@ -1296,6 +1324,9 @@ func (pool *TxPool) runReorg(done chan struct{}, reset *txpoolResetRequest, dirt
 		// Reset from the old head to the new, rescheduling any reorged transactions
 		pool.reset(reset.oldHead, reset.newHead)
 
+		// Try again to add the journaled transactions that could not be checked
+		pool.retryJournal()
+
 		// Nonces were reset, discard any events that became stale
 		for addr := range events {
 			nonce, err := pool.pendingNonces.get(addr)
@@ -1437,11 +1468,10 @@ func (pool *TxPool) reset(oldHead, newHead *EvmHeader) {
 	root := newHead.Root
 	statedb, err := pool.chain.StateAt(root)
 	if err != nil && pool.currentState == nil {
-		log.Debug("Failed to access EVM state", "block", newHead.Number, "root", newHead.Root, "err", err)
-		root = common.Hash{}
-		statedb, err = pool.chain.StateAt(root)
-	}
-	if err != nil {
+		// A node may start before it has a state. Reads give an error until the
+		// state can be opened.
+		log.Warn("Transaction pool has no state yet", "block", newHead.Number, "root", newHead.Root, "err", err)
+	} else if err != nil {
 		log.Error("Failed to reset txpool state", "block", newHead.Number, "root", newHead.Root, "err", err)
 		return
 	}
