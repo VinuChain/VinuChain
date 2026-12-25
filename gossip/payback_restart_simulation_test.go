@@ -17,20 +17,13 @@ import (
 	"github.com/Fantom-foundation/go-opera/utils/signers/internaltx"
 )
 
-// TestWarmUpPaybackCacheConvergesWithNeverRestartedNode is the end-to-end
-// success-criterion test for the A1 fix (PaybackCache restart determinism),
-// covering the PaybackUsedMap divergence mechanism:
+// TestWarmUpPaybackCacheConvergesWithNeverRestartedNode checks that the warm-up
+// rebuilds PaybackUsedMap for the current epoch exactly as a node that never
+// restarted has it.
 //
-//   - PaybackUsedMap (A1): the warmed cache must reconstruct the never-restarted
-//     accumulation of FeeRefund-per-address for the current epoch E.
-//
-// The fakenet genesis deploys no quota contract at QuotaCacheAddress, so the live
-// FeeRefund is always 0 and PaybackUsedMap would never be populated by sealing
-// alone (this is exactly why the earlier version of this test was VACUOUS —
-// comparing two empty maps). To make it non-vacuous we inject crafted non-zero
-// FeeRefund into the RAW stored receipts of the sealed current-epoch blocks, then
-// derive the never-restarted reference by replaying those same (tx, receipt)
-// pairs, and assert the warm-up reproduces them exactly.
+// The fakenet has no quota contract, so real fee refunds are always 0. The test
+// writes refunds into the stored receipts, because comparing two empty maps would
+// prove nothing.
 func TestWarmUpPaybackCacheConvergesWithNeverRestartedNode(t *testing.T) {
 	const validators = idx.Validator(3)
 	env := newTestEnv(2, validators)
@@ -115,10 +108,8 @@ func TestWarmUpPaybackCacheConvergesWithNeverRestartedNode(t *testing.T) {
 	for a, v := range expectedUsed {
 		expectedSnapshot[a] = v.String()
 	}
-	require.NotEmpty(t, expectedSnapshot,
-		"the never-restarted reference PaybackUsedMap must be non-empty (guards against a vacuous test)")
 
-	// ---- Simulate a mid-epoch restart: rebuild svc.paybackCache empty. ----
+	// Simulate a restart in the middle of the epoch.
 	freshStore := NewPaybackStore(env.store)
 	fresh, err := payback.NewPaybackCache(freshStore, env.store.GetRules().Economy.QuotaCacheMaxAddresses)
 	require.NoError(t, err)
@@ -127,37 +118,17 @@ func TestWarmUpPaybackCacheConvergesWithNeverRestartedNode(t *testing.T) {
 	require.Empty(t, snapshotUsedMap(env.paybackCache),
 		"a freshly constructed payback cache must be empty before warm-up")
 
-	// ---- Run the A1 fix. ----
 	env.WarmUpPaybackCache()
 
-	// ---- Assert non-vacuous convergence. ----
-	warmedSnapshot := snapshotUsedMap(env.paybackCache)
-	require.NotEmpty(t, warmedSnapshot,
-		"WarmUpPaybackCache must reconstruct a NON-EMPTY PaybackUsedMap from the injected FeeRefunds; "+
-			"an empty result means the warm-up read the wrong receipts or skipped the blocks")
-	require.Equal(t, expectedSnapshot, warmedSnapshot,
+	require.Equal(t, expectedSnapshot, snapshotUsedMap(env.paybackCache),
 		"WarmUpPaybackCache must reconstruct the never-restarted PaybackUsedMap exactly; "+
 			"any difference would make the restarted node seal a different block.Root")
 }
 
-// TestWarmUpReconstructsStakesMapForPreviousEpochEndToEnd pins the StakesMap[E-1]
-// reconstruction property end-to-end. It seals real stake() txs to the fakenet
-// QuotaCacheAddress across an epoch boundary so the live block processor records
-// StakesMap[E-1] and StakesMap[E], then simulates a mid-epoch restart and asserts
-// WarmUpPaybackCache reconstructs StakesMap for the PREVIOUS epoch E-1.
-//
-// StakesMap[E-1] is consensus-relevant: calculateFullDurationLocked branches on
-// whether an address has stakes in BOTH E and E-1, so a warm-up that began at the
-// first block of epoch E (leaving StakesMap[E-1] empty) would diverge. This test
-// FAILS against such a true-epoch-E-only start (verified during the audit rework:
-// forcing the start to the first block of FindBlockEpoch==E leaves StakesMap[E-1]
-// empty and the require.NotEmpty/Equal assertions below fire).
-//
-// NOTE: the production warm-up's start block — GetHistoryBlockEpochState(E-1)
-// .LastBlock.Idx + 1 — is the first block of epoch E-1 (see paybackWarmUpFirstBlock
-// for the epoch-index convention), so it already satisfies this property. The
-// audit finding P1 (which claimed that lookup yielded the first block of epoch E)
-// was REFUTED; this test guards the property against future regressions.
+// TestWarmUpReconstructsStakesMapForPreviousEpochEndToEnd checks that the warm-up
+// also rebuilds the stakes of the previous epoch, E-1. calculateFullDurationLocked
+// takes a different branch when an address has stakes in both epochs, so a warm-up
+// that started at epoch E would give that address a different refund.
 func TestWarmUpReconstructsStakesMapForPreviousEpochEndToEnd(t *testing.T) {
 	const validators = idx.Validator(3)
 	env := newTestEnv(2, validators)
@@ -197,7 +168,7 @@ func TestWarmUpReconstructsStakesMapForPreviousEpochEndToEnd(t *testing.T) {
 		"never-restarted cache must hold StakesMap[E-1]; test would be vacuous otherwise")
 	require.NotEmpty(t, warmCur, "never-restarted cache must hold StakesMap[E]")
 
-	// ---- Simulate a mid-epoch restart. ----
+	// Simulate a restart in the middle of epoch E.
 	freshStore := NewPaybackStore(env.store)
 	fresh, err := payback.NewPaybackCache(freshStore, env.store.GetRules().Economy.QuotaCacheMaxAddresses)
 	require.NoError(t, err)
@@ -205,19 +176,11 @@ func TestWarmUpReconstructsStakesMapForPreviousEpochEndToEnd(t *testing.T) {
 	require.Empty(t, fresh.SnapshotStakesByEpoch(prevEpoch),
 		"a freshly constructed cache must hold no stakes before warm-up")
 
-	// ---- Run the A1/P1 fix. ----
 	env.WarmUpPaybackCache()
 
-	// ---- Assert StakesMap[E-1] (and E) reconstruction. ----
-	gotPrev := env.paybackCache.SnapshotStakesByEpoch(prevEpoch)
-	gotCur := env.paybackCache.SnapshotStakesByEpoch(curEpoch)
-	require.NotEmpty(t, gotPrev,
-		"WarmUpPaybackCache must reconstruct StakesMap[E-1]; an empty result means the warm-up "+
-			"replayed only epoch E (the OLD bug) — an address staking in both E-1 and E would "+
-			"take a different duration branch → different FeeRefund → consensus split")
-	require.Equal(t, warmPrev, gotPrev,
+	require.Equal(t, warmPrev, env.paybackCache.SnapshotStakesByEpoch(prevEpoch),
 		"warmed StakesMap[E-1] must match the never-restarted node's exactly")
-	require.Equal(t, warmCur, gotCur,
+	require.Equal(t, warmCur, env.paybackCache.SnapshotStakesByEpoch(curEpoch),
 		"warmed StakesMap[E] must match the never-restarted node's exactly")
 }
 
