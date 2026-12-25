@@ -26,7 +26,8 @@ linters:
         path: '^(valkeystore|cmd/opera/launcher)/'
         text: '\.D has been deprecated since Go 1\.26'
       # Files from upstream with code that the linter reports as unused. We keep
-      # that code so that upstream changes are easy to compare.
+      # that code so that upstream changes are easy to compare. The code in
+      # metrics.go does run: it registers the db_size gauge at startup.
       - linters:
           - unused
         path: '^(cmd/opera/launcher/metrics/metrics|evmcore/(chain_makers|state_prefetcher)|gossip/protocols/snap/snapstream/snapleecher/(leecher|peer|statesync))\.go$'

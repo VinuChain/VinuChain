@@ -284,9 +284,9 @@ jobs:
             ${{ steps.gocache.outputs.base }}-
 
       # Full-tree BLOCKING gate: the inherited go-ethereum backlog was burned
-      # down (every finding fixed, marked //nolint with a reason, or excluded in
-      # .golangci.yml), so golangci-lint now runs on the whole repo on every push
-      # and PR and must stay at zero.
+      # down (every finding fixed, marked //nolint, or excluded in .golangci.yml),
+      # so golangci-lint now runs on the whole repo on every push and PR and must
+      # stay at zero.
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v9
         with:
