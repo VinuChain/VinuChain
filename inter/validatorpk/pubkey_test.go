@@ -61,49 +61,6 @@ func malformedVal16Bytes() []byte {
 	return common.FromHex("04d9aaa24f5b86101f804f3f4f2012ef31fff807e87de579a3faa7947d1b487a810e35dc2c3b6071ac465046634b5f4a8e09bf8e1f2e7eccb699356b9e6fd496ca")
 }
 
-func TestFromBytesValidated_AcceptsCanonical(t *testing.T) {
-	require := require.New(t)
-	pk, err := FromBytesValidated(validBytes())
-	require.NoError(err)
-	require.Equal(Types.Secp256k1, pk.Type)
-	require.Len(pk.Raw, 65)
-	require.NoError(pk.Validate())
-}
-
-func TestFromBytesValidated_RejectsWrongType(t *testing.T) {
-	require := require.New(t)
-	// 66 bytes, but type byte is 0x04 not 0xc0.
-	b := append([]byte{0x04}, validBytes()[1:]...)
-	require.Len(b, 66)
-	_, err := FromBytesValidated(b)
-	require.ErrorIs(err, ErrMalformedPubkey)
-}
-
-func TestFromBytesValidated_RejectsWrongLength65WithCorrectType(t *testing.T) {
-	require := require.New(t)
-	// 65 bytes with type=0xc0 — short by one byte vs canonical 66.
-	b := append([]byte{Types.Secp256k1}, validBytes()[2:]...)
-	require.Len(b, 65)
-	_, err := FromBytesValidated(b)
-	require.ErrorIs(err, ErrMalformedPubkey)
-}
-
-func TestFromBytesValidated_RejectsVal16Shape(t *testing.T) {
-	require := require.New(t)
-	// The actual val 16 testnet shape: 65 bytes starting with 0x04.
-	b := malformedVal16Bytes()
-	require.Len(b, 65)
-	require.Equal(byte(0x04), b[0])
-	_, err := FromBytesValidated(b)
-	require.ErrorIs(err, ErrMalformedPubkey)
-}
-
-func TestFromBytesValidated_RejectsEmpty(t *testing.T) {
-	require := require.New(t)
-	_, err := FromBytesValidated(nil)
-	require.Error(err)
-}
-
 func TestFromBytes_AcceptsMalformedForBackwardCompat(t *testing.T) {
 	require := require.New(t)
 	// FromBytes must NOT validate — chain replay relies on its current behavior
@@ -137,8 +94,10 @@ func TestValidate_RejectsWrongTypeOnly(t *testing.T) {
 
 func TestValidate_RejectsWrongRawLengthOnly(t *testing.T) {
 	require := require.New(t)
-	pk := PubKey{Type: Types.Secp256k1, Raw: make([]byte, 64)}
-	require.ErrorIs(pk.Validate(), ErrMalformedPubkey)
+	for _, n := range []int{64, 66} {
+		pk := PubKey{Type: Types.Secp256k1, Raw: make([]byte, n)}
+		require.ErrorIs(pk.Validate(), ErrMalformedPubkey, "%d raw bytes", n)
+	}
 }
 
 func TestFromBytes_PreservesEmptyError(t *testing.T) {

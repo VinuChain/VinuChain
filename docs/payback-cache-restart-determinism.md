@@ -77,7 +77,7 @@ availablePayback := paybackCache.GetAvailablePaybackByAddress(msg.From(), evm)
 ```
 
 `GetAvailablePaybackByAddress` returns `paybackSum - quotaUsed`
-(`payback/payback_cache.go:561`).
+(`payback/payback_cache.go`).
 
 With a **warm** cache (non-restarted node): `quotaUsed = X` (accumulated over
 intra-epoch blocks) → `availablePayback = paybackSum - X`.
