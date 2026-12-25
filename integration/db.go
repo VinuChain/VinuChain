@@ -128,8 +128,18 @@ func isEmpty(dir string) bool {
 	return err == io.EOF
 }
 
+// dropAllDBs removes the directory, but keeps a lost+found folder.
 func dropAllDBs(chaindataDir string) {
-	_ = os.RemoveAll(chaindataDir)
+	if _, err := os.Lstat(path.Join(chaindataDir, lostAndFound)); err != nil {
+		_ = os.RemoveAll(chaindataDir)
+		return
+	}
+	entries, _ := os.ReadDir(chaindataDir)
+	for _, entry := range entries { // sorted, so the unfinished marker is the last one
+		if entry.Name() != lostAndFound {
+			_ = os.RemoveAll(path.Join(chaindataDir, entry.Name()))
+		}
+	}
 }
 
 func dropAllDBsIfInterrupted(chaindataDir string) {

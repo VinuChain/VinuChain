@@ -41,8 +41,3 @@ func (set *exactSetStore) Delete(key []byte) error { panic("not supported") }
 func (set *exactSetStore) Contain(key []byte) (bool, error) {
 	return set.db.Has(key)
 }
-
-func (set *exactSetStore) Commit(filename, tempname string) error {
-	// No need in manual writing
-	return nil
-}
