@@ -302,7 +302,7 @@ func (s *Service) commit(epochSealing bool) {
 		// cannot be lost by a transaction-bearing sealing block.
 		stageHardcodedUpgrades(s.store)
 	}
-	// if gcmode is full and snapsync is finalized, clean all the old state trie
+	// if gcmode is not archive and snapsync is finalized, clean all the old state trie
 	// and commit the state trie at the current block
 	if !s.store.cfg.EVM.Cache.TrieDirtyDisabled && s.handler.syncStatus.AcceptEvents() {
 		s.store.cleanCommitEVM()
