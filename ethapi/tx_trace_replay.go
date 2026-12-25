@@ -1,0 +1,222 @@
+package ethapi
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/big"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/state"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/core/vm"
+	"github.com/ethereum/go-ethereum/log"
+	"github.com/ethereum/go-ethereum/rpc"
+
+	"github.com/Fantom-foundation/go-opera/evmcore"
+	"github.com/Fantom-foundation/go-opera/opera/contracts/sfc"
+	"github.com/Fantom-foundation/go-opera/txtrace"
+	"github.com/Fantom-foundation/go-opera/utils/signers/gsignercache"
+)
+
+// errReplayMismatch means that a replay didn't do what the block did.
+var errReplayMismatch = errors.New("state mismatch")
+
+// BlockReplay is what a replay needs to run the transactions of a block as
+// block processing did.
+type BlockReplay struct {
+	Txs      []ReplayTx
+	VMConfig vm.Config
+	// Conditions are the ways in which releases processed such a block, the most
+	// likely one first. The block doesn't always tell which release it was.
+	Conditions []ReplayConditions
+}
+
+// ReplayTx is a transaction in the order of processing. Skipped ones aren't in
+// the block, but processing made their stake reads.
+type ReplayTx struct {
+	Tx      *types.Transaction
+	Skipped bool
+}
+
+// ReplayConditions are the block context and the stake reads of processing.
+type ReplayConditions struct {
+	Context vm.BlockContext
+	// NewStakeReads returns the function that makes the stake reads before each
+	// transaction of one replay.
+	NewStakeReads func() func(sender common.Address, evm *vm.EVM)
+}
+
+// replayBlock runs all transactions of the block again. It returns the traces of
+// those for which trace is set, by their position in the block, and only if the
+// whole block had the same results as when it was processed.
+func (s *PublicTxTraceAPI) replayBlock(ctx context.Context, block *evmcore.EvmBlock, receipts types.Receipts, trace []bool) ([]*[]txtrace.ActionTrace, error) {
+	replay, err := s.b.BlockReplay(block)
+	if err != nil {
+		return nil, fmt.Errorf("cannot replay block %v: %w", block.Number, err)
+	}
+	var mismatch error
+	for _, conditions := range replay.Conditions {
+		r := blockReplayer{
+			api: s, block: block, replay: replay, context: conditions.Context, readStakes: conditions.NewStakeReads(),
+			signer: gsignercache.Wrap(types.MakeSigner(s.b.ChainConfig(), block.Number)),
+		}
+		traces, err := r.run(ctx, receipts, trace)
+		if err == nil {
+			return traces, nil
+		}
+		if !errors.Is(err, errReplayMismatch) {
+			return nil, err
+		}
+		if mismatch == nil {
+			mismatch = err
+		}
+	}
+	log.Error("Replay of a block has other results than the block", "block", block.Number, "err", mismatch)
+	return nil, mismatch
+}
+
+type blockReplayer struct {
+	api        *PublicTxTraceAPI
+	block      *evmcore.EvmBlock
+	replay     *BlockReplay
+	context    vm.BlockContext
+	readStakes func(sender common.Address, evm *vm.EVM)
+	signer     types.Signer
+	state      *state.StateDB
+}
+
+func (r *blockReplayer) run(ctx context.Context, receipts types.Receipts, trace []bool) (_ []*[]txtrace.ActionTrace, err error) {
+	parent := rpc.BlockNumber(r.block.Number.Int64() - 1)
+	r.state, _, err = r.api.b.StateAndHeaderByNumberOrHash(ctx, rpc.BlockNumberOrHash{BlockNumber: &parent})
+	if err != nil {
+		return nil, fmt.Errorf("cannot get state for block %v, error: %w", r.block.Number, err)
+	}
+	traces := make([]*[]txtrace.ActionTrace, len(receipts))
+	index := 0
+	for i, tx := range r.replay.Txs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if tx.Skipped {
+			err = r.skipTx(ctx, tx.Tx, i)
+		} else if index == len(receipts) {
+			return nil, fmt.Errorf("%w: block %v has more transactions than receipts", errReplayMismatch, r.block.Number)
+		} else {
+			traces[index], err = r.runTx(ctx, tx.Tx, index, receipts[index], trace[index])
+			index++
+		}
+		// the state treats a failed read as empty, so all results would be wrong
+		if stateErr := r.state.Error(); stateErr != nil {
+			err = stateErr
+		}
+		if err != nil {
+			return nil, fmt.Errorf("cannot replay tx %s: %w", tx.Tx.Hash(), err)
+		}
+	}
+	if index != len(receipts) {
+		return nil, fmt.Errorf("%w: block %v has fewer transactions than receipts", errReplayMismatch, r.block.Number)
+	}
+	root := r.state.IntermediateRoot(true)
+	if err := r.state.Error(); err != nil {
+		return nil, fmt.Errorf("cannot replay block %v: %w", r.block.Number, err)
+	}
+	if root != r.block.Root {
+		return nil, fmt.Errorf("%w: replay of block %v has state root %s, the block has %s", errReplayMismatch, r.block.Number, root, r.block.Root)
+	}
+	return traces, nil
+}
+
+// apply runs a transaction with the given fee refund quota.
+func (r *blockReplayer) apply(ctx context.Context, msg types.Message, tx *types.Transaction, index int, vmConfig vm.Config, quota *big.Int) (*evmcore.ExecutionResult, error) {
+	ctx, cancel := context.WithTimeout(ctx, r.api.txTimeout)
+	defer cancel()
+	config, txContext := r.api.b.ChainConfig(), evmcore.NewEVMTxContext(msg)
+	r.state.Prepare(tx.Hash(), index)
+	// the stake reads aren't part of the trace, so they get their own EVM
+	r.readStakes(msg.From(), vm.NewEVM(r.context, txContext, r.state, config, r.replay.VMConfig))
+
+	evm := vm.NewEVM(r.context, txContext, r.state, config, vmConfig)
+	stop := context.AfterFunc(ctx, evm.Cancel)
+	defer stop()
+	result, err := evmcore.ApplyMessage(evm, msg, new(evmcore.GasPool).AddGas(msg.Gas()), quota)
+	if evm.Cancelled() {
+		if ctx.Err() == context.DeadlineExceeded {
+			return nil, fmt.Errorf("timeout after %s: %w", r.api.txTimeout, ctx.Err())
+		}
+		return nil, ctx.Err()
+	}
+	return result, err
+}
+
+// skipTx repeats the effects of a transaction that block processing skipped.
+func (r *blockReplayer) skipTx(ctx context.Context, tx *types.Transaction, index int) error {
+	msg, err := evmcore.TxAsMessage(tx, r.signer, r.context.BaseFee)
+	if err != nil {
+		return err
+	}
+	if _, err := r.apply(ctx, msg, tx, index, r.replay.VMConfig, new(big.Int)); err == nil {
+		return fmt.Errorf("%w: the block skipped it", errReplayMismatch)
+	}
+	return ctx.Err()
+}
+
+// runTx applies a transaction, compares the result with its receipt, and returns
+// its traces if trace is set.
+func (r *blockReplayer) runTx(ctx context.Context, tx *types.Transaction, index int, receipt *types.Receipt, trace bool) (*[]txtrace.ActionTrace, error) {
+	msg, err := evmcore.TxAsMessage(tx, r.signer, r.context.BaseFee)
+	if err != nil {
+		return nil, err
+	}
+	isSfcTx := tx.To() != nil && *tx.To() == sfc.ContractAddress
+	vmConfig := r.replay.VMConfig
+	var tracer *txtrace.TraceStructLogger
+	if trace && !isSfcTx {
+		tracer = txtrace.NewTraceStructLogger(nil)
+		tracer.SetTx(tx.Hash())
+		tracer.SetFrom(msg.From())
+		tracer.SetTo(msg.To())
+		tracer.SetValue(*msg.Value())
+		tracer.SetBlockHash(r.block.Hash)
+		tracer.SetBlockNumber(r.block.Number)
+		tracer.SetTxIndex(uint(index))
+		vmConfig.Debug, vmConfig.Tracer = true, tracer
+	}
+	quota := receipt.FeeRefund // the replay refunds the same fee
+	if quota == nil {
+		quota = new(big.Int)
+	}
+
+	result, err := r.apply(ctx, msg, tx, index, vmConfig, quota)
+	if result == nil {
+		if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: not executed, but it has a receipt: %v", errReplayMismatch, err)
+	}
+	r.state.Finalise(true)
+	status := types.ReceiptStatusSuccessful
+	if result.Failed() {
+		status = types.ReceiptStatusFailed
+	}
+	switch {
+	case status != receipt.Status:
+		return nil, fmt.Errorf("%w: status %d, the receipt has %d", errReplayMismatch, status, receipt.Status)
+	case result.UsedGas != receipt.GasUsed:
+		return nil, fmt.Errorf("%w: %d gas used, the receipt has %d", errReplayMismatch, result.UsedGas, receipt.GasUsed)
+	case result.FeeRefund.Cmp(quota) != 0:
+		return nil, fmt.Errorf("%w: fee refund %s, the receipt has %s", errReplayMismatch, result.FeeRefund, quota)
+	}
+
+	if !trace {
+		return nil, nil
+	}
+	if isSfcTx {
+		from := msg.From()
+		return &[]txtrace.ActionTrace{*txtrace.GetErrorTrace(r.block.Hash, *r.block.Number, &from, tx.To(), tx.Hash(), uint64(index), errors.New("sfc tx"))}, nil
+	}
+	tracer.SetGasUsed(result.UsedGas)
+	tracer.SetFeeRefund(result.FeeRefund)
+	tracer.ProcessTx()
+	return tracer.FinishTrace(), nil
+}
