@@ -34,10 +34,14 @@ type txNoncer struct {
 }
 
 // newTxNoncer creates a new virtual state database to track the pool nonces.
-// reopen must return a new instance of the same state.
+// reopen must return a new instance of the same state. statedb is nil if the
+// state could not be opened yet.
 func newTxNoncer(statedb *state.StateDB, reopen func() (*state.StateDB, error)) *txNoncer {
+	if statedb != nil {
+		statedb = statedb.Copy()
+	}
 	return &txNoncer{
-		fallback: statedb.Copy(),
+		fallback: statedb,
 		reopen:   reopen,
 		nonces:   make(map[common.Address]uint64),
 	}
@@ -74,10 +78,10 @@ func (txn *txNoncer) load(addr common.Address) (uint64, error) {
 	return nonce, nil
 }
 
-// usableState returns statedb, or the state opened again if a read from statedb
-// has failed: a state keeps its first error forever.
+// usableState returns statedb, or opens the state again if there is none or a
+// read from statedb has failed: a state keeps its first error forever.
 func usableState(statedb *state.StateDB, reopen func() (*state.StateDB, error)) (*state.StateDB, error) {
-	if statedb.Error() == nil {
+	if statedb != nil && statedb.Error() == nil {
 		return statedb, nil
 	}
 	return reopen()

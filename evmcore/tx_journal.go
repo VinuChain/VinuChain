@@ -45,6 +45,10 @@ func (*devNull) Close() error                      { return nil }
 type txJournal struct {
 	path   string         // Filesystem path to store the transactions at
 	writer io.WriteCloser // Output stream to write new transactions into
+
+	// Transactions from the file that are not in the pool, because their
+	// accounts could not be read. They stay in the file.
+	unchecked types.Transactions
 }
 
 // newTxJournal creates a new transaction journal to
@@ -80,12 +84,14 @@ func (journal *txJournal) load(add func([]*types.Transaction) []error) error {
 	// appropriate progress counters. Then use this method to load all the
 	// journaled transactions in small-ish batches.
 	loadBatch := func(txs types.Transactions) {
-		for _, err := range add(txs) {
+		errs := add(txs)
+		for _, err := range errs {
 			if err != nil {
 				log.Debug("Failed to add journaled transaction", "err", err)
 				dropped++
 			}
 		}
+		dropped -= journal.keepUnchecked(txs, errs)
 	}
 	var (
 		failure error
@@ -112,8 +118,25 @@ func (journal *txJournal) load(add func([]*types.Transaction) []error) error {
 		}
 	}
 	log.Info("Loaded local transaction journal", "transactions", total, "dropped", dropped)
+	if len(journal.unchecked) > 0 {
+		log.Warn("Failed to read accounts of journaled transactions", "transactions", len(journal.unchecked))
+	}
 
 	return failure
+}
+
+// keepUnchecked remembers the transactions that could not be checked, according
+// to the errors from adding them, and returns their number.
+func (journal *txJournal) keepUnchecked(txs types.Transactions, errs []error) int {
+	kept := 0
+	for i, err := range errs {
+		var readErr *stateReadError
+		if errors.As(err, &readErr) {
+			journal.unchecked = append(journal.unchecked, txs[i])
+			kept++
+		}
+	}
+	return kept
 }
 
 // insert adds the specified transaction to the local disk journal.
@@ -128,7 +151,7 @@ func (journal *txJournal) insert(tx *types.Transaction) error {
 }
 
 // rotate regenerates the transaction journal based on the current contents of
-// the transaction pool.
+// the transaction pool. It keeps the unchecked transactions too.
 func (journal *txJournal) rotate(all map[common.Address]types.Transactions) error {
 	// Close the current journal (if any is open)
 	if journal.writer != nil {
@@ -142,7 +165,13 @@ func (journal *txJournal) rotate(all map[common.Address]types.Transactions) erro
 	if err != nil {
 		return err
 	}
-	journaled := 0
+	journaled := len(journal.unchecked)
+	for _, tx := range journal.unchecked {
+		if err = rlp.Encode(replacement, tx); err != nil {
+			_ = replacement.Close()
+			return err
+		}
+	}
 	for _, txs := range all {
 		for _, tx := range txs {
 			if err = rlp.Encode(replacement, tx); err != nil {
