@@ -110,11 +110,10 @@ type Backend interface {
 	GetPaybackBalance(ctx context.Context, addr common.Address, blockNrOrHash *rpc.BlockNumberOrHash) (*big.Int, error)
 
 	// Transaction trace API
-	GetBlockContext(header *evmcore.EvmHeader) vm.BlockContext
-	// BlockStakeReads returns a function to call before each replayed
-	// transaction of the block. It makes the same stake reads as block
-	// processing, so that the transaction uses the same gas.
-	BlockStakeReads(block idx.Block) func(sender common.Address, evm *vm.EVM)
+	// BlockReplay returns what a replay of the block needs to run its
+	// transactions as block processing did.
+	BlockReplay(block *evmcore.EvmBlock) (*BlockReplay, error)
+	// TxTraceByHash returns the saved traces, or nil if there are none.
 	TxTraceByHash(ctx context.Context, h common.Hash) (*[]txtrace.ActionTrace, error)
 	TxTraceSave(ctx context.Context, h common.Hash, traces []byte) error
 }

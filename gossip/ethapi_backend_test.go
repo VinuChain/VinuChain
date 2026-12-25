@@ -296,14 +296,14 @@ func TestStateReadErrorsInReplaysAndPayback(t *testing.T) {
 	databases := []struct {
 		name         string
 		fails        func(key common.Hash) bool
-		replayFails  []*types.Transaction // transactions that cannot be replayed
+		replayFails  bool
 		paybackFails bool
 	}{
-		{"healthy", failing(), nil, false},
-		{"failed read of the contract", failing(node(parent, contract), node(latest, contract)), []*types.Transaction{call}, false},
-		{"failed read of the stakes", failing(node(parent, stakes), node(latest, stakes)), []*types.Transaction{transfer, call}, true},
-		{"failed read of the sender", failing(node(parent, env.Address(1))), []*types.Transaction{transfer, call}, false},
-		{"pruned state", failing(parent, latest), []*types.Transaction{transfer, call}, true},
+		{"healthy", failing(), false, false},
+		{"failed read of the contract", failing(node(parent, contract), node(latest, contract)), true, false},
+		{"failed read of the stakes", failing(node(parent, stakes), node(latest, stakes)), true, true},
+		{"failed read of the sender", failing(node(parent, env.Address(1))), true, false},
+		{"pruned state", failing(parent, latest), true, true},
 	}
 
 	env.store.evm.Snaps = nil // read from the state trie
@@ -323,12 +323,9 @@ func TestStateReadErrorsInReplaysAndPayback(t *testing.T) {
 					require.NoError(err)
 					return trace
 				}
-				fails := false
-				for _, tx := range db.replayFails {
-					require.Empty(saved(tx), "saved trace of a failed replay")
-					fails = fails || tx == replay.last
-				}
-				if fails {
+				if db.replayFails { // a trace is only right if the whole block is
+					require.Empty(saved(transfer), "saved trace of a failed replay")
+					require.Empty(saved(call), "saved trace of a failed replay")
 					require.ErrorContains(err, "missing trie node")
 					return
 				}
