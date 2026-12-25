@@ -1,7 +1,7 @@
 name: tmp-transform
 on:
   push:
-    branches: [ci/tmp-transform]
+    branches: [ci/tmp-transform2]
 defaults:
   run:
     shell: bash
@@ -13,7 +13,7 @@ jobs:
     timeout-minutes: 60
     strategy:
       fail-fast: false
-      matrix: {k: [0, 1, 2, 3, 4]}
+      matrix: {k: [0, 1]}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-go@v6
