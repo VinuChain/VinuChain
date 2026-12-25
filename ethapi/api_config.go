@@ -3,8 +3,9 @@ package ethapi
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math/big"
-	"sort"
+	"slices"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -91,7 +92,7 @@ func (s *PublicBlockChainAPI) ethForkConfigAt(ctx context.Context, cfg *params.C
 	id := forkid.NewID(cfg, genesis, block)
 	chainID := "0x0"
 	if cfg.ChainID != nil {
-		chainID = "0x" + cfg.ChainID.Text(16)
+		chainID = hexutil.EncodeBig(cfg.ChainID)
 	}
 	return &ethForkConfig{
 		ActivationTime:  activationTime,
@@ -126,12 +127,7 @@ func ethConfigForkBlocks(cfg *params.ChainConfig) []uint64 {
 		}
 		seen[block.Uint64()] = struct{}{}
 	}
-	forks := make([]uint64, 0, len(seen))
-	for block := range seen {
-		forks = append(forks, block)
-	}
-	sort.Slice(forks, func(i, j int) bool { return forks[i] < forks[j] })
-	return forks
+	return slices.Sorted(maps.Keys(seen))
 }
 
 func ethConfigPrecompiles(rules params.Rules) map[string]common.Address {

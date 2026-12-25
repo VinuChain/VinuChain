@@ -53,22 +53,16 @@ func TestLockDoesNotCorruptConcurrentSign(t *testing.T) {
 	var wg sync.WaitGroup
 	errs := make(chan error, 100)
 
-	for i := 0; i < 50; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 50 {
+		wg.Go(func() {
 			_, err := signer.Sign(pubkey1, digest)
 			if err != nil {
 				errs <- err
 			}
-		}()
+		})
 	}
 
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		ks.Lock(pubkey1)
-	}()
+	wg.Go(func() { ks.Lock(pubkey1) })
 
 	wg.Wait()
 	close(errs)

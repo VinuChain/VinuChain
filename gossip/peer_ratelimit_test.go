@@ -10,7 +10,7 @@ import (
 func TestPeerRateLimiter_AllowCountsEachCall(t *testing.T) {
 	r := newPeerRateLimiter()
 
-	for i := 0; i < peerRateLimitMaxMsgs; i++ {
+	for i := range peerRateLimitMaxMsgs {
 		require.True(t, r.Allow("peer1"), "expected Allow to return true for message %d", i+1)
 	}
 	require.False(t, r.Allow("peer1"), "expected Allow to return false after exceeding rate limit")
@@ -19,7 +19,7 @@ func TestPeerRateLimiter_AllowCountsEachCall(t *testing.T) {
 func TestPeerRateLimiter_WindowReset(t *testing.T) {
 	r := newPeerRateLimiter()
 
-	for i := 0; i < peerRateLimitMaxMsgs; i++ {
+	for range peerRateLimitMaxMsgs {
 		r.Allow("peer1")
 	}
 	require.False(t, r.Allow("peer1"))
@@ -137,14 +137,12 @@ func TestPeerEventQuota_ConcurrentSafety(t *testing.T) {
 	const batchSize = 1
 
 	var wg sync.WaitGroup
-	for i := 0; i < goroutines; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range goroutines {
+		wg.Go(func() {
 			if q.Acquire("peer", batchSize) {
 				q.Release("peer", batchSize)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 
