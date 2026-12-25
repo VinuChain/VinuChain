@@ -17,10 +17,12 @@ on:
   pull_request:
 
 # Cancel superseded runs on the same PR or feature branch to avoid wasting
-# runner time. Pushes to elemont and release tags are never cancelled, so every
-# commit on the default branch gets a complete run (and saves the Go caches).
+# runner time. elemont and release-tag runs are never cancelled: each gets its
+# own group (the SHA suffix), because cancel-in-progress: false alone would still
+# let a newer push cancel an older run that is waiting in the same group. So
+# every commit on the default branch gets a complete run (and saves the caches).
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref }}${{ (github.ref == 'refs/heads/elemont' || startsWith(github.ref, 'refs/tags/')) && format('-{0}', github.sha) || '' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/elemont' && !startsWith(github.ref, 'refs/tags/') }}
 
 permissions:
