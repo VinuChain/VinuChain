@@ -617,11 +617,6 @@ func (callTrace *CallTrace) processTrace(trace *ActionTrace) {
 	}
 }
 
-// GetErrorTrace constructs a filled error trace from explicit parameters.
-func GetErrorTrace(blockHash common.Hash, blockNumber big.Int, from *common.Address, to *common.Address, txHash common.Hash, index uint64, err error) *ActionTrace {
-	return createErrorTrace(blockHash, blockNumber, from, to, txHash, 0, []byte{}, hexutil.Big{}, index, err)
-}
-
 // GetErrorTraceFromLogger constructs a filled error trace from a TraceStructLogger.
 func GetErrorTraceFromLogger(tr *TraceStructLogger) *ActionTrace {
 	if tr == nil {

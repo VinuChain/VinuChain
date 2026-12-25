@@ -14,7 +14,6 @@ import (
 	"github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/Fantom-foundation/go-opera/evmcore"
-	"github.com/Fantom-foundation/go-opera/opera/contracts/sfc"
 	"github.com/Fantom-foundation/go-opera/txtrace"
 	"github.com/Fantom-foundation/go-opera/utils/signers/gsignercache"
 )
@@ -167,10 +166,9 @@ func (r *blockReplayer) runTx(ctx context.Context, tx *types.Transaction, index 
 	if err != nil {
 		return nil, err
 	}
-	isSfcTx := tx.To() != nil && *tx.To() == sfc.ContractAddress
 	vmConfig := r.replay.VMConfig
 	var tracer *txtrace.TraceStructLogger
-	if trace && !isSfcTx {
+	if trace {
 		tracer = txtrace.NewTraceStructLogger(nil)
 		tracer.SetTx(tx.Hash())
 		tracer.SetFrom(msg.From())
@@ -209,10 +207,6 @@ func (r *blockReplayer) runTx(ctx context.Context, tx *types.Transaction, index 
 
 	if !trace {
 		return nil, nil
-	}
-	if isSfcTx {
-		from := msg.From()
-		return &[]txtrace.ActionTrace{*txtrace.GetErrorTrace(r.block.Hash, *r.block.Number, &from, tx.To(), tx.Hash(), uint64(index), errors.New("sfc tx"))}, nil
 	}
 	tracer.SetGasUsed(result.UsedGas)
 	tracer.SetFeeRefund(result.FeeRefund)
