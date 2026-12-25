@@ -158,7 +158,7 @@ func validatorKeyConvert(ctx *cli.Context) error {
 	}
 
 	valkeypath := path.Join(keydir, "validator", common.Bytes2Hex(pubkey.Bytes()))
-	err = encryption.MigrateAccountToValidatorKey(acckeypath, valkeypath, pubkey, false)
+	err = encryption.MigrateAccountToValidatorKey(acckeypath, valkeypath, pubkey)
 	if err != nil {
 		utils.Fatalf("Failed to migrate the account key: %v", err)
 	}
