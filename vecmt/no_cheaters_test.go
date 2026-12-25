@@ -34,7 +34,7 @@ func makeTestEvent(creator idx.ValidatorID, seq idx.Event, lamport idx.Lamport, 
 }
 
 // addToIndex wraps e with a CreationTime of inter.Timestamp(seq), stores it in events,
-// adds it to vi, and flushes. Panics on Add error (consistent with other vecmt tests).
+// adds it to vi, and flushes. It fails the test on an Add error.
 func addToIndex(t *testing.T, vi *Index, events map[hash.Event]dag.Event, e *tdag.TestEvent) {
 	t.Helper()
 	wrapped := &eventWithCreationTime{e, inter.Timestamp(e.Seq())}
@@ -120,7 +120,7 @@ func TestNoCheaters_Fork(t *testing.T) {
 				}
 				require.True(t, vi.AtLeastOneFork())
 
-				// The index rejects events of the outsider, so only getEvent knows this one.
+				// vi.Add would read the outsider as validator index 0, so only getEvent knows this event.
 				o0 := makeTestEvent(outsider, 1, 1, 99)
 				events[o0.ID()] = &eventWithCreationTime{o0, inter.Timestamp(1)}
 
