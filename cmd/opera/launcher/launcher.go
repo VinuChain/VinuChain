@@ -291,7 +291,7 @@ func printStartupBanner() {
 		params.VersionMajor, params.VersionMinor, params.VersionPatch, params.VersionMeta)
 }
 
-// opera is the main entry point into the system if no special subcommand is ran.
+// vinuChainMain is the main entry point into the system if no special subcommand is run.
 // It creates a default node based on the command line arguments and runs it in
 // blocking mode, waiting for it to be shut down.
 func vinuChainMain(ctx *cli.Context) error {

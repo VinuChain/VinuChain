@@ -63,7 +63,7 @@ func DefaultConfig() Config {
 			Min:                        110 * time.Millisecond,
 			Max:                        1 * time.Minute,
 			Confirming:                 120 * time.Millisecond,
-			DoublesignProtection:       5 * time.Minute, // should be greater than MaxEmitInterval
+			DoublesignProtection:       5 * time.Minute, // should be greater than Max
 			ParallelInstanceProtection: 1 * time.Minute,
 		},
 

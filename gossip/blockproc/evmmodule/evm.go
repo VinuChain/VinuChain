@@ -185,7 +185,7 @@ func (p *OperaEVMProcessor) Finalize() (evmBlock *evmcore.EvmBlock, skippedTxs [
 	// Get state root
 	newStateHash, err := p.statedb.Commit(true)
 	if err != nil {
-		// The trie is inconsistent, so storing it would corrupt the database.
+		// Reading or updating the state failed, so storing the result would corrupt the database.
 		log.Crit("Failed to commit state", "err", err)
 	}
 	evmBlock.Root = newStateHash

@@ -43,8 +43,9 @@ func (b *Reader) Read(n int) []byte {
 	return res
 }
 
-// ReadByteFast reads one byte and panics if none is left. It is not called
-// ReadByte, because go vet expects a method with that name to match io.ByteReader.
+// ReadByteFast reads one byte and panics if none is left. cser relies on the panic:
+// it recovers and reports a malformed encoding. The method is not called ReadByte,
+// because go vet expects a method with that name to match io.ByteReader.
 func (b *Reader) ReadByteFast() byte {
 	res := b.buf[b.offset]
 	b.offset++

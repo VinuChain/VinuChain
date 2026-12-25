@@ -122,6 +122,7 @@ func (s *Store) pruneOneEpoch(epoch idx.Epoch, firstBlock idx.Block) (int, idx.B
 		count += n
 	}
 
+	// These tables have one entry per epoch, and the epoch is the whole key.
 	for _, tbl := range []kvdb.Store{s.table.LlrEpochResults, s.table.BlockEpochStateHistory} {
 		if err := tbl.Delete(prefix); err != nil {
 			return count, 0, err

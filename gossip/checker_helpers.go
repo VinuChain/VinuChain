@@ -96,10 +96,9 @@ func (r *HeavyCheckReader) GetEpochPubKeysOf(epoch idx.Epoch) map[idx.ValidatorI
 	return auth.PubKeys
 }
 
-// GetEpochBlockStart is safe for concurrent use.
-// NOTE: Returns LastBlock.Idx of the requested epoch (not the first block).
-// The BVs range check in heavycheck uses this with MaxBlocksPerEpoch to bound
-// the valid range.
+// GetEpochBlockStart returns the last block before the requested epoch, or 0 if
+// the epoch's state is not stored. The BVs range check in heavycheck uses it with
+// MaxBlocksPerEpoch to bound the valid range. It is safe for concurrent use.
 func (r *HeavyCheckReader) GetEpochBlockStart(epoch idx.Epoch) idx.Block {
 	bs, _ := r.Store.GetHistoryBlockEpochState(epoch)
 	if bs == nil {

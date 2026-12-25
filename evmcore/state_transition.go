@@ -453,7 +453,8 @@ func (st *StateTransition) refundGas(refundQuotient uint64) {
 
 	// When the network is congested (base fee above the chain-configured floor),
 	// suppress quota refunds so EIP-1559 fee escalation can deter spam.
-	// Simulations pass a quota of 0, so this makes no difference to them.
+	// eth_call, eth_estimateGas and eth_createAccessList pass a quota of 0, so this
+	// makes no difference to them.
 	baseFee, floor := st.evm.Context.BaseFee, st.evm.Context.BaseFeeFloor
 	if floor != nil && baseFee != nil && baseFee.Cmp(floor) > 0 {
 		st.state.AddBalance(st.msg.From(), remaining)
