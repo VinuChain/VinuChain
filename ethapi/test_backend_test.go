@@ -25,7 +25,8 @@ import (
 // stubBackend implements the full Backend interface with no-op stubs.
 // Tests embed this and override only the methods they need.
 type stubBackend struct {
-	extRPC bool
+	extRPC  bool
+	wallets []accounts.Backend
 }
 
 func (b *stubBackend) ExtRPCEnabled() bool                             { return b.extRPC }
@@ -34,7 +35,7 @@ func (b *stubBackend) SuggestGasTipCap(_ context.Context, _ uint64) *big.Int { r
 func (b *stubBackend) EffectiveMinGasPrice(_ context.Context) *big.Int { return new(big.Int) }
 func (b *stubBackend) ChainDb() ethdb.Database                         { return nil }
 func (b *stubBackend) AccountManager() *accounts.Manager {
-	return accounts.NewManager(&accounts.Config{})
+	return accounts.NewManager(&accounts.Config{}, b.wallets...)
 }
 func (b *stubBackend) RPCGasCap() uint64        { return 0 }
 func (b *stubBackend) RPCTxFeeCap() float64     { return 0 }
