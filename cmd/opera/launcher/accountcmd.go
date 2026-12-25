@@ -20,7 +20,6 @@ import (
 	"crypto/ecdsa"
 	"errors"
 	"fmt"
-
 	"os"
 	"path/filepath"
 	"strings"
