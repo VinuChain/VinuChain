@@ -23,7 +23,7 @@ import (
 //    for subsequent blocks than a peer that never restarted."
 //
 // VERDICT: A1 CONFIRMED as a real consensus bug, then FIXED (Option A — replay
-// the current epoch on startup, no schema change).
+// the previous and current epochs on startup, no schema change).
 //
 // The confirmed forward-sealing causal chain was:
 //
@@ -40,8 +40,9 @@ import (
 //
 // THE FIX (gossip/service.go Start() → gossip/c_block_callbacks.go
 // WarmUpPaybackCache): after RecoverEVM and before the engine starts sealing,
-// the current epoch's already-sealed (tx, receipt) pairs are replayed through
-// the LIVE svc.paybackCache via PrepareForBlock/AddTransaction/FinishBlock —
+// the already-sealed (tx, receipt) pairs of the previous and current epochs are
+// replayed through the LIVE svc.paybackCache via
+// PrepareForBlock/AddTransaction/FinishBlock —
 // exactly the lifecycle the live block processor uses, with the per-block epoch
 // derived from GetHistoryEpochState(FindBlockEpoch(b)).Epoch (the same
 // derivation ReexecuteBlocks uses). The warmed PaybackUsedMap therefore equals a
@@ -51,8 +52,10 @@ import (
 // WHAT WAS NEVER BROKEN (and is still correct):
 //   - Already-sealed receipts are never recomputed post-restart (pinned in
 //     gossip/payback_restart_recovery_test.go).
-//   - At an epoch boundary all caches reset to zero, so the bug was always
-//     bounded to one epoch (TestPaybackUsedMapResetsAtEpochBoundary).
+//   - At an epoch boundary PaybackUsedMap resets to zero, so its part of the
+//     bug was always bounded to one epoch
+//     (TestPaybackUsedMapResetsAtEpochBoundary). StakesMap keeps earlier epochs
+//     (TestWarmUpReconstructsStakesMapForPreviousEpoch).
 //
 // The tests below now assert CONVERGENCE: a restarted-then-warmed cache produces
 // the same quotaUsed (and therefore the same available payback / FeeRefund /
@@ -468,9 +471,9 @@ func TestPaybackCacheIsVolatileWithinEpoch(t *testing.T) {
 	}
 }
 
-// TestPaybackUsedMapResetsAtEpochBoundary proves that warm and fresh caches
-// converge at epoch boundaries. This bounds the A1 bug to within a single epoch:
-// a restart that lands ON or AFTER an epoch boundary cannot diverge at all.
+// TestPaybackUsedMapResetsAtEpochBoundary proves that the PaybackUsedMap of warm
+// and fresh caches converges at epoch boundaries: after a restart that lands ON or
+// AFTER an epoch boundary, quotaUsed cannot diverge.
 func TestPaybackUsedMapResetsAtEpochBoundary(t *testing.T) {
 	rules := opera.Rules{}
 	blockTime := time.Now()

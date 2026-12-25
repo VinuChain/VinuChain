@@ -16,12 +16,13 @@ import (
 //   A validator that restarts mid-epoch constructs an empty svc.paybackCache
 //   (service.go). RecoverEVM re-derives only trailing EVM state into a LOCAL
 //   reexecCache. The fix is a forward-sealing warm-up: Start() now calls
-//   s.WarmUpPaybackCache() AFTER RecoverEVM and BEFORE the engine
-//   (engine.Bootstrap → GetConsensusCallbacks) hands s.paybackCache to the live
-//   block processor. WarmUpPaybackCache replays the current epoch's already-sealed
-//   (tx, receipt) pairs through s.paybackCache via PrepareForBlock/AddTransaction/
-//   FinishBlock, mirroring the live derivation (the per-block epoch comes from
-//   GetHistoryEpochState(FindBlockEpoch(b)).Epoch, exactly as ReexecuteBlocks).
+//   s.WarmUpPaybackCache() AFTER RecoverEVM and BEFORE the handler delivers new
+//   blocks to the live block processor, which uses s.paybackCache.
+//   WarmUpPaybackCache replays the already-sealed (tx, receipt) pairs of the
+//   previous and current epochs through s.paybackCache via
+//   PrepareForBlock/AddTransaction/FinishBlock, mirroring the live derivation (the
+//   per-block epoch comes from GetHistoryEpochState(FindBlockEpoch(b)).Epoch,
+//   exactly as ReexecuteBlocks).
 //   The warmed PaybackUsedMap therefore matches a never-restarted peer at head, so
 //   the first new block seals an identical FeeRefund / block.Root.
 //

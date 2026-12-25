@@ -1,6 +1,6 @@
 # PaybackCache Restart Determinism — Analysis, Confirmed Bug & Fix
 
-**Audit refs:** A1 (HIGH), T2 (HIGH) — `reports/vinuchain-audit-2026-06-10/01-VinuChain.md`
+**Audit refs:** A1 (HIGH), T2 (HIGH) — private audit report of 2026-06-10
 **Status:** hypothesis "a mid-epoch restart can change consensus output" — **CONFIRMED, then RESOLVED (Option A — startup replay, no schema change).**
 
 > **Revision note.** An earlier version of this document (commit 92abc8a) incorrectly
@@ -12,7 +12,7 @@
 > **Fix note.** The forward-sealing divergence described below is now fixed by a
 > startup cache warm-up (`gossip/service.go` → `gossip/c_block_callbacks.go`
 > `WarmUpPaybackCache`). See **Resolution** at the bottom. The fix is commit
-> `a253958`, first released in `v2.0.39-elemont`.
+> `a253958`, first tagged in `v2.0.39-elemont`.
 
 ---
 
@@ -63,7 +63,8 @@ s.paybackCache,   // ← this is the empty live cache
 ```
 is passed to `newBlockProcessor`. This is called once from
 `engine.Bootstrap(svc.GetConsensusCallbacks())` (`cmd/opera/launcher/launcher.go:398`),
-which happens **after** `RecoverEVM` completes in `Start()` — so by the time the
+which runs before `Start()` and only registers the callbacks. Blocks are delivered
+once `Start()` has run `RecoverEVM` and started the handler — so by the time the
 engine begins delivering new blocks for sealing, the live cache is still empty.
 
 ### Step 4 — Empty cache produces excess FeeRefund in forward sealing
@@ -108,7 +109,7 @@ All `AddBalance` mutations are hashed into `newStateHash` → `evmBlock.Root` �
 `block.Root` (`gossip/block_processor.go:610`).
 
 `block.Root` is consensus-sealed. A different `AddBalance` → different
-`block.Root` → **receipts-root mismatch → full consensus split** (per CLAUDE.md).
+`block.Root` → **receipts-root mismatch → full consensus split**.
 
 ### Secondary effect — validator fee accounting also diverges
 
@@ -131,9 +132,11 @@ It does not call `SetReceipts` and commits trailing state under the already-seal
 therefore never overwritten. The bug is exclusively in **forward sealing** of
 new blocks after restart.
 
-At epoch boundaries all caches (warm or fresh) converge to zero
-(`cleanupOldEpochsLocked`), so a restart that lands on or immediately after an
-epoch boundary does not diverge.
+At epoch boundaries `PaybackUsedMap` is reset on every node
+(`cleanupOldEpochsLocked`), so `quotaUsed` does not diverge after a restart that
+lands on or immediately after an epoch boundary. `StakesMap` is different: it keeps
+earlier epochs, so such a restart still lost the previous epoch's stakes (see
+**The warm-up** below).
 
 ---
 
@@ -144,8 +147,8 @@ epoch boundary does not diverge.
 | **Scope** | State-root-affecting (not RPC-only) |
 | **Mechanism** | `AddBalance` before `statedb.Commit` → enters Merkle trie → `block.Root` |
 | **Consequence** | Chain split: restarted validator seals a different `block.Root` than peers |
-| **Preconditions** | (a) `Upgrades.Podgorica` active (FeeRefund enabled); (b) validator restarts mid-epoch; (c) an address that accumulated FeeRefund earlier in the epoch submits another tx post-restart |
-| **Epoch boundary** | No divergence if restart lands at or after an epoch boundary (PaybackUsedMap resets to zero for all nodes) |
+| **Preconditions** | (a) `Upgrades.Podgorica` active (FeeRefund enabled); (b) validator restarts mid-epoch; (c) an address that accumulated FeeRefund earlier in the epoch submits another tx post-restart, or an address that staked in the previous epoch and stakes again in the current one |
+| **Epoch boundary** | No `quotaUsed` divergence if restart lands at or after an epoch boundary (`PaybackUsedMap` resets to zero for all nodes). Lost stakes still count in the next epoch, as `StakesMap[E-1]`. |
 | **Practical frequency** | Mid-epoch restarts occur on every upgrade, crash recovery, or routine maintenance; condition (c) is met whenever any staking address transacts |
 
 ---
@@ -153,27 +156,25 @@ epoch boundary does not diverge.
 ## Fix (Option A — replay on startup, IMPLEMENTED)
 
 Before the first new block is sealed after startup, `s.paybackCache` must reflect
-the accumulated `quotaUsed` of the current epoch. Two approaches were considered:
+the accumulated `quotaUsed` of the current epoch and the stakes of the previous and
+current epochs. Two approaches were considered:
 
 **Option A — Replay on startup (no schema change) — CHOSEN & IMPLEMENTED.**
-After `RecoverEVM` returns and before `engine.Bootstrap` delivers the first new
-block for sealing, iterate the already-sealed blocks of the current epoch,
+After `RecoverEVM` returns and before the handler starts delivering new blocks for
+sealing, iterate the already-sealed blocks of the previous and current epochs,
 retrieve each block's transactions and receipts, and replay them through
 `s.paybackCache.AddTransaction(tx, receipt)` — driven by the same
 `PrepareForBlock`/`FinishBlock` lifecycle the live block processor uses.
 
 **Option B — Persist/reload PaybackUsedMap (schema change):** rejected for this
-pass (higher storage overhead and a DB-format change). Option A is sufficient,
-self-correcting at epoch boundaries, and touches no on-disk schema.
-
-**Do not deploy unilaterally on a live mainnet without a coordinated upgrade and
-fakenet/testnet validation** — this is consensus-path code.
+pass (higher storage overhead and a DB-format change). Option A is sufficient
+and touches no on-disk schema.
 
 ---
 
 ## Resolution
 
-**Status: RESOLVED in commit `a253958`, released since `v2.0.39-elemont`.**
+**Status: RESOLVED in commit `a253958`, first tagged in `v2.0.39-elemont`.**
 
 ### The seam
 
@@ -187,7 +188,7 @@ root := s.store.GetBlockState().FinalizedStateRoot
 
 `WarmUpPaybackCache` runs **after** `RecoverEVM` (so trailing EVM state exists)
 and **before** `s.blockProcTasks.Start(1)` and the engine's first delivered block
-(via `engine.Bootstrap(svc.GetConsensusCallbacks())` in `cmd/opera/launcher`).
+(blocks arrive only after `s.handler.Start`).
 
 ### The warm-up (`gossip/c_block_callbacks.go` `WarmUpPaybackCache`)
 
