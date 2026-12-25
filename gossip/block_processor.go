@@ -463,13 +463,7 @@ func (bp *BlockProcessor) sealEpochIfNeeded() {
 	// lock-end-time bug (the existing-vs-new lock comparison checked
 	// newDuration >= oldDuration instead of newEndTime >= oldEndTime, letting
 	// a staker silently shorten their effective lock period by relocking
-	// with a shorter duration from a point later in time). The bytecode is
-	// sourced from sfc.GetPatch4ContractBin() rather than GetContractBin()
-	// because the Cycle-160 asset is compiled and dropped in as a scaffolded
-	// placeholder until PR #2 merges. A validation guard in
-	// sfc_patch4_bytecode.go log.Crits here if the placeholder bytes have
-	// not yet been replaced with a real compiled SFC, preventing a release
-	// from silently shipping the sentinel.
+	// with a shorter duration from a point later in time).
 	if bp.es.Rules.Upgrades.SfcV2Patch4 && !prevUpg.SfcV2Patch4 {
 		log.Info("Re-applying SFC V2 bytecode upgrade (patch 4)", "block", bp.blockCtx.Idx)
 		bp.statedb.SetCode(sfc.ContractAddress, sfc.GetPatch4ContractBin())
@@ -482,12 +476,6 @@ func (bp *BlockProcessor) sealEpochIfNeeded() {
 	// stored pubkeys (e.g. testnet validator 16's malformed 65-byte 0x04
 	// pubkey) remain unchanged in storage; on-chain mitigation for
 	// already-admitted validators is governance-driven, not bytecode-driven.
-	// The bytecode is sourced from sfc.GetPatch5ContractBin() rather than
-	// GetPatch4ContractBin() because the Cycle-161 asset is compiled and
-	// dropped in as a scaffolded placeholder. A validation guard in
-	// sfc_patch5_bytecode.go log.Crits at startup if the placeholder bytes
-	// have not yet been replaced with a real compiled SFC, preventing a
-	// release from silently shipping the sentinel.
 	if bp.es.Rules.Upgrades.SfcV2Patch5 && !prevUpg.SfcV2Patch5 {
 		log.Info("Re-applying SFC V2 bytecode upgrade (patch 5)", "block", bp.blockCtx.Idx)
 		bp.statedb.SetCode(sfc.ContractAddress, sfc.GetPatch5ContractBin())
