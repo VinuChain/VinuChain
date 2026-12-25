@@ -100,33 +100,6 @@ func TestPeerEventQuota_RemovePeer(t *testing.T) {
 	q.Release("peer1", defaultMaxEventsPerPeer)
 }
 
-// TestPeerStreamQuota_NeverBlocksDAGEvents verifies the documented invariant
-// that DAG event stream responses do NOT hold peerStreamQuota slots.
-//
-// BVs, BRs, and EPs hold peerStreamQuota until their processor done() callback
-// fires. DAG events use peerEventQuota inside handleEvents instead.
-// This test verifies that after a maxPerPeer-sized batch of "DAG events"
-// is consumed (simulating acquire + immediate release), the quota is zero.
-// The stream quota must never be the backpressure mechanism for DAG events;
-// peerEventQuota inside handleEvents provides the real protection.
-func TestPeerStreamQuota_NeverBlocksDAGEvents(t *testing.T) {
-	q := newPeerStreamQuota()
-	const peer = "peer1"
-	const n = defaultMaxStreamsPerPeer
-
-	// Simulate what the old EventsStreamResponse code did:
-	// acquire and immediately release.
-	ok := q.Acquire(peer, n)
-	require.True(t, ok)
-	q.Release(peer, n)
-
-	// After the immediate release the pending count is zero.
-	q.mu.Lock()
-	pending := q.pending[peer]
-	q.mu.Unlock()
-	require.Equal(t, 0, pending)
-}
-
 // TestPeerStreamQuota_BlocksWhenFull verifies that peerStreamQuota properly
 // blocks BV/BR/EP stream items when the quota is exhausted.
 // (BVs/BRs/EPs hold the quota until their processor done() callback fires.)

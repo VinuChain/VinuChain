@@ -95,3 +95,13 @@ func TestSfcV2Patch7_TestnetActivated(t *testing.T) {
 	require.True(t, VinuChainTestNetRules().Upgrades.SfcV2Patch7,
 		"VinuChainTestNetRules.Upgrades.SfcV2Patch7 must be true to reflash Cycle-162 reward-cursor bytecode and run the one-shot cursor backfill")
 }
+
+// TestSfcV2Patch7_NotStagedOnMainnetOrStaging checks the lookup that startup
+// staging uses. A missing network would make staging do nothing without an error.
+func TestSfcV2Patch7_NotStagedOnMainnetOrStaging(t *testing.T) {
+	for _, id := range []uint64{VinuChainMainNetworkID, VinuChainStagingNetworkID} {
+		rules := MainNetRulesForNetwork(id)
+		require.NotNil(t, rules, "network %d must have rules", id)
+		require.False(t, rules.Upgrades.SfcV2Patch7, "network %d", id)
+	}
+}

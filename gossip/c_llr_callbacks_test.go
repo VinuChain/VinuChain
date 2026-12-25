@@ -9,7 +9,6 @@ import (
 	"reflect"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/Fantom-foundation/lachesis-base/hash"
 	"github.com/Fantom-foundation/lachesis-base/inter/idx"
@@ -529,17 +528,14 @@ func (r repeater) compareLogsByFilterCriteria() {
 	}
 
 	fetchRandomTopicFromLogs := func(logs []*types.Log) common.Hash {
-		rand.Seed(time.Now().Unix()) //nolint:staticcheck // SA1019: preserving exact deprecated-Seed behavior in this test helper
 		l := rand.Int() % len(logs) // pick log at random
 
-		rand.Seed(time.Now().Unix()) //nolint:staticcheck // SA1019: preserving exact deprecated-Seed behavior in this test helper
 		t := rand.Int() % len(logs[l].Topics) // pick topic at random
 
 		return logs[l].Topics[t]
 	}
 
 	fetchRandomAddrFromLogs := func(logs []*types.Log) common.Address {
-		rand.Seed(time.Now().Unix()) //nolint:staticcheck // SA1019: preserving exact deprecated-Seed behavior in this test helper
 		l := rand.Int() % len(logs) // pick log at random
 
 		return logs[l].Address

@@ -81,6 +81,23 @@ func TestPaybackV2_BitfieldDoesNotClashWithOtherFlags(t *testing.T) {
 	require.Equal(t, uint64(1<<19), uint64(vinuLatestEVMBit), "vinuLatestEVMBit must be 1<<19 (next free bit after vinuBLS12381Bit)")
 }
 
+// TestPaybackV2BitsKnownRLP fails if the two flags swap bits, which a
+// round-trip test cannot see when encoder and decoder change together.
+func TestPaybackV2BitsKnownRLP(t *testing.T) {
+	for want, u := range map[string]Upgrades{
+		"c3821000": {PaybackV2: true},
+		"c3822000": {PaybackV2Patch: true},
+	} {
+		b, err := rlp.EncodeToBytes(&u)
+		require.NoError(t, err)
+		require.Equal(t, want, hex.EncodeToString(b))
+
+		var decoded Upgrades
+		require.NoError(t, rlp.DecodeBytes(b, &decoded))
+		require.Equal(t, u, decoded)
+	}
+}
+
 func TestEthereumForkBitsKnownRLP(t *testing.T) {
 	var buf bytes.Buffer
 	require.NoError(t, rlp.Encode(&buf, &Upgrades{Shanghai: true, Cancun: true}),
