@@ -21,9 +21,9 @@ name: CI
 #
 # GitHub evicts caches unused for 7 days, so keep-ci-caches-warm.yml restores
 # them every 3 days. It repeats the key, the paths and the job ids used here:
-# change both files together. Runs start cold after an eviction (the oldest
-# caches go first over the repo limit), and after a Go version bump or a new
-# runner image, which change the key. Each save contains what it
+# change both files together. Runs start cold after an eviction (over the repo
+# limit, the least recently used caches go first), and after a Go version bump
+# or a new runner image, which change the key. Each save contains what it
 # restored: Go trims old build objects, but old module versions and fuzz corpus
 # entries accumulate until one of these starts a fresh cache.
 

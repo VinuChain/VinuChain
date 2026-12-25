@@ -5,11 +5,16 @@ name: Keep CI caches warm
 # cache of each ci.yml job, which counts as use, so the first run after a quiet
 # spell is still fast and the fuzz job keeps its accumulated corpus.
 #
-# It only restores. It never saves a cache, builds, tests or fuzzes. A cache that
-# is already gone is reported as a warning: re-run CI on elemont to rebuild it.
+# It only restores. It never saves a cache, builds, tests or fuzzes. On elemont a
+# job fails unless it finds the exact cache that ci.yml saved for the same commit.
+# Otherwise a changed key, path or job id in ci.yml would go unnoticed: this
+# workflow would keep the old caches alive while the new ones expire. If the
+# cache is just missing, re-run the latest elemont CI run (possible for 30 days),
+# or wait for the next push to elemont.
 #
 # GitHub disables scheduled workflows in public repos after 60 days without repo
-# activity. After that the caches expire, and the next CI run starts cold.
+# activity. This one then stays off, and the caches expire, until someone runs
+# `gh workflow enable keep-ci-caches-warm.yml`. fuzz-nightly.yml needs the same.
 
 on:
   schedule:
@@ -75,10 +80,21 @@ jobs:
       - name: Report
         env:
           JOB: ${{ matrix.job }}
+          EXPECTED: ${{ steps.gocache.outputs.key }}
           MATCHED: ${{ steps.restore.outputs.cache-matched-key }}
+          EXACT: ${{ steps.restore.outputs.cache-hit }}
+          REF: ${{ github.ref }}
         run: |
-          if [ -z "$MATCHED" ]; then
-            echo "::warning::No elemont Go cache found for the ${JOB} job. Re-run CI on elemont to rebuild it."
+          echo "Expected ${EXPECTED}"
+          echo "Matched  ${MATCHED:-none}"
+          fix="Re-run the latest elemont CI run (possible for 30 days), or wait for the next push to elemont."
+          if [ "$EXACT" = "true" ]; then
+            echo "Restored the cache of this commit."
+          elif [ "$REF" = "refs/heads/elemont" ]; then
+            echo "::error::The ${JOB} cache of this commit was not found. Check that the key, paths and job ids match ci.yml. If they do: ${fix}"
+            exit 1
+          elif [ -z "$MATCHED" ]; then
+            echo "::warning::No elemont Go cache found for the ${JOB} job. ${fix}"
           else
-            echo "Restored ${MATCHED}"
+            echo "Restored an earlier cache, as expected outside elemont."
           fi
