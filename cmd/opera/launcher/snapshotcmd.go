@@ -201,6 +201,9 @@ eth_getTransaction will fail for the pruned block range.
 
 func pruneState(ctx *cli.Context) error {
 	cfg := makeAllConfigs(ctx)
+	if err := checkOldTransformDir(cfg.Node.DataDir); err != nil {
+		return err
+	}
 	rawDbs := makeDirectDBsProducer(cfg)
 	gdb := makeGossipStore(rawDbs, cfg)
 	defer gdb.Close()

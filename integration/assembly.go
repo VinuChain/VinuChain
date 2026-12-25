@@ -135,6 +135,9 @@ func migrate(dbs kvdb.FlushableDBProducer, cfg Configs) error {
 }
 
 func CheckStateInitialized(chaindataDir string, cfg DBsConfig) error {
+	if err := CheckTransformFinished(chaindataDir); err != nil {
+		return err
+	}
 	if isInterrupted(chaindataDir) {
 		return errors.New("genesis processing isn't finished")
 	}
@@ -270,6 +273,15 @@ func MakeEngine(chaindataDir string, g *genesis.Genesis, cfg Configs) (*abft.Lac
 	if cfg.DBs.MigrationMode != "reformat" && cfg.DBs.MigrationMode != "rebuild" && cfg.DBs.MigrationMode != "" {
 		utils.Fatalf("MigrationMode must be 'reformat' or 'rebuild'")
 	}
+	unlock, err := LockChaindata(chaindataDir)
+	if err != nil {
+		utils.Fatalf("Failed to make engine: %v", err)
+	}
+	defer unlock()
+	if err := CheckTransformFinished(chaindataDir); err != nil {
+		utils.Fatalf("Failed to make engine: %v", err)
+	}
+	warnTransformLeftover(chaindataDir)
 	if !isEmpty(path.Join(chaindataDir, "gossip")) {
 		MakeDBDirs(chaindataDir)
 		genesisProducers, _ := SupportedDBs(chaindataDir, cfg.DBs.GenesisCache)

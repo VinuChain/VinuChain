@@ -55,6 +55,10 @@ will compact all databases under datadir's chaindata.
 				Description: `
 opera db transform
 will migrate tables layout according to the configuration.
+Stop the node and make a backup of the data directory first. The command needs
+free space for a second copy of the databases, which it writes to the folder
+chaindata/transform. If it is interrupted, run it again. If the node says that
+this folder isn't needed, you can delete it.
 `,
 			},
 			{
@@ -98,7 +102,11 @@ func makeUncheckedCachedDBsProducers(chaindataDir string) map[multidb.TypeName]k
 }
 
 func makeCheckedDBsProducers(cfg *config) map[multidb.TypeName]kvdb.IterableDBProducer {
-	if err := integration.CheckStateInitialized(path.Join(cfg.Node.DataDir, "chaindata"), cfg.DBs); err != nil {
+	chaindataDir := path.Join(cfg.Node.DataDir, "chaindata")
+	if err := integration.CheckTransform(chaindataDir); err != nil {
+		utils.Fatalf(err.Error())
+	}
+	if err := integration.CheckStateInitialized(chaindataDir, cfg.DBs); err != nil {
 		utils.Fatalf(err.Error())
 	}
 	return makeUncheckedDBsProducers(cfg)
