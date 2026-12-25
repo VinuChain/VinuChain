@@ -235,8 +235,8 @@ var (
 	// fakenet (content-derived GenesisID).
 	//
 	// Testnet: this binary hardcodes SfcV2Patch7/8/9 (live activations at
-	// epochs 6017/6118/6119) AND SfcV2Patch10, which has NOT yet activated on
-	// the live chain. A datadir that disagrees with the pinned history
+	// epochs 6017/6118/6119), which are pinned below, AND SfcV2Patch10, which
+	// isn't pinned here. A datadir that disagrees with the pinned history
 	// activated flags at a local seal the live chain never performed — this
 	// is how testnet validators 17 and 18 forked on 2026-06-21 — and a
 	// datadir stopped below epoch 6118 would activate several at once at its
@@ -253,23 +253,22 @@ var (
 	// below (follow-up release, same rule as Patch7/8/9 — never in the
 	// release that first stages it, which would refuse the pre-seal fleet).
 	//
-	// Mainnet and staging carry no requirement: their ELEMONT-era
-	// activations have not rolled out yet, so a pre-activation datadir is
-	// legitimately below every seal. Add an entry for those lineages as part
-	// of the mainnet upgrade rollout, once the activation epochs are
-	// historical fact — never at the release that first stages them, which
-	// would refuse the whole pre-seal fleet.
+	// Mainnet: every ELEMONT-era activation (2026-08-29/30, epochs 7889 to
+	// 7893) is pinned at the epoch and block it took effect.
+	// TestStoredStateRequirementsMainnet holds the same values.
 	//
-	// PaybackV2 is in that same bucket and is worth naming, because unlike
-	// the SfcV2 patches it is not only a bytecode reflash: activation
-	// rewrites Economy.QuotaCacheAddress into the sealed epoch state
-	// (gossip/block_processor.go rebindPaybackV2), so a datadir that crosses
-	// the edge locally at the wrong epoch diverges in persisted rules, not
-	// just in contract code. The 2026-08-29 release is the one that first
-	// stages it on mainnet, so it gets NO entry here. The follow-up release
-	// pins all five mainnet activations — SfcV2, Elemont,
-	// ElemontPubkeyValidation, PaybackV2 and the EVM forks — at the epochs
-	// they actually sealed at, alongside testnet's SfcV2Patch10 pin.
+	// PaybackV2 is worth naming, because unlike the SfcV2 patches it is not
+	// only a bytecode reflash: activation rewrites Economy.QuotaCacheAddress
+	// into the sealed epoch state (gossip/block_processor.go
+	// rebindPaybackV2), so a datadir that crosses the edge locally at the
+	// wrong epoch diverges in persisted rules, not just in contract code.
+	//
+	// Staging carries no requirement: its ELEMONT-era activations have not
+	// rolled out yet, so a pre-activation datadir is legitimately below every
+	// seal. Add its entry once the activation epochs are historical fact.
+	//
+	// For any network, never pin an upgrade in the release that first stages
+	// it: that would refuse every node that has not reached the seal yet.
 	StoredStateRequirements = []StoredStateRequirement{
 		{
 			GenesisID:   vinuChainMainnetHeader.GenesisID,
