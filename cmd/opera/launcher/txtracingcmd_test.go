@@ -1,7 +1,7 @@
 package launcher
 
 import (
-	"bytes"
+	"compress/gzip"
 	"errors"
 	"flag"
 	"io"
@@ -9,20 +9,27 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Fantom-foundation/lachesis-base/inter/idx"
+	"github.com/Fantom-foundation/lachesis-base/inter/pos"
 	"github.com/Fantom-foundation/lachesis-base/kvdb"
 	"github.com/Fantom-foundation/lachesis-base/kvdb/memorydb"
+	"github.com/Fantom-foundation/lachesis-base/kvdb/multidb"
+	"github.com/ethereum/go-ethereum/cmd/utils"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/urfave/cli.v1"
 
+	"github.com/Fantom-foundation/go-opera/cmd/cmdtest"
 	"github.com/Fantom-foundation/go-opera/gossip"
+	"github.com/Fantom-foundation/go-opera/integration"
 	"github.com/Fantom-foundation/go-opera/inter"
 	"github.com/Fantom-foundation/go-opera/inter/iblockproc"
+	"github.com/Fantom-foundation/go-opera/opera"
 )
 
 // TestBlockNumberOverflowIsDetected verifies that block numbers exceeding
@@ -44,9 +51,13 @@ func TestBlockNumberOverflowIsDetected(t *testing.T) {
 type tracesDB struct {
 	kvdb.Store
 	getErr, deleteErr, iterErr error
+	onGet                      func()
 }
 
 func (db *tracesDB) Get(key []byte) ([]byte, error) {
+	if db.onGet != nil {
+		db.onGet()
+	}
 	if db.getErr != nil {
 		return nil, db.getErr
 	}
@@ -94,7 +105,15 @@ func newTracesStore(t *testing.T) (*gossip.Store, *tracesDB, []common.Hash) {
 	cfg.TraceTransactions = true
 	producer := &tracesProducer{DBProducer: memorydb.NewProducer("")}
 	store := gossip.NewStore(producer, cfg)
-	store.SetBlockEpochState(iblockproc.BlockState{LastBlock: iblockproc.BlockCtx{Idx: 3}}, iblockproc.EpochState{})
+	return store, producer.traces, saveTraces(t, store)
+}
+
+// saveTraces adds three blocks with one saved trace each.
+func saveTraces(t *testing.T, store *gossip.Store) []common.Hash {
+	store.SetBlockEpochState(iblockproc.BlockState{LastBlock: iblockproc.BlockCtx{Idx: 3}}, iblockproc.EpochState{
+		Validators: pos.EqualWeightValidators([]idx.ValidatorID{1}, 1),
+		Rules:      opera.FakeNetRules(),
+	})
 	hashes := make([]common.Hash, 3)
 	for i := range hashes {
 		tx := types.NewTransaction(uint64(i), common.Address{}, new(big.Int), 0, new(big.Int), nil)
@@ -103,7 +122,7 @@ func newTracesStore(t *testing.T) (*gossip.Store, *tracesDB, []common.Hash) {
 		store.SetBlock(idx.Block(i+1), &inter.Block{Txs: []common.Hash{tx.Hash()}})
 		require.NoError(t, store.TxTraceStore().SetTxTrace(tx.Hash(), []byte{byte(i + 1)}))
 	}
-	return store, producer.traces, hashes
+	return hashes
 }
 
 func savedTraces(t *testing.T, store *gossip.Store) int {
@@ -118,6 +137,7 @@ func savedTraces(t *testing.T, store *gossip.Store) int {
 func TestDeleteTxTracesNeedsRange(t *testing.T) {
 	for _, args := range [][]string{{}, {"1"}, {"1", "2", "3"}, {"x", "2"}, {"1", "x"}, {"2", "1"}, {"1", "4294967296"}} {
 		flags := flag.NewFlagSet("test", flag.ContinueOnError)
+		flags.String(utils.DataDirFlag.Name, t.TempDir(), "")
 		require.NoError(t, flags.Parse(args))
 		// it returns before it reads the config or opens a database
 		require.Error(t, deleteTxTraces(cli.NewContext(app, flags, nil)), args)
@@ -125,6 +145,29 @@ func TestDeleteTxTracesNeedsRange(t *testing.T) {
 	from, to, err := parseBlockRange([]string{"5", "5"})
 	require.NoError(t, err)
 	require.Equal(t, []idx.Block{5, 5}, []idx.Block{from, to})
+	from, to, err = parseBlockRange([]string{"5", "7"})
+	require.NoError(t, err)
+	require.Equal(t, []idx.Block{5, 7}, []idx.Block{from, to})
+}
+
+func TestExportTxTracesArgs(t *testing.T) {
+	for _, args := range [][]string{{}, {"file", "1", "2", "3"}, {"file", "x"}, {"file", "1", "x"}, {"file", "200", "100"}, {"file", "4294967296"}} {
+		_, _, _, err := parseExportArgs(args)
+		require.Error(t, err, args)
+	}
+	for _, c := range []struct {
+		args     []string
+		from, to idx.Block
+	}{
+		{[]string{"file"}, 1, math.MaxUint32},
+		{[]string{"file", "5"}, 5, math.MaxUint32},
+		{[]string{"file", "5", "7"}, 5, 7},
+	} {
+		fn, from, to, err := parseExportArgs(c.args)
+		require.NoError(t, err, c.args)
+		require.Equal(t, "file", fn)
+		require.Equal(t, []idx.Block{c.from, c.to}, []idx.Block{from, to}, c.args)
+	}
 }
 
 func TestDeleteTraces(t *testing.T) {
@@ -132,8 +175,10 @@ func TestDeleteTraces(t *testing.T) {
 	db.getErr = errors.New("read failed")
 	require.ErrorIs(t, deleteTraces(store, 1, 3), db.getErr)
 	db.getErr, db.deleteErr = nil, errors.New("delete failed")
-	require.ErrorIs(t, deleteTraces(store, 1, 3), db.deleteErr)
+	require.ErrorIs(t, deleteTraces(store, 2, 3), db.deleteErr)
+	require.ErrorContains(t, deleteTraces(store, 2, 3), "block 2,")
 	db.deleteErr = nil
+	require.ErrorContains(t, deleteTraces(store, 4, 5), "after the latest block 3")
 	require.Equal(t, 3, savedTraces(t, store))
 
 	require.NoError(t, deleteTraces(store, 2, 2))
@@ -159,31 +204,68 @@ func (w *fullWriter) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 
+// exportedTraces returns the transactions in a file.
+func exportedTraces(t *testing.T, fn string) (res []common.Hash) {
+	fh, err := os.Open(fn)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, fh.Close()) }()
+	var r io.Reader = fh
+	if strings.HasSuffix(fn, ".gz") {
+		r, err = gzip.NewReader(fh)
+		require.NoError(t, err)
+	}
+	stream := rlp.NewStream(r, 0)
+	for {
+		var trace TracePayload
+		err := stream.Decode(&trace)
+		if err == io.EOF {
+			return res
+		}
+		require.NoError(t, err)
+		require.NotEmpty(t, trace.Traces)
+		res = append(res, trace.Key)
+	}
+}
+
+func fileNames(t *testing.T, dir string) (res []string) {
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	for _, entry := range entries {
+		res = append(res, entry.Name())
+	}
+	return res
+}
+
 func TestExportTraces(t *testing.T) {
 	store, db, hashes := newTracesStore(t)
-	export := func(from, to idx.Block) (res []common.Hash) {
-		var buf bytes.Buffer
-		require.NoError(t, exportTraceTo(&buf, store, from, to))
-		stream := rlp.NewStream(&buf, 0)
-		for {
-			var trace TracePayload
-			err := stream.Decode(&trace)
-			if err == io.EOF {
-				return res
-			}
-			require.NoError(t, err)
-			res = append(res, trace.Key)
-		}
+	export := func(from, to idx.Block) []common.Hash {
+		fn := filepath.Join(t.TempDir(), "traces")
+		require.NoError(t, exportTraceToFile(fn, store, from, to))
+		require.NoError(t, exportTraceToFile(fn+".gz", store, from, to))
+		require.Len(t, fileNames(t, filepath.Dir(fn)), 2)
+		res := exportedTraces(t, fn)
+		require.Equal(t, res, exportedTraces(t, fn+".gz"))
+		return res
 	}
 	require.ElementsMatch(t, hashes, export(1, 3))
 	require.ElementsMatch(t, hashes, export(0, math.MaxUint32))
 	require.Equal(t, hashes[1:], export(2, math.MaxUint32))
 	require.Equal(t, hashes[1:2], export(2, 2))
+	require.Equal(t, hashes[:2], export(1, 2))
 
+	// gzip writes its header at once, and the rest when it is closed
+	require.ErrorIs(t, exportTraceGz(&fullWriter{0}, store, 1, 3), errFull)
+	require.ErrorIs(t, exportTraceGz(&fullWriter{1}, store, 1, 3), errFull)
+	require.ErrorIs(t, exportTraceTo(&fullWriter{0}, store, 1, 3), errFull)
+	require.ErrorIs(t, exportTraceTo(&fullWriter{0}, store, 2, 3), errFull)
 	dir := t.TempDir()
-	for _, name := range []string{"traces", "traces.gz"} {
-		require.NoError(t, exportTraceToFile(filepath.Join(dir, name), store, 1, 3))
+	if _, err := os.Stat("/dev/full"); err == nil {
+		require.NoError(t, os.Symlink("/dev/full", filepath.Join(dir, "full.gz")))
+		require.ErrorContains(t, exportTraceToFile(filepath.Join(dir, "full.gz"), store, 1, 3), "no space left")
 	}
+
+	// a failed export leaves no file
+	dir = t.TempDir()
 	db.getErr = errors.New("read failed")
 	db.iterErr = db.getErr
 	for _, name := range []string{"traces", "traces.gz"} {
@@ -193,12 +275,142 @@ func TestExportTraces(t *testing.T) {
 			require.ErrorContains(t, err, "is not complete")
 		}
 	}
-	db.getErr, db.iterErr = nil, nil
-	// gzip writes its header at once, and the rest when it is closed
-	require.ErrorIs(t, exportTraceGz(&fullWriter{0}, store, 1, 3), errFull)
-	require.ErrorIs(t, exportTraceGz(&fullWriter{1}, store, 1, 3), errFull)
-	if _, err := os.Stat("/dev/full"); err == nil {
-		require.NoError(t, os.Symlink("/dev/full", filepath.Join(dir, "full.gz")))
-		require.ErrorContains(t, exportTraceToFile(filepath.Join(dir, "full.gz"), store, 1, 3), "no space left")
+	require.Empty(t, fileNames(t, dir))
+}
+
+// TestExportTracesKeepsFiles checks that an export never changes a file that
+// was there before.
+func TestExportTracesKeepsFiles(t *testing.T) {
+	store, db, _ := newTracesStore(t)
+	dir := t.TempDir()
+	fn := filepath.Join(dir, "traces")
+	old := []byte("an older export")
+	require.NoError(t, os.WriteFile(fn, old, 0o600))
+	check := func() {
+		data, err := os.ReadFile(fn)
+		require.NoError(t, err)
+		require.Equal(t, old, data)
 	}
+	require.ErrorContains(t, exportTraceToFile(fn, store, 1, 3), "exists already")
+	check()
+	require.ErrorContains(t, exportTraceToFile(fn, store, 4, 5), "after the latest block 3")
+	check()
+	db.getErr, db.iterErr = errors.New("read failed"), errors.New("read failed")
+	require.Error(t, exportTraceToFile(fn, store, 1, 3))
+	require.Error(t, exportTraceToFile(fn, store, 2, 3))
+	check()
+	db.getErr, db.iterErr = nil, nil
+
+	require.ErrorContains(t, exportTraceToFile(dir, store, 1, 3), "exists already")
+	if err := os.Symlink(filepath.Join(dir, "missing"), filepath.Join(dir, "link")); err == nil {
+		require.ErrorContains(t, exportTraceToFile(filepath.Join(dir, "link"), store, 1, 3), "exists already")
+		require.NoError(t, os.Remove(filepath.Join(dir, "link")))
+	}
+	require.Equal(t, []string{"traces"}, fileNames(t, dir))
+
+	// a file that appears during the export
+	db.onGet = func() { require.NoError(t, os.WriteFile(fn+"2", old, 0o600)) }
+	require.ErrorContains(t, exportTraceToFile(fn+"2", store, 2, 3), "exists already")
+	data, err := os.ReadFile(fn + "2")
+	require.NoError(t, err)
+	require.Equal(t, old, data)
+}
+
+// tracesFolder makes the databases of a stopped node with three saved traces.
+func tracesFolder(t *testing.T) (dir string, cfg integration.DBsConfig, hashes []common.Hash) {
+	dir = t.TempDir()
+	chaindata := filepath.Join(dir, "chaindata")
+	integration.MakeDBDirs(chaindata)
+	cfg = integration.DefaultDBsConfig(func(v uint64) uint64 { return v }, 64)
+	producers, _ := integration.SupportedDBs(chaindata, cfg.RuntimeCache)
+	producer, err := integration.MakeDirectMultiProducer(producers, cfg.Routing)
+	require.NoError(t, err)
+	storeCfg := gossip.LiteStoreConfig()
+	storeCfg.TraceTransactions = true
+	store := gossip.NewStore(producer, storeCfg)
+	hashes = saveTraces(t, store)
+	store.FlushBlockEpochState()
+	store.Close()
+	for _, producer := range producers {
+		require.NoError(t, clearDirtyFlags([]byte("stopped"), producer))
+	}
+	return dir, cfg, hashes
+}
+
+func TestTracesCommands(t *testing.T) {
+	dir, _, hashes := tracesFolder(t)
+	run := func(args ...string) (int, string) {
+		cli := &testcli{Datadir: dir}
+		cli.TestCmd = cmdtest.NewTestCmd(t, cli)
+		cli.Run("opera-test", append([]string{"--datadir", dir}, args...)...)
+		cli.WaitExit()
+		return cli.ExitStatus(), cli.StderrText()
+	}
+	ok := func(args ...string) {
+		code, out := run(args...)
+		require.Zero(t, code, out)
+	}
+	fails := func(text string, args ...string) {
+		code, out := run(args...)
+		require.NotZero(t, code, out)
+		require.Contains(t, out, text)
+	}
+	out := t.TempDir()
+	file := func(name string) string { return filepath.Join(out, name) }
+
+	ok("export", "txtraces", file("two.gz"), "1", "2")
+	require.Equal(t, hashes[:2], exportedTraces(t, file("two.gz")))
+	fails("exists already", "export", "txtraces", file("two.gz"), "2")
+	fails("after the last block", "export", "txtraces", file("two.gz"), "200", "100")
+	fails("after the latest block 3", "export", "txtraces", file("late"), "4")
+	require.Equal(t, hashes[:2], exportedTraces(t, file("two.gz")))
+
+	fails("are required", "delete", "txtraces")
+	fails("after the latest block 3", "delete", "txtraces", "4", "5")
+	ok("export", "txtraces", file("all"))
+	require.ElementsMatch(t, hashes, exportedTraces(t, file("all")))
+	ok("delete", "txtraces", "2", "2")
+	ok("export", "txtraces", file("rest"), "1")
+	require.ElementsMatch(t, []common.Hash{hashes[0], hashes[2]}, exportedTraces(t, file("rest")))
+	require.ElementsMatch(t, []string{"two.gz", "all", "rest"}, fileNames(t, out))
+}
+
+// closeFails returns databases that can't be closed without an error.
+type closeFails struct{ kvdb.IterableDBProducer }
+
+type closeFailsDB struct{ kvdb.Store }
+
+var errClose = errors.New("close failed")
+
+func (p closeFails) OpenDB(name string) (kvdb.Store, error) {
+	db, err := p.IterableDBProducer.OpenDB(name)
+	return closeFailsDB{db}, err
+}
+
+func (db closeFailsDB) Close() error { return errors.Join(db.Store.Close(), errClose) }
+
+func TestTracesCommandsReturnCloseErrors(t *testing.T) {
+	dir, dbsCfg, hashes := tracesFolder(t)
+	cfg := &config{DBs: dbsCfg, OperaStore: gossip.LiteStoreConfig()}
+	producers := func() map[multidb.TypeName]kvdb.IterableDBProducer {
+		res, _ := integration.SupportedDBs(filepath.Join(dir, "chaindata"), dbsCfg.RuntimeCache)
+		return res
+	}
+	remove := func(store *gossip.Store) error { return deleteTraces(store, 1, 1) }
+	failing := producers()
+	for typ, producer := range failing {
+		failing[typ] = closeFails{producer}
+	}
+	require.ErrorIs(t, withTracesFrom(failing, cfg, remove), errClose)
+
+	// every database was closed, so they can be opened again
+	require.NoError(t, withTracesFrom(producers(), cfg, func(store *gossip.Store) error {
+		trace, err := store.TxTraceStore().GetTx(hashes[0])
+		require.NoError(t, err)
+		require.Nil(t, trace)
+		require.Equal(t, 2, savedTraces(t, store))
+		return nil
+	}))
+	errRun := errors.New("run failed")
+	require.ErrorIs(t, withTracesFrom(producers(), cfg, func(*gossip.Store) error { return errRun }), errRun)
 }

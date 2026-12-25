@@ -5,15 +5,19 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/Fantom-foundation/lachesis-base/inter/idx"
 	"github.com/Fantom-foundation/lachesis-base/kvdb"
+	"github.com/Fantom-foundation/lachesis-base/kvdb/multidb"
 	"github.com/ethereum/go-ethereum/cmd/utils"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/log"
@@ -136,78 +140,187 @@ func deleteTxTraces(ctx *cli.Context) error {
 	if err != nil {
 		return err
 	}
+	return withTraces(ctx, func(gdb *gossip.Store) error { return deleteTraces(gdb, from, to) })
+}
 
-	cfg := makeAllConfigs(ctx)
-
-	rawDbs := makeDirectDBsProducer(cfg)
-	gdb, err := makeGossipStoreTrace(rawDbs, cfg)
-	if err != nil {
-		log.Crit("DB opening error", "datadir", cfg.Node.DataDir, "err", err)
+// parseExportArgs returns the file and the range of an export. Without a last
+// block, it is the highest possible one.
+func parseExportArgs(args []string) (fn string, from, to idx.Block, err error) {
+	switch len(args) {
+	case 1:
+		return args[0], 1, math.MaxUint32, nil
+	case 2:
+		from, to, err = parseBlockRange([]string{args[1], strconv.Itoa(math.MaxUint32)})
+	case 3:
+		from, to, err = parseBlockRange(args[1:])
+	default:
+		err = errors.New("the arguments must be a file, and optionally the first and the last block")
 	}
-	defer gdb.Close()
-
-	log.Info("Deleting transaction traces", "from block", from, "to block", to)
-
-	return deleteTraces(gdb, from, to)
+	if err != nil {
+		return "", 0, 0, err
+	}
+	return args[0], from, to, nil
 }
 
 // exportTxTraces exports transaction traces for the specified block range to a file.
 func exportTxTraces(ctx *cli.Context) error {
-	if len(ctx.Args()) < 1 {
-		utils.Fatalf("This command requires an argument.")
-	}
-
-	cfg := makeAllConfigs(ctx)
-
-	rawDbs := makeDirectDBsProducer(cfg)
-	gdb, err := makeGossipStoreTrace(rawDbs, cfg)
-	if err != nil {
-		log.Crit("DB opening error", "datadir", cfg.Node.DataDir, "err", err)
-	}
-	defer gdb.Close()
-
-	from := idx.Block(1)
-	if len(ctx.Args()) > 1 {
-		n, err := parseBlockNumber(ctx.Args().Get(1))
-		if err != nil {
-			return fmt.Errorf("invalid from block: %w", err)
-		}
-		from = idx.Block(n)
-	}
-	to := gdb.GetLatestBlockIndex()
-	if len(ctx.Args()) > 2 {
-		n, err := parseBlockNumber(ctx.Args().Get(2))
-		if err != nil {
-			return fmt.Errorf("invalid to block: %w", err)
-		}
-		to = idx.Block(n)
-	}
-
-	return exportTraceToFile(ctx.Args().First(), gdb, from, to)
-}
-
-// exportTraceToFile returns an error if the file doesn't have all the traces.
-func exportTraceToFile(fn string, gdb *gossip.Store, from, to idx.Block) (err error) {
-	log.Info("Exporting transaction traces to file", "file", fn)
-	fh, err := os.OpenFile(fn, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	fn, from, to, err := parseExportArgs(ctx.Args())
 	if err != nil {
 		return err
 	}
-	defer func() {
-		if err = errors.Join(err, fh.Close()); err != nil {
-			err = fmt.Errorf("%s is not complete: %w", fn, err)
-		}
-	}()
+	return withTraces(ctx, func(gdb *gossip.Store) error { return exportTraceToFile(fn, gdb, from, to) })
+}
 
-	if !strings.HasSuffix(fn, ".gz") {
-		return exportTraceTo(fh, gdb, from, to)
+// limitRange returns the last block of the range that exists.
+func limitRange(gdb *gossip.Store, from, to idx.Block) (idx.Block, error) {
+	latest := gdb.GetLatestBlockIndex()
+	if from > max(latest, 1) {
+		return 0, fmt.Errorf("the first block %d is after the latest block %d", from, latest)
 	}
-	return exportTraceGz(fh, gdb, from, to)
+	return min(to, latest), nil
+}
+
+// exportTraceToFile returns an error if the file doesn't have all the traces. It
+// never changes an existing file, and gives the file its name only when it is
+// complete.
+func exportTraceToFile(fn string, gdb *gossip.Store, from, to idx.Block) (err error) {
+	to, err = limitRange(gdb, from, to)
+	if err != nil {
+		return err
+	}
+	write := func(w io.Writer) error { return exportTraceTo(w, gdb, from, to) }
+	if strings.HasSuffix(fn, ".gz") {
+		write = func(w io.Writer) error { return exportTraceGz(w, gdb, from, to) }
+	}
+	log.Info("Exporting transaction traces to file", "file", fn)
+
+	if info, err := os.Stat(fn); err == nil && !info.Mode().IsRegular() && !info.IsDir() { // a pipe or a device
+		fh, err := os.OpenFile(fn, os.O_WRONLY, 0)
+		if err != nil {
+			return err
+		}
+		if err := errors.Join(write(fh), fh.Close()); err != nil {
+			return fmt.Errorf("%s is not complete: %w", fn, err)
+		}
+		return nil
+	}
+	if err := checkNoFile(fn); err != nil {
+		return err
+	}
+	dir := filepath.Dir(fn)
+	fh, err := os.CreateTemp(dir, filepath.Base(fn)+".*.partial")
+	if err != nil {
+		return err
+	}
+	if err := errors.Join(write(fh), fh.Sync(), fh.Close()); err != nil {
+		return errors.Join(fmt.Errorf("the export is not complete, so there is no file %s: %w", fn, err), os.Remove(fh.Name()))
+	}
+	if err := checkNoFile(fn); err != nil {
+		return fmt.Errorf("the export is in %s: %w", fh.Name(), err)
+	}
+	if err := os.Rename(fh.Name(), fn); err != nil {
+		return fmt.Errorf("the export is in %s: %w", fh.Name(), err)
+	}
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync() // the new name, which Windows can't sync
+		_ = d.Close()
+	}
+	return nil
+}
+
+func checkNoFile(fn string) error {
+	if _, err := os.Lstat(fn); err == nil {
+		return fmt.Errorf("%s exists already. Choose another name", fn)
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	return nil
 }
 
 func exportTraceGz(w io.Writer, gdb *gossip.Store, from, to idx.Block) error {
 	writer := gzip.NewWriter(w)
-	return errors.Join(exportTraceTo(writer, gdb, from, to), writer.Close())
+	if err := exportTraceTo(writer, gdb, from, to); err != nil {
+		return err
+	}
+	return writer.Close()
+}
+
+// withTraces opens the databases of the node for fn. It also returns an error if
+// a database can't be closed, because then the last changes may be missing.
+func withTraces(ctx *cli.Context, fn func(*gossip.Store) error) error {
+	cfg := makeAllConfigs(ctx)
+	return withTracesFrom(makeCheckedDBsProducers(cfg), cfg, fn)
+}
+
+func withTracesFrom(producers map[multidb.TypeName]kvdb.IterableDBProducer, cfg *config, fn func(*gossip.Store) error) error {
+	dbs := &openDBs{open: make(map[*trackedDB]bool)}
+	gdb, err := makeGossipStoreTrace(makeDirectDBsProducerFrom(dbs.track(producers), cfg), cfg)
+	if err != nil {
+		return errors.Join(err, dbs.close())
+	}
+	err = fn(gdb)
+	gdb.Close() // only logs errors
+	return errors.Join(err, dbs.close())
+}
+
+// openDBs keeps the databases that are open, and the errors of closing them.
+type openDBs struct {
+	mu   sync.Mutex
+	open map[*trackedDB]bool
+	err  error
+}
+
+type trackedProducer struct {
+	kvdb.IterableDBProducer
+	dbs *openDBs
+}
+
+type trackedDB struct {
+	kvdb.Store
+	dbs *openDBs
+}
+
+func (dbs *openDBs) track(producers map[multidb.TypeName]kvdb.IterableDBProducer) map[multidb.TypeName]kvdb.IterableDBProducer {
+	res := make(map[multidb.TypeName]kvdb.IterableDBProducer, len(producers))
+	for typ, producer := range producers {
+		res[typ] = &trackedProducer{producer, dbs}
+	}
+	return res
+}
+
+func (p *trackedProducer) OpenDB(name string) (kvdb.Store, error) {
+	db, err := p.IterableDBProducer.OpenDB(name)
+	if err != nil {
+		return nil, err
+	}
+	tracked := &trackedDB{db, p.dbs}
+	p.dbs.mu.Lock()
+	defer p.dbs.mu.Unlock()
+	p.dbs.open[tracked] = true
+	return tracked, nil
+}
+
+func (db *trackedDB) Close() error {
+	db.dbs.mu.Lock()
+	defer db.dbs.mu.Unlock()
+	delete(db.dbs.open, db)
+	err := db.Store.Close()
+	db.dbs.err = errors.Join(db.dbs.err, err)
+	return err
+}
+
+// close closes the databases that are still open, and returns the errors of all.
+func (dbs *openDBs) close() error {
+	dbs.mu.Lock()
+	defer dbs.mu.Unlock()
+	for db := range dbs.open {
+		dbs.err = errors.Join(dbs.err, db.Store.Close())
+		delete(dbs.open, db)
+	}
+	if dbs.err != nil {
+		return fmt.Errorf("failed to close the databases, so the last changes may be missing: %w", dbs.err)
+	}
+	return nil
 }
 
 // makeGossipStoreTrace opens a gossip store with trace transactions enabled.
@@ -221,29 +334,30 @@ func makeGossipStoreTrace(producer kvdb.FlushableDBProducer, cfg *config) (*goss
 }
 
 func exportTraceTo(w io.Writer, gdb *gossip.Store, from, to idx.Block) error {
-	latest := gdb.GetLatestBlockIndex()
-	if from <= 1 && to >= latest {
+	if from <= 1 && to >= gdb.GetLatestBlockIndex() {
 		return exportAllTraceTo(w, gdb)
 	}
 	start, reported := time.Now(), time.Now()
 	var (
 		counter int
+		missing int
 		block   *inter.Block
 	)
-	for i := from; i <= min(to, latest); i++ {
+	for i := from; i <= to; i++ {
 		block = gdb.GetBlock(i)
 		if block == nil {
+			missing++
 			continue
 		}
 		for _, tx := range gdb.GetBlockTxs(i, block) {
 			traces, traceErr := gdb.TxTraceStore().GetTx(tx.Hash())
 			if traceErr != nil {
-				return fmt.Errorf("failed to read trace for tx %s: %w", tx.Hash(), traceErr)
+				return fmt.Errorf("block %d: failed to read trace for tx %s: %w", i, tx.Hash(), traceErr)
 			}
 			if len(traces) > 0 {
 				counter++
 				if err := rlp.Encode(w, TracePayload{tx.Hash(), traces}); err != nil {
-					return fmt.Errorf("failed to encode trace for tx %s: %w", tx.Hash(), err)
+					return fmt.Errorf("block %d: failed to write trace for tx %s: %w", i, tx.Hash(), err)
 				}
 			}
 			if time.Since(reported) >= statsReportLimit {
@@ -252,7 +366,7 @@ func exportTraceTo(w io.Writer, gdb *gossip.Store, from, to idx.Block) error {
 			}
 		}
 	}
-	log.Info("Exported transaction traces", "from block", from, "to block", to, "exported", counter, "elapsed", common.PrettyDuration(time.Since(start)))
+	log.Info("Exported transaction traces", "from block", from, "to block", to, "exported", counter, "blocks not found", missing, "elapsed", common.PrettyDuration(time.Since(start)))
 	return nil
 }
 
@@ -281,22 +395,31 @@ func exportAllTraceTo(w io.Writer, gdb *gossip.Store) error {
 }
 
 func deleteTraces(gdb *gossip.Store, from, to idx.Block) error {
+	to, err := limitRange(gdb, from, to)
+	if err != nil {
+		return err
+	}
+	log.Info("Deleting transaction traces", "from block", from, "to block", to)
 	start, reported := time.Now(), time.Now()
-	var counter int
+	var counter, missing int
+	stopped := func(block idx.Block, tx common.Hash, err error) error {
+		return fmt.Errorf("stopped at block %d, tx %s, after %d traces were deleted. The command can run again: %w", block, tx, counter, err)
+	}
 
-	for i := from; i <= min(to, gdb.GetLatestBlockIndex()); i++ {
+	for i := from; i <= to; i++ {
 		blk := gdb.GetBlock(i)
 		if blk == nil {
+			missing++
 			continue
 		}
 		for _, tx := range gdb.GetBlockTxs(i, blk) {
 			existing, err := gdb.TxTraceStore().GetTx(tx.Hash())
 			if err != nil {
-				return fmt.Errorf("failed to read trace for tx %s: %w", tx.Hash(), err)
+				return stopped(i, tx.Hash(), fmt.Errorf("failed to read trace: %w", err))
 			}
 			if existing != nil {
 				if err := gdb.TxTraceStore().RemoveTxTrace(tx.Hash()); err != nil {
-					return fmt.Errorf("failed to delete trace for tx %s: %w", tx.Hash(), err)
+					return stopped(i, tx.Hash(), fmt.Errorf("failed to delete trace: %w", err))
 				}
 				counter++
 				if time.Since(reported) >= statsReportLimit {
@@ -306,6 +429,6 @@ func deleteTraces(gdb *gossip.Store, from, to idx.Block) error {
 			}
 		}
 	}
-	log.Info("Deleting transaction traces done", "deleted", counter, "from block", from, "to block", to, "elapsed", common.PrettyDuration(time.Since(start)))
+	log.Info("Deleting transaction traces done", "deleted", counter, "blocks not found", missing, "from block", from, "to block", to, "elapsed", common.PrettyDuration(time.Since(start)))
 	return nil
 }

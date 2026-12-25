@@ -140,12 +140,15 @@ Requires a first argument of the DB directory to write to.
 					DataDirFlag,
 				},
 				Description: `
-    opera export txtraces
+    opera export txtraces traces.gz 100 200
 
-Requires a first argument of the file to write to.
-Optional second and third arguments control the first and
-last block to export transaction traces from. If the file ends with .gz, the output will
-be gzipped.
+Requires a first argument of the file to write to. The file must not exist yet.
+Optional second and third arguments control the first and last block to export
+transaction traces from. Both are included. With only the first one, the export
+ends at the latest block, as it does for a last block after it. If the file ends
+with .gz, the output will be gzipped.
+If the export is interrupted, it can leave a file that ends with .partial. Such a
+file is not complete.
 `,
 			},
 		},
@@ -166,10 +169,12 @@ be gzipped.
 					DataDirFlag,
 				},
 				Description: `
-    opera delete txtraces
+    opera delete txtraces 100 200
 
-Requires the first and the last block to delete transaction traces from.
-A node can only make them again if it still has the state of these blocks. Use
+Requires the first and the last block to delete transaction traces from. Both are
+included, and the range ends at the latest block.
+A node can only make them again if it still has the state of these blocks, and it
+doesn't make full traces of transactions to the SFC contract again. Use
 'opera export txtraces' first to keep a copy.
 `,
 			},
