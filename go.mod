@@ -112,9 +112,7 @@ replace github.com/dvyukov/go-fuzz => github.com/guzenok/go-fuzz v0.0.0-20210103
 // btcd is transitive-only and absent from the opera binary; pin its advisory metadata to a fixed release.
 replace github.com/btcsuite/btcd v0.20.1-beta => github.com/btcsuite/btcd v0.24.2
 
-// CVE mitigation: logrus v1.2.0 carries GHSA-4f99-4q7p-p3gh (Entry.Writer DoS).
-// Nothing in the compiled binary imports logrus — it is only in the module graph
-// via prometheus/common's transitive requirement — but the replace directive
-// silences Dependabot and prevents any future code path from accidentally
-// pulling the vulnerable version.
+// logrus v1.2.0 carries GHSA-4f99-4q7p-p3gh. prometheus/common puts it in the
+// module graph, but nothing in the opera binary imports it. The replace keeps
+// dependency scanners quiet.
 replace github.com/sirupsen/logrus v1.2.0 => github.com/sirupsen/logrus v1.8.3

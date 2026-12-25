@@ -144,12 +144,8 @@ func (p *OperaEVMProcessor) Execute(txs types.Transactions) types.Receipts {
 		pc.SetElemont(p.net.Upgrades.Elemont)
 	}
 
-	// Traces record the transaction index statedb reports, which restarts at 0 in
-	// every Execute() batch, and unlike the logs, receipts and skipped indices
-	// below nothing shifted them afterwards. A block whose transactions arrive in
-	// separate batches therefore reported every one of them at position 0, which
-	// is what testnet `trace_block` returns today. Tell the tracer the offset so
-	// the positions are right when they are written rather than patched later.
+	// statedb's transaction index restarts at 0 in every Execute batch, so give
+	// the tracer this batch's offset within the block.
 	if traceLogger, ok := p.vmConfig.Tracer.(*txtrace.TraceStructLogger); ok {
 		traceLogger.SetTxIndexOffset(txsOffset)
 	}

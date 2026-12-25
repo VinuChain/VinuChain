@@ -42,7 +42,7 @@ import (
 // structurally valid. A peer being arbitrarily ahead of our local state is
 // expected during catch-up — a node that has been offline for a while must
 // be allowed to peer with the current chain tip in order to sync forward.
-// Downstream checks (see lightCheck at line ~89 and the epochcheck package)
+// Downstream checks (see lightCheck below and the epochcheck package)
 // gate actual state changes on epoch equality, so a lying peer cannot
 // advance our state by claiming a high progress. Returns a non-nil error
 // only for structurally invalid progress.
