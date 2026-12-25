@@ -15,6 +15,7 @@ import (
 	"github.com/Fantom-foundation/lachesis-base/inter/idx"
 	"github.com/Fantom-foundation/lachesis-base/kvdb"
 	"github.com/Fantom-foundation/lachesis-base/kvdb/memorydb"
+	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -31,6 +32,8 @@ import (
 	"github.com/Fantom-foundation/go-opera/inter"
 	"github.com/Fantom-foundation/go-opera/logger"
 	"github.com/Fantom-foundation/go-opera/opera"
+	"github.com/Fantom-foundation/go-opera/opera/contracts/driver"
+	"github.com/Fantom-foundation/go-opera/opera/contracts/evmwriter"
 	"github.com/Fantom-foundation/go-opera/opera/contracts/sfc"
 	optrace "github.com/Fantom-foundation/go-opera/txtrace"
 	"github.com/Fantom-foundation/go-opera/utils"
@@ -903,4 +906,30 @@ func TestTraceReplayKeepsSavedTraces(t *testing.T) {
 			}
 		}
 	}
+}
+
+// The EvmWriter contract of block processing changes with the rules, so a replay
+// has its own, with the rules of its block.
+func TestTraceReplayHasOwnEvmWriter(t *testing.T) {
+	env := newReplayEnv(t)
+	block, _ := env.processBlock(t, time.Second, env.Transfer(1, 2, common.Big1))
+	replay, err := env.EthAPI.BlockReplay(block)
+	require.NoError(t, err)
+	processing := opera.DefaultVMConfig.StatePrecompiles[evmwriter.ContractAddress].(*evmwriter.PreCompiledContract)
+	payback := env.store.GetRules().Economy.QuotaCacheAddress
+	processing.SetPaybackProxyAddr(common.Address{1})
+	defer processing.SetPaybackProxyAddr(payback)
+
+	contractABI, err := abi.JSON(strings.NewReader(evmwriter.ContractABI))
+	require.NoError(t, err)
+	input, err := contractABI.Pack("setStorage", payback, [32]byte{1}, [32]byte{1})
+	require.NoError(t, err)
+	statedb, err := env.store.evm.StateDB(hash.Hash(block.Root))
+	require.NoError(t, err)
+	run := func(contract vm.PrecompiledStateContract) error {
+		_, _, err := contract.Run(statedb, vm.BlockContext{}, vm.TxContext{}, driver.ContractAddress, input, 100000)
+		return err
+	}
+	require.NoError(t, run(processing))
+	require.ErrorIs(t, run(replay.VMConfig.StatePrecompiles[evmwriter.ContractAddress]), vm.ErrExecutionReverted, "the payback contract is protected")
 }

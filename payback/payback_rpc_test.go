@@ -2,6 +2,7 @@ package payback
 
 import (
 	"context"
+	"fmt"
 	"math/big"
 	"sync"
 	"testing"
@@ -9,9 +10,15 @@ import (
 
 	"github.com/Fantom-foundation/go-opera/inter/iblockproc"
 	"github.com/Fantom-foundation/go-opera/opera"
+	sfcContract "github.com/Fantom-foundation/go-opera/opera/contracts/sfc"
 	"github.com/Fantom-foundation/lachesis-base/inter/idx"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/vm"
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/params"
+	"github.com/stretchr/testify/require"
 )
 
 // rpcStubStore is a Store that returns rules with Podgorica inactive so that
@@ -202,4 +209,69 @@ func TestGetAvailablePaybackByAddressRPC_ConcurrentWithBlockProc(t *testing.T) {
 	}
 
 	wg.Wait()
+}
+
+// callRecorder records the calls that an EVM makes.
+type callRecorder struct {
+	vm.Tracer
+	calls []string
+}
+
+func (r *callRecorder) CaptureEnter(typ vm.OpCode, from common.Address, to common.Address, input []byte, gas uint64, _ *big.Int) {
+	r.calls = append(r.calls, fmt.Sprintf("%s %x %x %x %d", typ, from, to, input, gas))
+}
+func (r *callRecorder) CaptureExit([]byte, uint64, error) {}
+func (r *callRecorder) CaptureState(*vm.EVM, uint64, vm.OpCode, uint64, uint64, *vm.ScopeContext, []byte, int, error) {
+}
+func (r *callRecorder) CaptureFault(*vm.EVM, uint64, vm.OpCode, uint64, uint64, *vm.ScopeContext, int, error) {
+}
+
+// TestOldBlockStakeReads compares the reads with those of release v2.0.0-rc.1
+// (GetAvailablePaybackByAddress in payback/payback_cache.go).
+func TestOldBlockStakeReads(t *testing.T) {
+	sender, payback := common.Address{1}, common.Address{2}
+	rules := opera.FakeNetRules()
+	rules.Upgrades.Podgorica = true
+	rules.Economy.QuotaCacheAddress = payback
+	pc, err := NewPaybackCache(&rpcStubStore{epoch: 5, rules: rules}, 0)
+	require.NoError(t, err)
+
+	call := func(contract common.Address, signature string, args []byte) string {
+		return fmt.Sprintf("STATICCALL %x %x %x%x 21000", sender, contract, crypto.Keccak256([]byte(signature))[:4], args)
+	}
+	stake := []string{
+		call(payback, "getStake(address)", common.LeftPadBytes(sender.Bytes(), 32)),
+		call(payback, "minStake()", nil),
+	}
+	totals := []string{
+		call(sfcContract.ContractAddress, "baseRewardPerSecond()", nil),
+		call(sfcContract.ContractAddress, "totalStake()", nil),
+		call(payback, "totalStake()", nil),
+	}
+	for name, tt := range map[string]struct {
+		code string // of the payback contract
+		want []string
+	}{
+		"staker":           {"3660005260206000f3", append(stake[:2:2], totals...)},       // returns the size of the input, 36 and 4
+		"too little":       {"36606403" + "60005260206000f3", stake},                     // returns 100 less that size, 64 and 96
+		"unreadable":       {"60006000fd", append(stake[:2:2], totals...)},               // both are 0
+		"unreadable stake": {"3660241460105736" + "60005260206000f35b60006000fd", stake}, // reverts for getStake
+	} {
+		t.Run(name, func(t *testing.T) {
+			statedb, err := state.New(common.Hash{}, state.NewDatabase(rawdb.NewMemoryDatabase()), nil)
+			require.NoError(t, err)
+			statedb.SetCode(payback, common.FromHex(tt.code))
+			recorder := &callRecorder{}
+			evm := vm.NewEVM(vm.BlockContext{BlockNumber: big.NewInt(1)}, vm.TxContext{}, statedb, params.TestChainConfig, vm.Config{Debug: true, Tracer: recorder})
+			reads := pc.OldBlockStakeReads(rules)
+			for i := 0; i < 2; i++ { // the same before every transaction
+				recorder.calls = nil
+				reads(sender, evm)
+				require.Equal(t, tt.want, recorder.calls)
+			}
+			recorder.calls = nil
+			reads(common.Address{}, evm)
+			require.Empty(t, recorder.calls)
+		})
+	}
 }

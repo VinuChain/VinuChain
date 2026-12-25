@@ -137,12 +137,10 @@ func (r *blockReplayer) run(ctx context.Context, receipts types.Receipts, trace 
 func (r *blockReplayer) apply(ctx context.Context, msg types.Message, tx *types.Transaction, index int, vmConfig vm.Config, quota *big.Int) (*evmcore.ExecutionResult, error) {
 	config, txContext := r.api.b.ChainConfig(), evmcore.NewEVMTxContext(msg)
 	r.state.Prepare(tx.Hash(), index)
-	// the stake reads aren't part of the trace, so they get their own EVM
-	r.readStakes(msg.From(), vm.NewEVM(r.context, txContext, r.state, config, r.replay.VMConfig))
-
 	evm := vm.NewEVM(r.context, txContext, r.state, config, vmConfig)
 	stop := context.AfterFunc(ctx, evm.Cancel)
 	defer stop()
+	r.readStakes(msg.From(), evm) // a trace starts after them, with the transaction
 	result, err := evmcore.ApplyMessage(evm, msg, new(evmcore.GasPool).AddGas(msg.Gas()), quota)
 	if evm.Cancelled() {
 		return nil, ctx.Err()
