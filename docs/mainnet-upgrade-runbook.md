@@ -4,7 +4,13 @@
 
 **Network:** VinuChain mainnet, chain ID `207`
 
-**Status checked:** 2026-08-25
+**Status:** completed on 2026-08-30
+
+The upgrade is done, and this page is kept as a record of the plan. The steps
+below are written as they were before the window. For what happened, see the
+[seal table](https://vinu.gitbook.io/vinuchain/technical-docs/vinuchain-mainnet/elemont-upgrade#activation-sequence).
+If a node missed the upgrade, follow the
+[snapshot recovery guide](https://vinu.gitbook.io/vinuchain/technical-docs/vinuchain-mainnet/snapshot-recovery).
 
 This is the protocol-coordination runbook for the ELEMONT mainnet activation.
 Host-specific commands belong in the public `VinuChain-Docs` Mainnet Upgrade
@@ -68,14 +74,12 @@ during the cutover.
    snapshot before the upgrade.
 5. **Prepare recovery.** Preserve the old binary and its checksum. Verify that
    every validator's keystore and P2P `nodekey` have protected offline backups.
-   Record the fixed destination
-   `s3://vinu-blockchain-mainnet-genesis/chaindata-snapshots/elemont-20260829/`,
-   using a required `seal-<N>/` child for each activation stage. No
-   post-activation artifact exists until that stage has sealed and its snapshot
-   has been produced. Upload any resulting snapshot, manifest, checksum, and
-   restore commands from an authorized workstation with AWS profile
-   `vinuchain-admin`. The human recovery owner must still be named in the
-   timestamped GO.
+   Record the fixed destination from the private operations runbook, using a
+   required `seal-<N>/` child for each activation stage. No post-activation
+   artifact exists until that stage has sealed and its snapshot has been
+   produced. Upload any resulting snapshot, manifest, checksum, and restore
+   commands as that runbook describes. The human recovery owner must still be
+   named in the timestamped GO.
 6. **Publish the fresh-node policy.** Freeze every fresh node start during
    activation. After seal 5, permit snapshot-based onboarding only when the
    post-activation artifact is verified and the coordinator opens it.
@@ -105,8 +109,8 @@ a timestamped **GO** that records:
 - ready and online validator IDs representing more than two-thirds of active
   stake;
 - the release tag, commit, and binary checksum;
-- the human recovery owner; the fixed manifest root is
-  `s3://vinu-blockchain-mainnet-genesis/chaindata-snapshots/elemont-20260829/`;
+- the human recovery owner and the fixed manifest root, which is in the private
+  operations runbook;
 - confirmation that the fresh-node freeze and original-genesis prohibition are
   public.
 
@@ -161,10 +165,8 @@ Only after seal 5 and the final canonical-chain check:
 3. Publish the snapshot and a manifest containing the activation stage, capture
    block and epoch, client version, download URL, size, SHA256, datadir root
    layout, expected ownership, extraction commands, and post-restore
-   verification under the fixed root
-   `s3://vinu-blockchain-mainnet-genesis/chaindata-snapshots/elemont-20260829/`
-   in the required `seal-<N>/` child for that stage. Upload from an authorized
-   workstation with AWS profile `vinuchain-admin`.
+   verification under the fixed root, in the required `seal-<N>/` child for
+   that stage. Upload it as the private operations runbook describes.
 4. Independently download and verify the checksum and archive layout before
    announcing it.
 5. Open snapshot-based onboarding only after the verified artifact and recovery
@@ -252,4 +254,4 @@ historical pins.
 - `VinuChain-Docs/technical-docs/vinuchain-mainnet/chain-upgrade-guide.md` —
   public operator commands.
 - `vinuchain-ops-docs/ops/mainnet-upgrade-day-runbook-20260829.md` — controlled
-  host execution and monitoring.
+  host execution, snapshot storage and monitoring (private).
