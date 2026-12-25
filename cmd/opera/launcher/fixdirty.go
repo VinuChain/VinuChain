@@ -2,6 +2,7 @@ package launcher
 
 import (
 	"fmt"
+	"path"
 	"time"
 
 	"github.com/Fantom-foundation/lachesis-base/abft"
@@ -30,6 +31,9 @@ func healDirty(ctx *cli.Context) error {
 		utils.Fatalf("Add --experimental flag")
 	}
 	cfg := makeAllConfigs(ctx)
+	if err := integration.CheckTransform(path.Join(cfg.Node.DataDir, "chaindata")); err != nil {
+		return err
+	}
 
 	log.Info("Opening databases")
 	dbTypes := makeUncheckedDBsProducers(cfg)
@@ -171,8 +175,10 @@ func clearDirtyFlags(id []byte, rawProducer kvdb.IterableDBProducer) error {
 		if err != nil {
 			return fmt.Errorf("failed to write CleanPrefix for %s: %v", name, err)
 		}
+		if err := db.Close(); err != nil {
+			return fmt.Errorf("failed to close %s: %w", name, err)
+		}
 		log.Info("Database set clean", "name", name)
-		_ = db.Close()
 	}
 	return nil
 }

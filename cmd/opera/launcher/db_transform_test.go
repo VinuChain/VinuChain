@@ -4,22 +4,24 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path"
+	osexec "os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
+	"strconv"
 	"testing"
 
 	"github.com/Fantom-foundation/lachesis-base/kvdb"
+	"github.com/Fantom-foundation/lachesis-base/kvdb/flushable"
 	"github.com/Fantom-foundation/lachesis-base/kvdb/memorydb"
 	"github.com/Fantom-foundation/lachesis-base/kvdb/multidb"
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/stretchr/testify/require"
 
 	"github.com/Fantom-foundation/go-opera/integration"
 )
 
-// transformTest is a data directory with the pbl-1 layout, which is transformed
-// to the ldb-1 layout.
+// transformTest is a data directory with the databases of a node that used the
+// pbl-1 layout.
 type transformTest struct {
 	*testing.T
 	cfg       *config
@@ -28,21 +30,52 @@ type transformTest struct {
 
 var transformReqs = []string{"gossip/e", "gossip/b", "lachesis/c", "evm/M", "evm/s", "evm-logs/r", "gossip-5/h", "lachesis-5/r"}
 
-func newTransformTest(t *testing.T, prepare func(dataDir string)) *transformTest {
+// renamedRoutingConfig only gives one database of pbl-1 another name, and another
+// one another type that needs a flush marker.
+func renamedRoutingConfig() integration.RoutingConfig {
+	routing := integration.Pbl1RoutingConfig()
+	routing.Table["gossip/e"] = multidb.Route{Type: "pebble-fsh", Name: "events-2"}
+	routing.Table["evm/M"] = multidb.Route{Type: "pebble-flg", Name: "evm-data"}
+	return routing
+}
+
+var transformLayouts = map[string]func() integration.RoutingConfig{
+	"ldb-1":      integration.Ldb1RoutingConfig,
+	"legacy-pbl": integration.PblLegacyRoutingConfig, // has several groups of databases
+	"renamed":    renamedRoutingConfig,
+}
+
+func transformConfig(dataDir, layout string) *config {
 	cfg := &config{}
-	cfg.Node.DataDir = t.TempDir()
-	cfg.DBs.Routing = integration.Ldb1RoutingConfig()
+	cfg.Node.DataDir = dataDir
+	cfg.DBs.Routing = transformLayouts[layout]()
+	cfg.DBs.RuntimeCache = checkCache
+	return cfg
+}
+
+func newTransformTest(t *testing.T, layout string, prepare func(dataDir string)) *transformTest {
+	cfg := transformConfig(t.TempDir(), layout)
 	if prepare != nil {
 		prepare(cfg.Node.DataDir)
 	}
-	test := &transformTest{t, cfg, path.Join(cfg.Node.DataDir, "chaindata")}
+	test := &transformTest{t, cfg, filepath.Join(cfg.Node.DataDir, "chaindata")}
 	integration.MakeDBDirs(test.chaindata)
 	test.withDBs(integration.Pbl1RoutingConfig(), func(req string, db kvdb.Store) {
 		for i := 0; i < 300; i++ {
 			require.NoError(t, db.Put([]byte(fmt.Sprintf("key%d", i)), []byte(fmt.Sprintf("%s value %d", req, i))))
 		}
 	})
+	for typ, producer := range makeUncheckedCachedDBsProducers(test.chaindata) {
+		if typ != "pebble-drc" { // a node writes no flush marker there
+			require.NoError(t, clearDirtyFlags([]byte("stopped"), producer))
+		}
+	}
+	require.NoError(t, test.nodeAccepts(integration.Pbl1RoutingConfig()))
 	return test
+}
+
+func (t *transformTest) nodeAccepts(routing integration.RoutingConfig) error {
+	return integration.CheckStateInitialized(t.chaindata, integration.DBsConfig{Routing: routing, RuntimeCache: checkCache})
 }
 
 func (t *transformTest) withDBs(routing integration.RoutingConfig, fn func(req string, db kvdb.Store)) {
@@ -61,120 +94,259 @@ func (t *transformTest) withDBs(routing integration.RoutingConfig, fn func(req s
 	require.NoError(t, dbs.Close())
 }
 
-func (t *transformTest) requireData(routing integration.RoutingConfig) {
+// requireLayout checks that a node with this layout accepts the databases, and
+// that they have all records and no others.
+func (t *transformTest) requireLayout(routing integration.RoutingConfig) {
 	t.Helper()
+	require.NoError(t, t.nodeAccepts(routing))
 	t.withDBs(routing, func(req string, db kvdb.Store) {
 		for i := 0; i < 300; i++ {
 			value, err := db.Get([]byte(fmt.Sprintf("key%d", i)))
 			require.NoError(t, err)
 			require.Equal(t, fmt.Sprintf("%s value %d", req, i), string(value))
 		}
+		it := db.NewIterator(nil, nil)
+		defer it.Release()
+		records := 0
+		for it.Next() {
+			records++
+		}
+		require.Equal(t, 300, records, req)
 	})
 }
 
-func (t *transformTest) requireUnchanged() {
+func (t *transformTest) requireDone() {
 	t.Helper()
 	require.NoDirExists(t, integration.TransformDir(t.chaindata))
-	t.requireData(integration.Pbl1RoutingConfig())
+	t.requireLayout(t.cfg.DBs.Routing)
 }
 
-// failRenames lets the renames fail for which fail returns true.
-func failRenames(t *testing.T, fail func(n int) bool) (count *int) {
-	count = new(int)
-	renameDB = func(from, to string) error {
-		*count++
-		if fail(*count) {
-			return errors.New("rename failed")
-		}
-		return os.Rename(from, to)
+// folders returns the names of all folders and links in chaindata.
+func (t *transformTest) folders() (res []string) {
+	for _, pattern := range []string{"*", "*/*"} {
+		names, err := filepath.Glob(filepath.Join(t.chaindata, pattern))
+		require.NoError(t, err)
+		res = append(res, names...)
 	}
-	t.Cleanup(func() { renameDB = os.Rename })
-	return count
+	return res
 }
 
 func TestTransformDBs(t *testing.T) {
-	test := newTransformTest(t, nil)
-	count := failRenames(t, func(int) bool { return false })
+	for layout := range transformLayouts {
+		t.Run(layout, func(t *testing.T) {
+			test := newTransformTest(t, layout, nil)
+			require.NoError(t, transformDBs(test.cfg))
+			test.requireDone()
+			require.NoError(t, transformDBs(test.cfg), "nothing to do")
+			test.requireDone()
+
+			test.cfg.DBs.Routing = integration.Pbl1RoutingConfig()
+			require.NoError(t, transformDBs(test.cfg), "back to the first layout")
+			test.requireDone()
+		})
+	}
+}
+
+// atStep calls stop before or after one of the moves and removals, or for all of
+// them from there on. The operation returns the error of stop.
+func atStep(t testing.TB, n int, after, onward bool, stop func() error) (count *int) {
+	count = new(int)
+	step := func(do func() error) error {
+		*count++
+		if *count != n && (!onward || *count < n) {
+			return do()
+		}
+		if after {
+			if err := do(); err != nil {
+				return err
+			}
+		}
+		return stop()
+	}
+	renameDB = func(from, to string) error { return step(func() error { return os.Rename(from, to) }) }
+	removeAll = func(name string) error { return step(func() error { return os.RemoveAll(name) }) }
+	t.Cleanup(resetSteps)
+	return count
+}
+
+func resetSteps() { renameDB, removeAll = os.Rename, os.RemoveAll }
+
+// requireFinishes checks a data directory after an interrupted 'db transform'. A
+// node either accepts it with one of the layouts, or asks to run the command again.
+// The next run must finish the work.
+func (t *transformTest) requireFinishes() (refused bool) {
+	t.Helper()
+	if err := integration.CheckTransform(t.chaindata); err != nil {
+		refused = true
+		require.ErrorContains(t, err, "'opera db transform' was interrupted")
+		require.Equal(t, err, t.nodeAccepts(t.cfg.DBs.Routing))
+	} else if t.nodeAccepts(t.cfg.DBs.Routing) == nil {
+		t.requireLayout(t.cfg.DBs.Routing)
+	} else {
+		t.requireLayout(integration.Pbl1RoutingConfig())
+	}
+	require.NoError(t, transformDBs(t.cfg))
+	t.requireDone()
+	return refused
+}
+
+// A move or a removal fails, or is reported as failed although it was done.
+func TestTransformDBsFailedStep(t *testing.T) {
+	failure := errors.New("connection lost")
+	for layout := range transformLayouts {
+		for _, after := range []bool{false, true} {
+			for _, onward := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/after=%v/onward=%v", layout, after, onward), func(t *testing.T) {
+					refused := 0
+					for n := 1; ; n++ {
+						test := newTransformTest(t, layout, nil)
+						count := atStep(t, n, after, onward, func() error { return failure })
+						err := transformDBs(test.cfg)
+						resetSteps()
+						if *count < n {
+							require.NoError(t, err)
+							require.Greater(t, n, 4)
+							require.Equal(t, after, refused < 2)
+							return
+						}
+						if test.requireFinishes() {
+							refused++
+							require.ErrorIs(t, err, failure)
+							require.ErrorContains(t, err, "'opera db transform' was interrupted")
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+const transformKilled = 9
+
+// TestTransformDBsKilled ends the process at each step.
+func TestTransformDBsKilled(t *testing.T) {
+	if dir := os.Getenv("TRANSFORM_TEST_DIR"); dir != "" {
+		n, err := strconv.Atoi(os.Getenv("TRANSFORM_TEST_STEP"))
+		require.NoError(t, err)
+		atStep(t, n, os.Getenv("TRANSFORM_TEST_AFTER") == "true", false, func() error {
+			os.Exit(transformKilled)
+			return nil
+		})
+		require.NoError(t, transformDBs(transformConfig(dir, os.Getenv("TRANSFORM_TEST_LAYOUT"))))
+		return
+	}
+	for layout := range transformLayouts {
+		for _, after := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/after=%v", layout, after), func(t *testing.T) {
+				refused := 0
+				for n := 1; ; n++ {
+					test := newTransformTest(t, layout, nil)
+					cmd := osexec.Command(os.Args[0], "-test.run=^TestTransformDBsKilled$")
+					cmd.Env = append(os.Environ(), "TRANSFORM_TEST_DIR="+test.cfg.Node.DataDir, "TRANSFORM_TEST_LAYOUT="+layout,
+						"TRANSFORM_TEST_STEP="+strconv.Itoa(n), "TRANSFORM_TEST_AFTER="+strconv.FormatBool(after))
+					out, err := cmd.CombinedOutput()
+					if err == nil {
+						test.requireDone()
+						require.Greater(t, n, 4)
+						require.Greater(t, refused, 1)
+						return
+					}
+					require.Equal(t, transformKilled, cmd.ProcessState.ExitCode(), string(out))
+					if test.requireFinishes() {
+						refused++
+					}
+				}
+			})
+		}
+	}
+}
+
+// All problems that are known before the copies are found then, and change nothing.
+func TestTransformDBsRefuses(t *testing.T) {
+	put := func(test *transformTest, typ multidb.TypeName, name string, key, value []byte) {
+		db, err := makeUncheckedCachedDBsProducers(test.chaindata)[typ].OpenDB(name)
+		require.NoError(t, err)
+		require.NoError(t, errors.Join(db.Put(key, value), db.Close()))
+	}
+	mkdir := func(names ...string) {
+		require.NoError(t, os.MkdirAll(filepath.Join(names...), 0700))
+	}
+	clean := append([]byte{flushable.CleanPrefix}, "stopped"...)
+	for name, tt := range map[string]struct {
+		prepare func(t *testing.T, test *transformTest)
+		message string
+	}{
+		"dirty database": {func(t *testing.T, test *transformTest) {
+			put(test, "pebble-fsh", "main", integration.FlushIDKey, []byte{flushable.DirtyPrefix, 1})
+		}, "dirty state"},
+		"databases of different times": {func(t *testing.T, test *transformTest) {
+			put(test, "pebble-fsh", "events", integration.FlushIDKey, []byte{flushable.CleanPrefix, 1})
+		}, "not synced"},
+		"database without a marker": {func(t *testing.T, test *transformTest) {
+			put(test, "leveldb-fsh", "other", []byte{1}, []byte{1})
+		}, "non-initialized DB state"},
+		"table in two databases": {func(t *testing.T, test *transformTest) {
+			db, err := makeUncheckedCachedDBsProducers(test.chaindata)["leveldb-fsh"].OpenDB("other")
+			require.NoError(t, err)
+			require.NoError(t, multidb.WriteTablesList(db, integration.TablesKey, []multidb.TableRecord{{Req: "gossip/e", Table: "e"}}))
+			require.NoError(t, errors.Join(db.Put(integration.FlushIDKey, clean), db.Close()))
+		}, "have the table of gossip/e"},
+		"record outside of the tables": {func(t *testing.T, test *transformTest) {
+			put(test, "pebble-fsh", "main", []byte{0xff}, []byte{1})
+		}, "the key ff isn't in a table"},
+		"other folder with the new name": {func(t *testing.T, test *transformTest) {
+			put(test, "leveldb-fsh", "main", integration.FlushIDKey, clean)
+		}, "exists already"},
+		"link to a database": {func(t *testing.T, test *transformTest) {
+			db := filepath.Join(test.chaindata, "pebble-drc", "evm-data")
+			other := filepath.Join(t.TempDir(), "evm-data")
+			require.NoError(t, os.Rename(db, other))
+			if err := os.Symlink(other, db); err != nil {
+				t.Skip("needs links:", err)
+			}
+		}, "evm-data is a link"},
+		"too little space": {func(t *testing.T, test *transformTest) {
+			freeDiskSpace = func(string) (uint64, error) { return 1000, nil }
+			t.Cleanup(func() { freeDiskSpace = integration.FreeDiskSpace })
+		}, "of free disk space"},
+		"databases of an earlier version": {func(t *testing.T, test *transformTest) {
+			mkdir(test.cfg.Node.DataDir, "tmp", "leveldb-fsh", "main")
+		}, "of an earlier version"},
+		"other files in the working folder": {func(t *testing.T, test *transformTest) {
+			mkdir(test.chaindata, "transform", "mine")
+		}, "isn't from 'db transform'"},
+		"another process": {func(t *testing.T, test *transformTest) {
+			unlock, err := integration.LockChaindata(test.chaindata)
+			require.NoError(t, err)
+			t.Cleanup(unlock)
+			require.ErrorContains(t, integration.CheckTransform(test.chaindata), "Another opera process")
+		}, "Another opera process"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			test := newTransformTest(t, "ldb-1", nil)
+			tt.prepare(t, test)
+			before := test.folders()
+			count := atStep(t, 0, false, false, nil)
+			require.ErrorContains(t, transformDBs(test.cfg), tt.message)
+			require.LessOrEqual(t, *count, 1, "only the working folder is removed")
+			require.Equal(t, before, test.folders())
+		})
+	}
+}
+
+// An unfinished run left copies or originals, or the folder of a check. The next
+// one removes them.
+func TestTransformDBsRemovesLeftovers(t *testing.T) {
+	test := newTransformTest(t, "ldb-1", nil)
+	for _, name := range []string{"transform/copies/leveldb-fsh/main", "transform/originals/pebble-fsh/main", "leveldb-fsh/" + transformProbe} {
+		require.NoError(t, os.MkdirAll(filepath.Join(test.chaindata, name), 0700))
+	}
 	require.NoError(t, transformDBs(test.cfg))
-	require.Greater(t, *count, 3)
-	require.NoDirExists(t, integration.TransformDir(test.chaindata))
-	test.requireData(test.cfg.DBs.Routing)
+	test.requireDone()
+	require.NoDirExists(t, filepath.Join(test.chaindata, "leveldb-fsh", transformProbe))
 }
 
-// The databases stay the same if any single move fails.
-func TestTransformDBsFailedMove(t *testing.T) {
-	for failed := 1; ; failed++ {
-		test := newTransformTest(t, nil)
-		count := failRenames(t, func(n int) bool { return n == failed })
-		err := transformDBs(test.cfg)
-		if *count < failed {
-			require.NoError(t, err)
-			require.Greater(t, failed, 3)
-			return
-		}
-		require.ErrorContains(t, err, "rename failed")
-		renameDB = os.Rename
-		// a component that was replaced before the failure has the new layout
-		require.NoDirExists(t, integration.TransformDir(test.chaindata))
-		require.NoError(t, transformDBs(test.cfg))
-		test.requireData(test.cfg.DBs.Routing)
-	}
-}
-
-var regexpDelete = regexp.MustCompile(`- If (.*) exists, delete it\.`)
-
-// If the moves can't be undone either, both sets of databases stay, and nothing
-// starts until they are restored.
-func TestTransformDBsInterrupted(t *testing.T) {
-	interrupted := 0
-	for failed := 1; ; failed++ {
-		test := newTransformTest(t, nil)
-		count := failRenames(t, func(n int) bool { return n >= failed })
-		transformErr := transformDBs(test.cfg)
-		if *count < failed {
-			require.NoError(t, transformErr)
-			require.Greater(t, interrupted, 1)
-			return
-		}
-		require.ErrorContains(t, transformErr, "rename failed")
-		renameDB = os.Rename
-
-		originals := integration.TransformOriginalsDir(test.chaindata)
-		if _, err := os.Stat(originals); err == nil {
-			interrupted++
-			for _, err := range []error{
-				transformErr,
-				transformDBs(test.cfg),
-				integration.CheckStateInitialized(test.chaindata, test.cfg.DBs),
-			} {
-				require.ErrorContains(t, err, "'db transform' was interrupted")
-			}
-
-			// the steps of the recovery file
-			steps, err := os.ReadFile(integration.TransformRecoveryFile(test.chaindata))
-			require.NoError(t, err)
-			saved, err := filepath.Glob(filepath.Join(originals, "*", "*"))
-			require.NoError(t, err)
-			require.NotEmpty(t, saved)
-			for _, from := range saved {
-				require.Contains(t, string(steps), filepath.ToSlash(from))
-				rel, err := filepath.Rel(originals, from)
-				require.NoError(t, err)
-				to := filepath.Join(test.chaindata, rel)
-				require.NoError(t, os.RemoveAll(to))
-				require.NoError(t, os.Rename(from, to))
-			}
-			for _, name := range regexpDelete.FindAllStringSubmatch(string(steps), -1) {
-				require.NoError(t, os.RemoveAll(name[1]))
-			}
-			require.NoError(t, os.RemoveAll(integration.TransformDir(test.chaindata)))
-		}
-		require.NoError(t, transformDBs(test.cfg))
-		test.requireData(test.cfg.DBs.Routing)
-	}
-}
-
-// chaindata, or one type of databases, is on another filesystem.
+// chaindata, one type of databases, or one database is on another filesystem.
 func TestTransformDBsOtherFilesystem(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("needs /dev/shm")
@@ -185,31 +357,32 @@ func TestTransformDBsOtherFilesystem(t *testing.T) {
 			t.Skip("needs /dev/shm:", err)
 		}
 		t.Cleanup(func() { _ = os.RemoveAll(dir) })
-		require.NoError(t, os.MkdirAll(path.Dir(name), 0700))
+		require.NoError(t, os.MkdirAll(filepath.Dir(name), 0700))
 		require.NoError(t, os.Symlink(dir, name))
 	}
 	t.Run("chaindata", func(t *testing.T) {
-		test := newTransformTest(t, func(dataDir string) { link(t, path.Join(dataDir, "chaindata")) })
+		test := newTransformTest(t, "ldb-1", func(dataDir string) { link(t, filepath.Join(dataDir, "chaindata")) })
 		require.NoError(t, transformDBs(test.cfg))
-		test.requireData(test.cfg.DBs.Routing)
+		test.requireDone()
 	})
-	t.Run("one type", func(t *testing.T) {
-		test := newTransformTest(t, func(dataDir string) { link(t, path.Join(dataDir, "chaindata", "leveldb-fsh")) })
+	t.Run("type", func(t *testing.T) {
+		test := newTransformTest(t, "ldb-1", func(dataDir string) { link(t, filepath.Join(dataDir, "chaindata", "leveldb-fsh")) })
+		before := test.folders()
 		require.ErrorContains(t, transformDBs(test.cfg), "databases can't be moved")
-		test.requireUnchanged()
+		require.Equal(t, before, test.folders())
+		test.requireLayout(integration.Pbl1RoutingConfig())
 	})
-}
-
-// Databases from an interrupted run of an earlier version are not removed.
-func TestTransformDBsKeepsOldFolder(t *testing.T) {
-	test := newTransformTest(t, nil)
-	old := path.Join(test.cfg.Node.DataDir, "tmp", "leveldb-fsh", "main")
-	require.NoError(t, os.MkdirAll(old, 0700))
-	require.ErrorContains(t, transformDBs(test.cfg), "interrupted 'db transform'")
-	require.DirExists(t, old)
-	test.requireUnchanged()
-	require.NoError(t, os.RemoveAll(old))
-	require.NoError(t, transformDBs(test.cfg))
+	t.Run("database", func(t *testing.T) {
+		// a link behaves like a mounted folder here
+		chaindata := t.TempDir()
+		db := multidb.DBLocator{Type: "pebble-drc", Name: "evm-data"}
+		link(t, dbPath(chaindata, db))
+		require.NoError(t, os.Mkdir(integration.TransformDir(chaindata), 0700))
+		require.ErrorContains(t, checkMovable(chaindata, []multidb.DBLocator{db}), "databases can't be moved from "+dbPath(chaindata, db))
+		left, err := os.ReadDir(dbPath(chaindata, db))
+		require.NoError(t, err)
+		require.Empty(t, left)
+	})
 }
 
 // brokenDB reads only some records, and then returns err.
@@ -252,59 +425,110 @@ func (p *shortReads) OpenDB(name string) (kvdb.Store, error) {
 }
 
 // A copy that isn't complete never replaces the original.
-func TestTransformComponentShortCopy(t *testing.T) {
-	test := newTransformTest(t, nil)
+func TestCopyComponentShortCopy(t *testing.T) {
+	test := newTransformTest(t, "ldb-1", nil)
 	dbTypes := makeUncheckedCachedDBsProducers(test.chaindata)
 	old := multidb.Route{Type: "pebble-fsh", Name: "events"}
 	reads := &shortReads{FullDBProducer: dbTypes[old.Type]}
 	dbTypes[old.Type] = reads
 	copies := copiesDir(test.chaindata)
 	integration.MakeDBDirs(copies)
-	err := transformComponent(test.chaindata, dbTypes, makeUncheckedCachedDBsProducers(copies), map[string]dbMigrationEntry{
+	err := copyComponent(dbTypes, makeUncheckedCachedDBsProducers(copies), map[string]dbMigrationEntry{
 		"gossip/e": {Req: "gossip/e", Old: old, New: multidb.Route{Type: "leveldb-fsh", Name: "main", Table: "e"}},
-	})
-	require.ErrorContains(t, err, "failed to verify the copy of gossip/e")
+	}, nil)
+	require.ErrorContains(t, err, "failed to verify the copy of pebble-fsh/events")
 	require.Equal(t, 2, reads.opened)
-	require.NoError(t, os.RemoveAll(integration.TransformDir(test.chaindata)))
-	test.requireUnchanged()
 }
 
-// A copy never replaces a folder that isn't one of the originals.
-func TestReplaceDBsKeepsOtherFolder(t *testing.T) {
-	test := newTransformTest(t, nil)
-	original := multidb.DBLocator{Type: "pebble-fsh", Name: "events"}
-	copied := multidb.DBLocator{Type: "leveldb-fsh", Name: "main"}
-	other := dbPath(test.chaindata, copied)
-	require.NoError(t, os.MkdirAll(other, 0700))
-	require.NoError(t, os.MkdirAll(dbPath(copiesDir(test.chaindata), copied), 0700))
-	err := replaceDBs(test.chaindata, map[multidb.DBLocator]bool{original: true}, map[multidb.DBLocator]bool{copied: true})
-	require.ErrorContains(t, err, "exists already")
-	require.DirExists(t, other)
-	require.NoError(t, os.RemoveAll(integration.TransformDir(test.chaindata)))
-	test.requireUnchanged()
-}
-
-func TestCopyAndVerifyTable(t *testing.T) {
+func TestCopyAndVerifyTables(t *testing.T) {
 	original := memorydb.New()
 	for i := 0; i < 10; i++ {
-		require.NoError(t, original.Put([]byte{byte(i)}, []byte{byte(i)}))
+		require.NoError(t, original.Put([]byte{'a' + byte(i%2), byte(i)}, []byte{byte(i)}))
 	}
+	require.NoError(t, original.Put(integration.TablesKey, []byte{1}))
+	copyTables := func() (a, b *memorydb.Database, copies map[string]kvdb.Iteratee) {
+		a, b = memorydb.New(), memorydb.New()
+		require.NoError(t, copyTable(original, []byte("a"), a))
+		require.NoError(t, copyTable(original, []byte("b"), b))
+		return a, b, map[string]kvdb.Iteratee{"a": a, "b": b}
+	}
+	a, b, copies := copyTables()
+	require.NoError(t, verifyTables(original, copies))
+	all := memorydb.New()
+	require.NoError(t, copyTable(original, nil, all))
+	require.NoError(t, verifyTables(original, map[string]kvdb.Iteratee{"": all}))
+	hasList, err := all.Has(integration.TablesKey)
+	require.NoError(t, err)
+	require.False(t, hasList, "metadata")
+
 	readError := errors.New("read failed")
-	require.ErrorIs(t, copyTable(&brokenDB{original, 5, readError}, memorydb.New()), readError)
+	require.ErrorIs(t, copyTable(&brokenDB{original, 5, readError}, nil, memorydb.New()), readError)
+	require.ErrorIs(t, verifyTables(&brokenDB{original, 5, readError}, copies), readError)
+	require.ErrorIs(t, verifyTables(original, map[string]kvdb.Iteratee{"a": &brokenDB{a, 2, readError}, "b": b}), readError)
+	require.ErrorIs(t, verifyTables(original, map[string]kvdb.Iteratee{"a": &brokenDB{a, 5, readError}, "b": b}), readError)
 
-	copied := memorydb.New()
-	require.NoError(t, copyTable(original, copied))
-	require.NoError(t, verifyTable(original, copied))
-	require.NoError(t, copied.Put([]byte{3, 1}, []byte{1}))
-	require.NoError(t, verifyTable(original, copied), "more records")
-	require.ErrorIs(t, verifyTable(&brokenDB{original, 5, readError}, copied), readError)
-	require.ErrorIs(t, verifyTable(original, &brokenDB{copied, 5, readError}), readError)
+	require.ErrorContains(t, verifyTables(original, map[string]kvdb.Iteratee{"a": a}), "the key 6201 isn't in a table")
+	require.NoError(t, a.Put([]byte{9}, []byte{1}))
+	require.ErrorContains(t, verifyTables(original, copies), "has the key 09")
+	a, _, copies = copyTables()
+	require.NoError(t, a.Put([]byte{3}, []byte{1}))
+	require.ErrorContains(t, verifyTables(original, copies), "first at 6104")
+	a, _, copies = copyTables()
+	require.NoError(t, a.Put([]byte{4}, []byte{1}))
+	require.ErrorContains(t, verifyTables(original, copies), "another value for the key 6104")
+	a, _, copies = copyTables()
+	require.NoError(t, a.Delete([]byte{8}))
+	require.ErrorContains(t, verifyTables(original, copies), "first at 6108")
+}
 
-	short := memorydb.New()
-	require.NoError(t, copyTable(&brokenDB{original, 5, nil}, short))
-	require.ErrorContains(t, verifyTable(original, short), "doesn't have the key 05")
-	require.NoError(t, copied.Put([]byte{7}, []byte{1}))
-	require.ErrorContains(t, verifyTable(original, copied), "another value for the key 07")
-	require.NoError(t, copied.Delete([]byte{4}))
-	require.ErrorContains(t, verifyTable(original, copied), "doesn't have the key 04")
+// Nothing uses the databases while 'db transform' replaces them, and no other
+// command removes the databases of an earlier version.
+func TestCommandsRespectTransform(t *testing.T) {
+	node := []string{"--fakenet", "0/1", "--port", "0", "--maxpeers", "0", "--nodiscover", "--nat", "none"}
+	command := func(t *testing.T, dataDir, message string, args ...string) {
+		cli := exec(t, append([]string{"--datadir", dataDir}, args...)...)
+		cli.WaitExit()
+		require.NotZero(t, cli.ExitStatus())
+		require.Contains(t, cli.StderrText(), message)
+	}
+	commands := map[string][]string{
+		"node":         node,
+		"db heal":      {"db", "heal", "--experimental"},
+		"db compact":   {"db", "compact"},
+		"prune-state":  {"snapshot", "prune-state"},
+		"export":       {"export", "genesis", filepath.Join(t.TempDir(), "genesis.g")},
+		"db transform": {"db", "transform"},
+	}
+	for name, args := range commands {
+		t.Run("interrupted/"+name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			plan := integration.TransformPlan(filepath.Join(dataDir, "chaindata"))
+			require.NoError(t, os.MkdirAll(filepath.Dir(plan), 0700))
+			require.NoError(t, os.WriteFile(plan, []byte(`{"Copies": [{"Type": "leveldb-fsh", "Name": "`+common.Hash{}.Hex()+`"}]}`), 0600))
+			command(t, dataDir, "'opera db transform' was interrupted", args...)
+			require.FileExists(t, plan)
+		})
+		t.Run("running/"+name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			unlock, err := integration.LockChaindata(filepath.Join(dataDir, "chaindata"))
+			require.NoError(t, err)
+			defer unlock()
+			command(t, dataDir, "Another opera process uses the databases", args...)
+		})
+	}
+	for _, name := range []string{"prune-state", "export", "db transform"} {
+		t.Run("earlier version/"+name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			old := filepath.Join(dataDir, "tmp", "leveldb-fsh", "main")
+			require.NoError(t, os.MkdirAll(old, 0700))
+			command(t, dataDir, "of an earlier version", commands[name]...)
+			require.DirExists(t, old)
+		})
+	}
+	t.Run("leftover", func(t *testing.T) {
+		dataDir := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(dataDir, "chaindata", "leveldb-fsh"), 0700))
+		require.NoError(t, os.MkdirAll(filepath.Join(dataDir, "chaindata", "transform", "copies"), 0700))
+		command(t, dataDir, "left a folder that isn't needed", node...) // without a genesis, it stops afterwards
+	})
 }
