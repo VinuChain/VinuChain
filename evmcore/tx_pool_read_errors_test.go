@@ -15,6 +15,8 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethdb"
+	"github.com/ethereum/go-ethereum/log"
+	"github.com/ethereum/go-ethereum/metrics"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/stretchr/testify/require"
 )
@@ -93,6 +95,8 @@ func TestPoolReportsReadErrors(t *testing.T) {
 	pool, db, keys := setupUnreliablePool(t)
 	addr := crypto.PubkeyToAddress(keys[0].PublicKey)
 	tx := transaction(readErrorsNonce, 100000, keys[0])
+	defer func(meter metrics.Meter) { invalidTxMeter = meter }(invalidTxMeter)
+	invalidTxMeter = metrics.NewMeterForced()
 
 	db.fail.Store(true)
 	for i := 0; i < 2; i++ {
@@ -101,12 +105,15 @@ func TestPoolReportsReadErrors(t *testing.T) {
 		require.ErrorContains(t, pool.addRemoteSync(tx), readError)
 	}
 	requireStats(t, pool, 0, 0)
+	require.Zero(t, invalidTxMeter.Count(), "it is not known to be invalid")
 
 	// no new block arrives in between
 	db.fail.Store(false)
 	nonce, err := pool.Nonce(addr)
 	require.NoError(t, err)
 	require.EqualValues(t, readErrorsNonce, nonce)
+	require.ErrorIs(t, pool.addRemoteSync(transaction(readErrorsNonce-1, 100000, keys[0])), ErrNonceTooLow)
+	require.EqualValues(t, 1, invalidTxMeter.Count())
 	require.NoError(t, pool.addRemoteSync(tx))
 	requireStats(t, pool, 1, 0)
 	nonce, err = pool.Nonce(addr)
@@ -302,10 +309,13 @@ func TestPoolKeepsJournalAfterReadErrors(t *testing.T) {
 	for _, test := range []struct {
 		name     string
 		failRoot bool
+		resend   bool // the user sends the waiting transaction again
 		err      string
+		added    int
 	}{
-		{"account cannot be read", false, readError},
-		{"state cannot be opened", true, "missing trie node"},
+		{"account cannot be read", false, false, readError, 1},
+		{"state cannot be opened", true, false, "missing trie node", 1},
+		{"transaction sent again", false, true, readError, 0},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			chain, keys := newUnreliableChain(t)
@@ -319,6 +329,20 @@ func TestPoolKeepsJournalAfterReadErrors(t *testing.T) {
 			journal := newTxJournal(config.Journal)
 			require.NoError(t, journal.rotate(map[common.Address]types.Transactions{{}: {valid, old}}))
 			require.NoError(t, journal.close())
+
+			var (
+				retriesMu sync.Mutex
+				retries   [][]interface{}
+			)
+			defer log.Root().SetHandler(log.Root().GetHandler())
+			log.Root().SetHandler(log.FuncHandler(func(r *log.Record) error {
+				if r.Msg == "Checked journaled transactions again" {
+					retriesMu.Lock()
+					defer retriesMu.Unlock()
+					retries = append(retries, r.Ctx)
+				}
+				return nil
+			}))
 
 			// start twice without a readable account
 			chain.db.fail.Store(true)
@@ -345,10 +369,18 @@ func TestPoolKeepsJournalAfterReadErrors(t *testing.T) {
 			tx := transaction(0, 100000, keys[2])
 			require.NoError(t, pool.AddLocal(tx))
 			requireStats(t, pool, 1, 0)
+			if test.resend {
+				require.NoError(t, pool.AddLocal(valid))
+				requireStats(t, pool, 2, 0)
+			}
 
 			<-pool.requestReset(nil, nil)
 			requireStats(t, pool, 2, 0)
 			require.NotNil(t, pool.Get(valid.Hash()))
+			<-pool.requestReset(nil, nil) // nothing is waiting any more
+			retriesMu.Lock()
+			defer retriesMu.Unlock()
+			require.Equal(t, [][]interface{}{{"added", test.added, "dropped", 1, "waiting", 0}}, retries)
 			pool.mu.Lock()
 			defer pool.mu.Unlock()
 			require.Len(t, pool.locals.accounts, 2, "the sender must be local again")

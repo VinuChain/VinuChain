@@ -827,7 +827,10 @@ func (pool *TxPool) add(tx *types.Transaction, local bool) (replaced bool, err e
 	// If the transaction fails basic validation, discard it
 	if err := pool.validateTx(tx, isLocal); err != nil {
 		log.Trace("Discarding invalid transaction", "hash", hash, "err", err)
-		invalidTxMeter.Mark(1)
+		var readErr *stateReadError
+		if !errors.As(err, &readErr) {
+			invalidTxMeter.Mark(1)
+		}
 		return false, err
 	}
 	// If the transaction pool is full, discard underpriced transactions
@@ -962,9 +965,19 @@ func (pool *TxPool) retryJournal() {
 	txs := pool.journal.unchecked
 	errs, _ := pool.addTxsLocked(txs, true)
 	pool.journal.unchecked = nil
-	if pool.journal.keepUnchecked(txs, errs) == len(txs) {
+	waiting := pool.journal.keepUnchecked(txs, errs)
+	if waiting == len(txs) {
 		return
 	}
+	added, dropped := 0, -waiting
+	for _, err := range errs {
+		if err == nil {
+			added++
+		} else if !errors.Is(err, ErrAlreadyKnown) { // sent again in the meantime
+			dropped++
+		}
+	}
+	log.Info("Checked journaled transactions again", "added", added, "dropped", dropped, "waiting", waiting)
 	// Remove the transactions that turned out to be invalid
 	if err := pool.journal.rotate(pool.local()); err != nil {
 		log.Warn("Failed to rotate local tx journal", "err", err)
