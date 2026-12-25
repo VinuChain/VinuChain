@@ -61,16 +61,8 @@ func TestStateOverrideApply_CodeSizeLimit_NilCode(t *testing.T) {
 	}
 }
 
-// TestStateOverrideApply_OversizedCodeRejectedBeforeKeccak verifies that after the
-// fix, Apply rejects oversized code immediately — before the expensive
-// crypto.Keccak256Hash call inside StateDB.SetCode.
-//
-// Pre-fix, a 1MB code blob triggered ~2ms of synchronous keccak work inside Apply
-// (confirmed by timing before the fix was applied). Post-fix, Apply returns an error
-// in microseconds because the size check runs first.
-//
-// This serves as both a negative PoC (fix blocks the attack path) and a performance
-// regression guard (reject early, do not hash).
+// TestStateOverrideApply_OversizedCodeRejectedBeforeKeccak checks that Apply rejects
+// oversized code before StateDB.SetCode hashes it. Hashing 1MB takes about 2ms.
 func TestStateOverrideApply_OversizedCodeRejectedBeforeKeccak(t *testing.T) {
 	largeMB := make(hexutil.Bytes, 1*1024*1024)
 	for i := range largeMB {
@@ -86,12 +78,10 @@ func TestStateOverrideApply_OversizedCodeRejectedBeforeKeccak(t *testing.T) {
 	elapsed := time.Since(start)
 
 	if err == nil {
-		t.Fatal("Apply must reject 1MB code override after the fix")
+		t.Fatal("Apply must reject a 1MB code override")
 	}
-	// The rejection path is a simple len() check — must complete in well under 1ms.
-	// Pre-fix, the same call took ~2ms because keccak ran first.
 	if elapsed > 1*time.Millisecond {
-		t.Errorf("Apply took %v; expected <1ms after fix (keccak must not run for oversized code)", elapsed)
+		t.Errorf("Apply took %v; expected <1ms (keccak must not run for oversized code)", elapsed)
 	}
 	t.Logf("Apply correctly rejected 1MB code in %v (no keccak computed)", elapsed)
 }

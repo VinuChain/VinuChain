@@ -158,8 +158,7 @@ func isUnusedDataDir(dir string) bool {
 // It is deliberately not called while configuration is merely being assembled.
 // dumpconfig and checkconfig build a full config without opening anything, and
 // an explicit --datadir or a config-file [Node] DataDir means the note
-// describes a directory nothing will open — reporting it there is what made the
-// legacy notice look like the node was using .opera when it was not.
+// describes a directory nothing will open.
 func LogDefaultDataDirNote(dataDir string) {
 	def, note := defaultDataDir()
 	if note == "" || def == "" {

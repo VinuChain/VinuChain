@@ -419,43 +419,25 @@ func TestOracle_StartStop(t *testing.T) {
 }
 
 func TestOracle_SanitizeBigInt(t *testing.T) {
-	min := big.NewInt(1)
-	max := big.NewInt(1000)
-	def := big.NewInt(50)
+	zero, min, def, max := new(big.Int), big.NewInt(1), big.NewInt(50), big.NewInt(1000)
 
-	// nil input returns the default.
-	got := sanitizeBigInt(nil, min, max, def, "test")
-	require.Equal(t, def.String(), got.String())
-
-	// zero input with non-zero default returns the default.
-	got = sanitizeBigInt(new(big.Int), min, max, def, "test")
-	require.Equal(t, def.String(), got.String())
-
-	// zero input with zero default passes through to min check and is clamped to min.
-	got = sanitizeBigInt(new(big.Int), min, max, new(big.Int), "test")
-	require.Equal(t, min.String(), got.String())
-
-	// negative value is clamped to min.
-	got = sanitizeBigInt(big.NewInt(-5), min, max, def, "test")
-	require.Equal(t, min.String(), got.String())
-
-	// zero value with nil min and nil max passes through unchanged.
-	got = sanitizeBigInt(new(big.Int), nil, max, new(big.Int), "test")
-	require.Equal(t, "0", got.String())
-
-	// value above max is clamped to max.
-	got = sanitizeBigInt(big.NewInt(9999), min, max, def, "test")
-	require.Equal(t, max.String(), got.String())
-
-	// valid value within bounds is returned unchanged.
-	got = sanitizeBigInt(big.NewInt(100), min, max, def, "test")
-	require.Equal(t, "100", got.String())
-
-	// nil min and nil max: any non-nil, non-zero value passes through.
-	got = sanitizeBigInt(big.NewInt(42), nil, nil, def, "test")
-	require.Equal(t, "42", got.String())
-
-	// MaxUint256 with no max constraint passes through unchanged.
-	got = sanitizeBigInt(math.MaxBig256, nil, nil, def, "test")
-	require.Equal(t, math.MaxBig256.String(), got.String())
+	for _, tc := range []struct {
+		name                     string
+		val, min, max, def, want *big.Int
+	}{
+		{"nil", nil, min, max, def, def},
+		{"zero", zero, min, max, def, def},
+		{"zero with zero default", zero, min, max, zero, min},
+		{"zero with zero default and no min", zero, nil, max, zero, zero},
+		{"negative", big.NewInt(-5), min, max, def, min},
+		{"above max", big.NewInt(9999), min, max, def, max},
+		{"in range", big.NewInt(100), min, max, def, big.NewInt(100)},
+		{"no min or max", big.NewInt(42), nil, nil, def, big.NewInt(42)},
+		{"largest value, no min or max", math.MaxBig256, nil, nil, def, math.MaxBig256},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := sanitizeBigInt(tc.val, tc.min, tc.max, tc.def, "test")
+			require.Equal(t, tc.want.String(), got.String())
+		})
+	}
 }

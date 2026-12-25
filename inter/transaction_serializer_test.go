@@ -33,8 +33,8 @@ func unmarshalTxCSER(t *testing.T, raw []byte) (*types.Transaction, error) {
 	return tx, err
 }
 
-// TestTransactionUnmarshalCSER_RoundTrip verifies round-trip serialization for
-// all three supported transaction types and contract creation.
+// TestTransactionUnmarshalCSER_RoundTrip checks that every supported transaction type
+// and a contract creation are the same after encoding and decoding.
 func TestTransactionUnmarshalCSER_RoundTrip(t *testing.T) {
 	t.Run("legacy", func(t *testing.T) {
 		tx := types.NewTx(&types.LegacyTx{
