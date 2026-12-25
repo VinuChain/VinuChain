@@ -393,11 +393,13 @@ func makeNodeFromGenesis(ctx *cli.Context, cfg *config, genesisStore *genesissto
 	signer := valkeystore.NewSigner(valKeystore)
 
 	// Create and register a gossip network service.
+	var txPool *evmcore.TxPool
 	newTxPool := func(reader evmcore.StateReader) gossip.TxPool {
 		if cfg.TxPool.Journal != "" {
 			cfg.TxPool.Journal = stack.ResolvePath(cfg.TxPool.Journal)
 		}
-		return evmcore.NewTxPool(cfg.TxPool, reader.Config(), reader)
+		txPool = evmcore.NewTxPool(cfg.TxPool, reader.Config(), reader)
+		return txPool
 	}
 	haltCheck := func(oldEpoch, newEpoch idx.Epoch, age time.Time) bool {
 		stop := ctx.GlobalIsSet(ExitWhenAgeFlag.Name) && ctx.GlobalDuration(ExitWhenAgeFlag.Name) >= time.Since(age)
@@ -432,6 +434,8 @@ func makeNodeFromGenesis(ctx *cli.Context, cfg *config, genesisStore *genesissto
 			valKeystore.Lock(valPubkey)
 		}
 		_ = stack.Close()
+		// the pool reads from the databases, even if the node was never started
+		txPool.Stop()
 		gdb.Close()
 		_ = cdb.Close()
 		if closeDBs != nil {
