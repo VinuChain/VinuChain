@@ -18,8 +18,8 @@ go test -run='^$' -fuzz='^FuzzHandleMsg$' -fuzztime=60s ./gossip/
 
 ### Targets (`gossip/handler_fuzz_test.go`)
 
-- `FuzzHandleMsg` — fast per-PR target: a synced handler exercising the
-  non-stream message decoders. Run by the `fuzz` job in
+- `FuzzHandleMsg` — fast per-PR target: a synced handler and all message codes
+  except `Request*Stream`. Run by the `fuzz` job in
   `.github/workflows/ci.yml` on every push / PR.
 - `FuzzHandleMsgDeep` — also starts the dag/bv/br/ep seeders so the
   `Request*Stream` codes are exercised (event-stage decoders).

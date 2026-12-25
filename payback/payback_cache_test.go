@@ -73,10 +73,8 @@ func signedPaybackTxWithKey(t *testing.T, key *ecdsa.PrivateKey, data []byte, va
 	return tx, sender
 }
 
-// TestEpochCleanupRunsDuringPrepareForBlock verifies that PaybackUsedMap is
-// reset when the epoch advances. This is the regression test for RA-PB-001:
-// prior to the fix, cleanupOldEpochsLocked was dead code because the
-// inBlockProcessing guard prevented it from ever executing.
+// TestEpochCleanupRunsDuringPrepareForBlock checks that PaybackUsedMap is reset when
+// the epoch advances, and only then.
 func TestEpochCleanupRunsDuringPrepareForBlock(t *testing.T) {
 	pc := &PaybackCache{
 		PaybackUsedMap: make(map[common.Address]*big.Int),
@@ -272,11 +270,9 @@ func TestDecodeUint256_RejectsOver128Bits(t *testing.T) {
 	}
 }
 
-// TestGetAvailablePaybackByAddress_InBlockProcessing verifies that
-// GetAvailablePaybackByAddress returns zero for a zero address when called
-// during block processing (the inBlockProcessing guard passes). This is the
-// regression test for the LOG-07 fix: escalating the out-of-processing error
-// to log.Crit must not disturb the normal execution path.
+// TestGetAvailablePaybackByAddress_InBlockProcessing checks that a call during block
+// processing returns zero for the zero address. Outside block processing it would stop
+// the node.
 func TestGetAvailablePaybackByAddress_InBlockProcessing(t *testing.T) {
 	pc := &PaybackCache{
 		PaybackUsedMap: make(map[common.Address]*big.Int),
