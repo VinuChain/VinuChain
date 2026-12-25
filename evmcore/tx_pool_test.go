@@ -190,8 +190,8 @@ func setupTxPoolWithConfig(config *params.ChainConfig) (*TxPool, *ecdsa.PrivateK
 
 // validateTxPoolInternals checks various consistency invariants within the pool.
 func validateTxPoolInternals(pool *TxPool) error {
-	pool.mu.RLock()
-	defer pool.mu.RUnlock()
+	pool.mu.Lock() // Reheap changes the price list
+	defer pool.mu.Unlock()
 
 	// Ensure the total transaction set is consistent with pending + queued
 	pending, queued := pool.stats()
@@ -342,6 +342,20 @@ func testSetCode(pool *TxPool, addr common.Address, code []byte) {
 	pool.mu.Unlock()
 }
 
+// testAdd and testEnqueue hold the pool's lock, as the pool itself does when it
+// changes its transactions. Otherwise they race with its status report.
+func testAdd(pool *TxPool, tx *types.Transaction) (bool, error) {
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	return pool.add(tx, false)
+}
+
+func testEnqueue(pool *TxPool, tx *types.Transaction) (bool, error) {
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	return pool.enqueueTx(tx.Hash(), tx, false, true)
+}
+
 func TestInvalidTransactions(t *testing.T) {
 	t.Parallel()
 
@@ -435,7 +449,7 @@ func TestTransactionQueue(t *testing.T) {
 	testAddBalance(pool, from, big.NewInt(1000))
 	<-pool.requestReset(nil, nil)
 
-	_, _ = pool.enqueueTx(tx.Hash(), tx, false, true)
+	_, _ = testEnqueue(pool, tx)
 	<-pool.requestPromoteExecutables(newAccountSet(pool.signer, from))
 	if len(pool.pending) != 1 {
 		t.Error("expected valid txs to be 1 is", len(pool.pending))
@@ -444,7 +458,7 @@ func TestTransactionQueue(t *testing.T) {
 	tx = transaction(1, 100, key)
 	from, _ = deriveSender(tx)
 	testSetNonce(pool, from, 2)
-	_, _ = pool.enqueueTx(tx.Hash(), tx, false, true)
+	_, _ = testEnqueue(pool, tx)
 
 	<-pool.requestPromoteExecutables(newAccountSet(pool.signer, from))
 	if _, ok := pool.pending[from].txs.items[tx.Nonce()]; ok {
@@ -466,13 +480,17 @@ func TestTransactionQueue2(t *testing.T) {
 	tx3 := transaction(11, 100, key)
 	from, _ := deriveSender(tx1)
 	testAddBalance(pool, from, big.NewInt(1000))
+	pool.mu.Lock()
 	pool.reset(nil, nil)
+	pool.mu.Unlock()
 
-	_, _ = pool.enqueueTx(tx1.Hash(), tx1, false, true)
-	_, _ = pool.enqueueTx(tx2.Hash(), tx2, false, true)
-	_, _ = pool.enqueueTx(tx3.Hash(), tx3, false, true)
+	_, _ = testEnqueue(pool, tx1)
+	_, _ = testEnqueue(pool, tx2)
+	_, _ = testEnqueue(pool, tx3)
 
+	pool.mu.Lock()
 	pool.promoteExecutables([]common.Address{from})
+	pool.mu.Unlock()
 	if len(pool.pending) != 1 {
 		t.Error("expected pending length to be 1, got", len(pool.pending))
 	}
@@ -698,7 +716,7 @@ func TestTransactionPoolDropsPreShanghaiPendingInitcodeAfterActivation(t *testin
 	from, _ := deriveSender(tx)
 	testAddBalance(pool, from, big.NewInt(1_000_000_000))
 
-	if _, err := pool.add(tx, false); err != nil {
+	if _, err := testAdd(pool, tx); err != nil {
 		t.Fatalf("pre-Shanghai add: %v", err)
 	}
 	<-pool.requestPromoteExecutables(newAccountSet(types.HomesteadSigner{}, from))
@@ -736,7 +754,7 @@ func TestTransactionPoolDropsPreShanghaiQueuedInitcodeAfterActivation(t *testing
 	from, _ := deriveSender(tx)
 	testAddBalance(pool, from, big.NewInt(1_000_000_000))
 
-	if _, err := pool.add(tx, false); err != nil {
+	if _, err := testAdd(pool, tx); err != nil {
 		t.Fatalf("pre-Shanghai add: %v", err)
 	}
 	if pool.queue[from] == nil || pool.queue[from].Len() != 1 {
@@ -807,14 +825,16 @@ func TestTransactionChainFork(t *testing.T) {
 	resetState()
 
 	tx := transaction(0, 100000, key)
-	if _, err := pool.add(tx, false); err != nil {
+	if _, err := testAdd(pool, tx); err != nil {
 		t.Error("didn't expect error", err)
 	}
+	pool.mu.Lock()
 	pool.removeTx(tx.Hash(), true)
+	pool.mu.Unlock()
 
 	// reset the pool's internal state
 	resetState()
-	if _, err := pool.add(tx, false); err != nil {
+	if _, err := testAdd(pool, tx); err != nil {
 		t.Error("didn't expect error", err)
 	}
 }
@@ -842,10 +862,10 @@ func TestTransactionDoubleNonce(t *testing.T) {
 	tx3, _ := types.SignTx(types.NewTransaction(0, common.Address{}, big.NewInt(100), 1000000, big.NewInt(1), nil), signer, key)
 
 	// Add the first two transaction, ensure higher priced stays only
-	if replace, err := pool.add(tx1, false); err != nil || replace {
+	if replace, err := testAdd(pool, tx1); err != nil || replace {
 		t.Errorf("first transaction insert failed (%v) or reported replacement (%v)", err, replace)
 	}
-	if replace, err := pool.add(tx2, false); err != nil || !replace {
+	if replace, err := testAdd(pool, tx2); err != nil || !replace {
 		t.Errorf("second transaction insert failed (%v) or not reported replacement (%v)", err, replace)
 	}
 	<-pool.requestPromoteExecutables(newAccountSet(signer, addr))
@@ -857,7 +877,7 @@ func TestTransactionDoubleNonce(t *testing.T) {
 	}
 
 	// Add the third transaction and ensure it's not saved (smaller price)
-	_, _ = pool.add(tx3, false)
+	_, _ = testAdd(pool, tx3)
 	<-pool.requestPromoteExecutables(newAccountSet(signer, addr))
 	if pool.pending[addr].Len() != 1 {
 		t.Error("expected 1 pending transactions, got", pool.pending[addr].Len())
@@ -880,7 +900,7 @@ func TestTransactionMissingNonce(t *testing.T) {
 	addr := crypto.PubkeyToAddress(key.PublicKey)
 	testAddBalance(pool, addr, big.NewInt(100000000000000))
 	tx := transaction(1, 100000, key)
-	if _, err := pool.add(tx, false); err != nil {
+	if _, err := testAdd(pool, tx); err != nil {
 		t.Error("didn't expect error", err)
 	}
 	if len(pool.pending) != 0 {
@@ -939,6 +959,7 @@ func TestTransactionDropping(t *testing.T) {
 		tx11 = transaction(11, 200, key)
 		tx12 = transaction(12, 300, key)
 	)
+	pool.mu.Lock()
 	pool.all.Add(tx0, false)
 	pool.priced.Put(tx0, false)
 	pool.promoteTx(account, tx0.Hash(), tx0)
@@ -950,10 +971,11 @@ func TestTransactionDropping(t *testing.T) {
 	pool.all.Add(tx2, false)
 	pool.priced.Put(tx2, false)
 	pool.promoteTx(account, tx2.Hash(), tx2)
+	pool.mu.Unlock()
 
-	_, _ = pool.enqueueTx(tx10.Hash(), tx10, false, true)
-	_, _ = pool.enqueueTx(tx11.Hash(), tx11, false, true)
-	_, _ = pool.enqueueTx(tx12.Hash(), tx12, false, true)
+	_, _ = testEnqueue(pool, tx10)
+	_, _ = testEnqueue(pool, tx11)
+	_, _ = testEnqueue(pool, tx12)
 
 	// Check that pre and post validations leave the pool as is
 	if pool.pending[account].Len() != 3 {
@@ -2344,7 +2366,9 @@ func TestDualHeapEviction(t *testing.T) {
 
 	add(false)
 	for baseFee = 0; baseFee <= 1000; baseFee += 100 {
+		pool.mu.Lock()
 		pool.priced.SetBaseFee(big.NewInt(int64(baseFee)))
+		pool.mu.Unlock()
 		add(true)
 		check(highCap, "fee cap")
 		add(false)
@@ -2814,12 +2838,16 @@ func benchmarkPendingDemotion(b *testing.B, size int) {
 
 	for i := 0; i < size; i++ {
 		tx := transaction(uint64(i), 100000, key)
+		pool.mu.Lock()
 		pool.promoteTx(account, tx.Hash(), tx)
+		pool.mu.Unlock()
 	}
 	// Benchmark the speed of pool validation
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
+		pool.mu.Lock()
 		pool.demoteUnexecutables()
+		pool.mu.Unlock()
 	}
 }
 
@@ -2839,12 +2867,14 @@ func benchmarkFuturePromotion(b *testing.B, size int) {
 
 	for i := 0; i < size; i++ {
 		tx := transaction(uint64(1+i), 100000, key)
-		_, _ = pool.enqueueTx(tx.Hash(), tx, false, true)
+		_, _ = testEnqueue(pool, tx)
 	}
 	// Benchmark the speed of pool validation
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
+		pool.mu.Lock()
 		pool.promoteExecutables(nil)
+		pool.mu.Unlock()
 	}
 }
 
