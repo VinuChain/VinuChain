@@ -58,7 +58,9 @@ func NewPublicTxTraceAPI(b Backend) *PublicTxTraceAPI {
 func (s *PublicTxTraceAPI) traceTx(
 	ctx context.Context, blockCtx vm.BlockContext, msg types.Message,
 	state *state.StateDB, block *evmcore.EvmBlock, tx *types.Transaction, index uint64,
-	status uint64, chainConfig *params.ChainConfig) (*[]txtrace.ActionTrace, error) {
+	receipt *types.Receipt, chainConfig *params.ChainConfig) (*[]txtrace.ActionTrace, error) {
+
+	status := receipt.Status
 
 	cfg := opera.DefaultVMConfig
 	cfg.Debug = true
@@ -89,7 +91,7 @@ func (s *PublicTxTraceAPI) traceTx(
 
 	gp := new(evmcore.GasPool).AddGas(msg.Gas())
 	state.Prepare(tx.Hash(), int(index))
-	result, err := evmcore.ApplyMessage(vmenv, msg, gp, big.NewInt(0))
+	result, err := evmcore.ApplyMessage(vmenv, msg, gp, replayQuota(receipt))
 
 	if result != nil {
 		txTracer.SetGasUsed(result.UsedGas)
@@ -127,6 +129,44 @@ func (s *PublicTxTraceAPI) traceTx(
 		return nil, fmt.Errorf("state mismatch replaying tx %s: succeeded but receipt shows failure", tx.Hash().String())
 	}
 	return traceActions, nil
+}
+
+// replayQuota returns the quota that makes a replay refund the same fee as the
+// receipt.
+func replayQuota(receipt *types.Receipt) *big.Int {
+	if receipt.FeeRefund == nil {
+		return new(big.Int)
+	}
+	return receipt.FeeRefund
+}
+
+// replayTx applies a transaction to the state without a trace. It returns an
+// error if the state can't be used for later transactions.
+func (s *PublicTxTraceAPI) replayTx(blockCtx vm.BlockContext, msg types.Message, stateDB *state.StateDB, tx *types.Transaction, index int, receipt *types.Receipt) error {
+	stateDB.Prepare(tx.Hash(), index)
+	vmConfig := opera.DefaultVMConfig
+	vmConfig.NoBaseFee = true
+	vmConfig.Debug = false
+	vmConfig.Tracer = nil
+	vmenv := vm.NewEVM(blockCtx, evmcore.NewEVMTxContext(msg), stateDB, s.b.ChainConfig(), vmConfig)
+	res, applyErr := evmcore.ApplyMessage(vmenv, msg, new(evmcore.GasPool).AddGas(msg.Gas()), replayQuota(receipt))
+	failed := applyErr != nil
+	if applyErr != nil {
+		log.Error("Cannot replay transaction", "txHash", tx.Hash().String(), "err", applyErr.Error())
+	}
+	if res != nil && res.Err != nil {
+		failed = true
+		log.Debug("Error replaying transaction", "txHash", tx.Hash().String(), "err", res.Err.Error())
+	}
+	stateDB.Finalise(true)
+	if stateErr := stateDB.Error(); stateErr != nil {
+		return fmt.Errorf("cannot replay tx %s: %w", tx.Hash().String(), stateErr)
+	}
+	if (failed && receipt.Status == 1) || (!failed && receipt.Status == 0) {
+		log.Error("State mismatch replaying tx without trace", "txHash", tx.Hash().String())
+		return fmt.Errorf("state mismatch replaying tx %s", tx.Hash().String())
+	}
+	return nil
 }
 
 // traceBlock replays all transactions in the block and returns their traces.
@@ -208,7 +248,7 @@ func (s *PublicTxTraceAPI) traceBlock(ctx context.Context, block *evmcore.EvmBlo
 						}
 					}
 				} else {
-					txTraces, err := s.traceTx(ctx, blockCtx, msg, stateDB, block, tx, index, receipts[i].Status, s.b.ChainConfig())
+					txTraces, err := s.traceTx(ctx, blockCtx, msg, stateDB, block, tx, index, receipts[i], s.b.ChainConfig())
 					// the state treats a failed read as empty, so the traces would be wrong
 					if stateErr := stateDB.Error(); stateErr != nil {
 						return nil, fmt.Errorf("cannot replay tx %s: %w", tx.Hash().String(), stateErr)
@@ -234,28 +274,8 @@ func (s *PublicTxTraceAPI) traceBlock(ctx context.Context, block *evmcore.EvmBlo
 				if err != nil {
 					return nil, fmt.Errorf("cannot decode tx %s: %w", tx.Hash().String(), err)
 				}
-				stateDB.Prepare(tx.Hash(), i)
-				vmConfig := opera.DefaultVMConfig
-				vmConfig.NoBaseFee = true
-				vmConfig.Debug = false
-				vmConfig.Tracer = nil
-				vmenv := vm.NewEVM(blockCtx, evmcore.NewEVMTxContext(msg), stateDB, s.b.ChainConfig(), vmConfig)
-				res, applyErr := evmcore.ApplyMessage(vmenv, msg, new(evmcore.GasPool).AddGas(msg.Gas()), big.NewInt(0))
-				failed := applyErr != nil
-				if applyErr != nil {
-					log.Error("Cannot replay transaction", "txHash", tx.Hash().String(), "err", applyErr.Error())
-				}
-				if res != nil && res.Err != nil {
-					failed = true
-					log.Debug("Error replaying transaction", "txHash", tx.Hash().String(), "err", res.Err.Error())
-				}
-				stateDB.Finalise(true)
-				if stateErr := stateDB.Error(); stateErr != nil {
-					return nil, fmt.Errorf("cannot replay tx %s: %w", tx.Hash().String(), stateErr)
-				}
-				if (failed && receipts[i].Status == 1) || (!failed && receipts[i].Status == 0) {
-					log.Error("State mismatch replaying tx without trace", "txHash", tx.Hash().String())
-					return nil, fmt.Errorf("state mismatch replaying tx %s", tx.Hash().String())
+				if err := s.replayTx(blockCtx, msg, stateDB, tx, i, receipts[i]); err != nil {
+					return nil, err
 				}
 			}
 		}
