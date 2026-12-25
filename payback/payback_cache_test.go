@@ -26,11 +26,7 @@ var testQuotaContractAddress = common.HexToAddress("0x00000000000000000000000000
 // stubStore is a minimal Store implementation for testing AddTransaction.
 type stubStore struct{}
 
-func (s *stubStore) GetLatestBlockIndex() uint64 { return 1 }
-func (s *stubStore) GetBlockTransactionsAndReceipts(uint64) (types.Transactions, types.Receipts) {
-	return nil, nil
-}
-func (s *stubStore) FindBlockEpoch(idx.Block) idx.Epoch                    { return 1 }
+func (s *stubStore) GetLatestBlockIndex() uint64                           { return 1 }
 func (s *stubStore) GetHistoryEpochState(idx.Epoch) *iblockproc.EpochState { return nil }
 func (s *stubStore) GetRules() opera.Rules                                 { return opera.Rules{} }
 func (s *stubStore) GetCurrentEpoch() idx.Epoch                            { return 1 }

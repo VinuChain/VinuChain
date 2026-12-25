@@ -186,8 +186,6 @@ func NewService(stack *node.Node, config Config, store *Store, blockProc BlockPr
 	svc.netRPCService = ethapi.NewPublicNetAPI(svc.p2pServer, store.GetRules().NetworkID)
 	svc.haltCheck = haltCheck
 
-	log.Debug("Payback cache initialized", "payback_cache", svc.paybackCache.String())
-
 	// Initialize the EvmWriter's payback proxy address from current rules
 	// so RPC calls (eth_call, eth_estimateGas) have the protection active
 	// before the first block is processed.
