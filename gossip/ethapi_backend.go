@@ -585,6 +585,19 @@ func (b *EthAPIBackend) GetPaybackBalance(ctx context.Context, addr common.Addre
 	return available, err
 }
 
+// BlockStakeReads returns a function that repeats the stake reads which block
+// processing made before a transaction of the block.
+func (b *EthAPIBackend) BlockStakeReads(block idx.Block) func(sender common.Address, evm *vm.EVM) {
+	if b.svc.paybackCache == nil {
+		return func(common.Address, *vm.EVM) {}
+	}
+	rules := b.svc.store.GetRules()
+	if es := b.svc.store.GetHistoryEpochState(b.svc.store.FindBlockEpoch(block)); es != nil {
+		rules = es.Rules
+	}
+	return b.svc.paybackCache.BlockStakeReads(rules)
+}
+
 // TxTraceByHash returns stored transaction traces for the given tx hash.
 func (b *EthAPIBackend) TxTraceByHash(ctx context.Context, h common.Hash) (*[]txtrace.ActionTrace, error) {
 	if b.svc.store.TxTraceStore() == nil {
