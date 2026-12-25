@@ -247,15 +247,13 @@ func TestFinalize_NoTxs_ReturnsEmptyBlock(t *testing.T) {
 }
 
 func TestFinalize_PopulatesRootFromStateCommit(t *testing.T) {
-	rules := baseRules()
-	p, sdb := newStartedProcessor(t, idx.Block(1), rules, newStubChain())
+	unchanged, _ := newStartedProcessor(t, idx.Block(1), baseRules(), newStubChain())
+	p, sdb := newStartedProcessor(t, idx.Block(1), baseRules(), newStubChain())
+	sdb.SetBalance(common.HexToAddress("0xabc"), big.NewInt(123))
 
-	// Touch state so Commit produces a non-empty trie root.
-	addr := common.HexToAddress("0xabc")
-	sdb.SetBalance(addr, big.NewInt(123))
-
+	unchangedBlock, _, _ := unchanged.Finalize()
 	block, _, _ := p.Finalize()
-	require.NotEqual(t, common.Hash{}, block.Root)
+	require.NotEqual(t, unchangedBlock.Root, block.Root, "the root must include the new balance")
 }
 
 func TestExecute_EmptyTxList_DoesNotPanic(t *testing.T) {

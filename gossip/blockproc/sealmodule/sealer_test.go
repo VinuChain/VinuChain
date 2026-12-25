@@ -165,102 +165,51 @@ func TestSealEpoch_NewValidatorGetsLastBlockAndTime(t *testing.T) {
 	require.Equal(t, 0, newBS.ValidatorStates[newIdx].Originated.Sign())
 }
 
-func TestSealEpoch_ElemontEmptyPubkeyValidatorSkipped(t *testing.T) {
-	rules := defaultRules()
-	rules.Upgrades.Elemont = true
-	s := newTestSealer(t, rules, []idx.ValidatorID{1}, iblockproc.ValidatorProfiles{
-		1: profile(100, []byte{0x01}),       // valid pubkey
-		2: profile(100, nil),                // empty pubkey — must be skipped
-		3: profile(200, []byte{0x03, 0x04}), // valid pubkey
-	})
-
-	_, newES := s.SealEpoch()
-
-	require.Equal(t, idx.Validator(2), newES.Validators.Len(), "empty-pubkey validator must be skipped under Elemont")
-	require.True(t, newES.Validators.Exists(idx.ValidatorID(1)))
-	require.False(t, newES.Validators.Exists(idx.ValidatorID(2)))
-	require.True(t, newES.Validators.Exists(idx.ValidatorID(3)))
-}
-
-func TestSealEpoch_PreElemontEmptyPubkeyValidatorAdmitted(t *testing.T) {
-	rules := defaultRules() // Elemont = false
-	s := newTestSealer(t, rules, []idx.ValidatorID{1}, iblockproc.ValidatorProfiles{
-		1: profile(100, []byte{0x01}),
-		2: profile(100, nil), // empty pubkey — still admitted pre-Elemont
-	})
-
-	_, newES := s.SealEpoch()
-
-	require.Equal(t, idx.Validator(2), newES.Validators.Len(),
-		"pre-Elemont behaviour: empty-pubkey validator must still be included")
-	require.True(t, newES.Validators.Exists(idx.ValidatorID(2)))
-}
-
-// malformedProfile builds a profile with the val-16 testnet shape: type=0x04,
-// Raw len=64. The pubkey is non-empty so the existing Elemont empty-pubkey
-// guard does NOT skip it; only the new ElemontPubkeyValidation guard catches it.
-func malformedProfile(weight int64) drivertype.Validator {
-	return drivertype.Validator{
-		Weight: big.NewInt(weight),
+func TestSealEpoch_PubkeyChecks(t *testing.T) {
+	valid := profile(100, make([]byte, 65))
+	empty := profile(100, nil)
+	short := profile(100, []byte{0x01})
+	// The malformed pubkey of testnet validator 16.
+	malformed := drivertype.Validator{
+		Weight: big.NewInt(100),
 		PubKey: validatorpk.PubKey{Type: 0x04, Raw: make([]byte, 64)},
 	}
-}
 
-func TestSealEpoch_ElemontPubkeyValidationMalformedSkipped(t *testing.T) {
-	rules := defaultRules()
-	rules.Upgrades.Elemont = true
-	rules.Upgrades.ElemontPubkeyValidation = true
-	s := newTestSealer(t, rules, []idx.ValidatorID{1}, iblockproc.ValidatorProfiles{
-		1: profile(100, make([]byte, 65)), // canonical-shape pubkey: type already 0xc0 in profile()
-		2: malformedProfile(100),          // val-16 shape: type=0x04, len(Raw)=64 — must be skipped
-		3: profile(200, make([]byte, 65)), // canonical-shape pubkey
-	})
+	for _, tt := range []struct {
+		name                    string
+		elemont                 bool
+		elemontPubkeyValidation bool
+		profile                 drivertype.Validator
+		admitted                bool
+	}{
+		{"empty, before Elemont", false, false, empty, true},
+		{"empty, Elemont", true, false, empty, false},
+		{"empty, Elemont and pubkey validation", true, true, empty, false},
+		{"short, Elemont", true, false, short, true},
+		// Testnet admitted validator 16 before the validation flag, so a replay of those
+		// epochs must admit it too.
+		{"malformed, Elemont", true, false, malformed, true},
+		{"malformed, Elemont and pubkey validation", true, true, malformed, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rules := defaultRules()
+			rules.Upgrades.Elemont = tt.elemont
+			rules.Upgrades.ElemontPubkeyValidation = tt.elemontPubkeyValidation
+			s := newTestSealer(t, rules, []idx.ValidatorID{1}, iblockproc.ValidatorProfiles{
+				1: valid,
+				2: tt.profile,
+				3: valid,
+			})
 
-	_, newES := s.SealEpoch()
+			_, newES := s.SealEpoch()
 
-	require.Equal(t, idx.Validator(2), newES.Validators.Len(),
-		"malformed-pubkey validator must be skipped under ElemontPubkeyValidation")
-	require.True(t, newES.Validators.Exists(idx.ValidatorID(1)))
-	require.False(t, newES.Validators.Exists(idx.ValidatorID(2)))
-	require.True(t, newES.Validators.Exists(idx.ValidatorID(3)))
-}
-
-func TestSealEpoch_ElemontWithoutPubkeyValidationAdmitsMalformed(t *testing.T) {
-	// This is the chain-replay-safety case: the existing testnet chaindata
-	// admitted val 16 (malformed pubkey, non-empty). On replay with
-	// Elemont=true but ElemontPubkeyValidation=false, the malformed validator
-	// must STILL be admitted bit-for-bit identical to today.
-	rules := defaultRules()
-	rules.Upgrades.Elemont = true
-	rules.Upgrades.ElemontPubkeyValidation = false
-	s := newTestSealer(t, rules, []idx.ValidatorID{1}, iblockproc.ValidatorProfiles{
-		1: profile(100, make([]byte, 65)),
-		2: malformedProfile(100), // val-16 shape — must STILL be admitted pre-flag
-	})
-
-	_, newES := s.SealEpoch()
-
-	require.Equal(t, idx.Validator(2), newES.Validators.Len(),
-		"pre-ElemontPubkeyValidation behaviour: malformed-pubkey validator must be admitted")
-	require.True(t, newES.Validators.Exists(idx.ValidatorID(2)))
-}
-
-func TestSealEpoch_ElemontPubkeyValidation_StillSkipsEmpty(t *testing.T) {
-	// ElemontPubkeyValidation must not regress the empty-pubkey skip.
-	rules := defaultRules()
-	rules.Upgrades.Elemont = true
-	rules.Upgrades.ElemontPubkeyValidation = true
-	s := newTestSealer(t, rules, []idx.ValidatorID{1}, iblockproc.ValidatorProfiles{
-		1: profile(100, make([]byte, 65)), // canonical: type=0xc0 + 65 raw bytes
-		2: profile(100, nil),              // empty — must be skipped
-		3: profile(200, make([]byte, 65)), // canonical
-	})
-
-	_, newES := s.SealEpoch()
-
-	require.Equal(t, idx.Validator(2), newES.Validators.Len())
-	require.False(t, newES.Validators.Exists(idx.ValidatorID(2)),
-		"empty-pubkey skip must remain in effect under ElemontPubkeyValidation")
+			want := []idx.ValidatorID{1, 3}
+			if tt.admitted {
+				want = append(want, 2)
+			}
+			require.ElementsMatch(t, want, newES.Validators.IDs())
+		})
+	}
 }
 
 func TestSealEpoch_AdvanceEpochsDecrementsByOne(t *testing.T) {
