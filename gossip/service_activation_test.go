@@ -564,342 +564,57 @@ func TestRuntimeActivationIdempotentAcrossRestart(t *testing.T) {
 	require.True(t, bs2.DirtyRules.Upgrades.Elemont)
 }
 
-// newPreSfcV2Patch7TestEnv builds a testEnv on the testnet NetworkID (206)
-// whose stored epoch state has every prior flag sealed (SfcV2 active) but
-// SfcV2Patch7 OFF — exactly the live testnet fleet's state on a binary upgrade.
-// The hardcoded testnet rules (VinuChainTestNetRules) carry SfcV2Patch7=true, so
-// service.go staging must surface it as a DirtyRule and the next seal must
-// activate it (reflash + testnet backfill).
-func newPreSfcV2Patch7TestEnv(firstEpoch idx.Epoch, validatorsNum idx.Validator) *testEnv {
-	rules := opera.VinuChainTestNetRules()
-	rules.Epochs.MaxEpochDuration = inter.Timestamp(maxEpochDuration)
-	rules.Blocks.MaxEmptyBlockSkipPeriod = 0
-	// Pre-Patch7 stored epoch state: every prior flag already sealed (this is
-	// the load-bearing difference from a fakenet, where stageHardcodedUpgrades
-	// returns early because MainNetRulesForNetwork(27) is nil and the flag never
-	// enters DirtyRules). SfcV2 stays true so the Patch7 reflash is meaningful.
-	rules.Upgrades.SfcV2Patch7 = false
-	// SfcV2Patch8 is deliberately LEFT SEALED (true) so this seal isolates the
-	// SfcV2Patch7 transition: with Patch8 already active in the stored state,
-	// stageHardcodedUpgrades stages only Patch7 and block_processor reflashes only
-	// the Patch7 bytecode, letting this test verify the Patch7 mechanism alone.
-	// The pre-BOTH scenario (a node with neither) is covered by
-	// TestSfcV2Patch8StagesAndActivatesOnTestnet, where Patch8 (the latest) wins.
-	rules.Upgrades.SfcV2Patch8 = true
+// TestSfcV2PatchesActivateOnTestnet turns off one patch in the stored testnet
+// rules and leaves every other upgrade on. Startup must stage that patch, and
+// the next epoch seal must install its SFC bytecode.
+func TestSfcV2PatchesActivateOnTestnet(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		flag func(*opera.Upgrades) *bool
+		bin  func() []byte
+	}{
+		{"patch 7", func(u *opera.Upgrades) *bool { return &u.SfcV2Patch7 }, sfc.GetPatch7ContractBin},
+		{"patch 8", func(u *opera.Upgrades) *bool { return &u.SfcV2Patch8 }, sfc.GetPatch8ContractBin},
+		{"patch 9", func(u *opera.Upgrades) *bool { return &u.SfcV2Patch9 }, sfc.GetPatch9ContractBin},
+		{"patch 10", func(u *opera.Upgrades) *bool { return &u.SfcV2Patch10 }, sfc.GetPatch10ContractBin},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logger.SetTestMode(t)
 
-	return newRuntimeActivationTestEnv(firstEpoch, validatorsNum, rules)
-}
+			var reflashLogCount int64
+			prevHandler := log.Root().GetHandler()
+			defer log.Root().SetHandler(prevHandler)
+			log.Root().SetHandler(log.FuncHandler(func(r *log.Record) error {
+				if r.Msg == "Re-applying SFC V2 bytecode upgrade ("+tc.name+")" {
+					atomic.AddInt64(&reflashLogCount, 1)
+				}
+				return prevHandler.Log(r)
+			}))
 
-// TestSfcV2Patch7StagesAndActivatesOnTestnet is the BLOCKER-2 seal-level
-// integration test. It proves the end-to-end path that was previously dead on
-// the live testnet fleet: with every prior flag already sealed, the new
-// service.go staging branch surfaces SfcV2Patch7 into DirtyRules, and the next
-// epoch seal fires the activation guard in block_processor.go, emitting the
-// "Re-applying SFC V2 bytecode upgrade (patch 7)" reflash log and flipping the
-// stored flag. Because this env is NetworkID 206, the testnet reward-cursor
-// backfill also runs (it is gated to 206 and is a no-op on every other network
-// — see TestSfcV2Patch7ActivationReflashBeforeBackfill).
-func TestSfcV2Patch7StagesAndActivatesOnTestnet(t *testing.T) {
-	logger.SetTestMode(t)
+			rules := opera.VinuChainTestNetRules()
+			rules.Epochs.MaxEpochDuration = inter.Timestamp(maxEpochDuration)
+			rules.Blocks.MaxEmptyBlockSkipPeriod = 0
+			*tc.flag(&rules.Upgrades) = false
+			env := newRuntimeActivationTestEnv(2, 3, rules)
+			defer env.Close()
 
-	var reflashLogCount int64
-	prevHandler := log.Root().GetHandler()
-	defer log.Root().SetHandler(prevHandler)
-	log.Root().SetHandler(log.FuncHandler(func(r *log.Record) error {
-		if r.Msg == "Re-applying SFC V2 bytecode upgrade (patch 7)" {
-			atomic.AddInt64(&reflashLogCount, 1)
-		}
-		return prevHandler.Log(r)
-	}))
+			bs := env.store.GetBlockState()
+			require.NotNil(t, bs.DirtyRules, "startup must stage the missing upgrade")
+			require.True(t, *tc.flag(&bs.DirtyRules.Upgrades), "startup must stage the patch")
 
-	env := newPreSfcV2Patch7TestEnv(2, 3)
-	defer env.Close()
+			patchBin := tc.bin()
+			code, err := env.CodeAt(context.TODO(), sfc.ContractAddress, nil)
+			require.NoError(t, err)
+			require.False(t, bytes.Equal(code, patchBin), "the SFC must not have the patch bytecode before the seal")
 
-	// Staging in newService must have written DirtyRules with SfcV2Patch7 true,
-	// surfaced from the hardcoded testnet binary rules.
-	bs := env.store.GetBlockState()
-	require.NotNil(t, bs.DirtyRules,
-		"newService must stage DirtyRules from hardcoded testnet binary rules")
-	require.True(t, bs.DirtyRules.Upgrades.SfcV2Patch7,
-		"SfcV2Patch7 must be staged into DirtyRules at startup on testnet")
+			sealTestEpoch(t, env)
 
-	// Patch7 reflashes the Cycle-162 reward-cursor bytecode. Confirm the live
-	// SFC holds the Patch7 bytecode only AFTER the seal, not before.
-	patch7Bin := sfc.GetPatch7ContractBin()
-	gotAtStart, err := env.CodeAt(context.TODO(), sfc.ContractAddress, nil)
-	require.NoError(t, err)
-	require.False(t, bytes.Equal(gotAtStart, patch7Bin),
-		"test precondition: SFC must not already hold Patch7 bytecode before the seal")
-
-	// Drive blocks across the epoch boundary so the sealer fires.
-	admin := idx.ValidatorID(1)
-	other := idx.ValidatorID(2)
-	_, err = env.ApplyTxs(nextEpoch, env.Transfer(admin, other, utils.ToVC(1)))
-	require.NoError(t, err)
-	_, err = env.ApplyTxs(nextEpoch, env.Transfer(admin, other, utils.ToVC(1)))
-	require.NoError(t, err)
-
-	require.Equal(t, int64(1), atomic.LoadInt64(&reflashLogCount),
-		"the SfcV2Patch7 reflash log must fire exactly once at the activation seal")
-
-	gotAfterSeal, err := env.CodeAt(context.TODO(), sfc.ContractAddress, nil)
-	require.NoError(t, err)
-	require.True(t, bytes.Equal(gotAfterSeal, patch7Bin),
-		"expected Patch7 SFC bytecode (%d bytes) after epoch seal but got %d bytes; "+
-			"the SfcV2Patch7 reflash in block_processor.go did not fire",
-		len(patch7Bin), len(gotAfterSeal))
-
-	postSealEs := env.store.GetEpochState()
-	require.True(t, postSealEs.Rules.Upgrades.SfcV2Patch7,
-		"stored epoch state SfcV2Patch7 must be true after the seal")
-}
-
-// newPreSfcV2Patch8TestEnv builds a testEnv on the testnet NetworkID (206) whose
-// stored epoch state has every prior flag sealed INCLUDING SfcV2Patch7, but
-// SfcV2Patch8 OFF — the live testnet fleet's state on the SfcV2Patch8 binary
-// upgrade. The hardcoded testnet rules carry SfcV2Patch8=true, so service.go
-// staging must surface it as a DirtyRule and the next seal must activate it
-// (reflash Cycle-163 self-service-reactivation bytecode + testnet backfill).
-func newPreSfcV2Patch8TestEnv(firstEpoch idx.Epoch, validatorsNum idx.Validator) *testEnv {
-	rules := opera.VinuChainTestNetRules()
-	rules.Epochs.MaxEpochDuration = inter.Timestamp(maxEpochDuration)
-	rules.Blocks.MaxEmptyBlockSkipPeriod = 0
-	// Pre-Patch8 stored state: every prior flag already sealed (Patch7 stays true,
-	// so only Patch8 transitions at the seal). SfcV2 stays true so the Patch8
-	// reflash is meaningful.
-	rules.Upgrades.SfcV2Patch8 = false
-	// SfcV2Patch9 is deliberately LEFT SEALED (true) so this seal isolates the
-	// SfcV2Patch8 transition: with Patch9 already active in the stored state,
-	// stageHardcodedUpgrades stages only Patch8 and block_processor reflashes
-	// only the Patch8 bytecode, letting this test verify the Patch8 mechanism
-	// alone. The pre-BOTH scenario (a node with neither) is covered by
-	// TestSfcV2Patch9StagesAndActivatesOnTestnet, where Patch9 (the latest)
-	// wins.
-	rules.Upgrades.SfcV2Patch9 = true
-
-	return newRuntimeActivationTestEnv(firstEpoch, validatorsNum, rules)
-}
-
-// TestSfcV2Patch8StagesAndActivatesOnTestnet proves the SfcV2Patch8 end-to-end
-// path: with every prior flag (including Patch7) already sealed, the service.go
-// staging branch surfaces SfcV2Patch8 into DirtyRules, and the next epoch seal
-// fires the activation guard in block_processor.go — emitting the "Re-applying
-// SFC V2 bytecode upgrade (patch 8)" reflash log, installing the Cycle-163
-// self-service-reactivation bytecode, and (NetworkID 206) running the
-// reactivation-heal backfill (a verified no-op with the empty pair list) — then
-// flipping the stored flag. Mirrors TestSfcV2Patch7StagesAndActivatesOnTestnet.
-func TestSfcV2Patch8StagesAndActivatesOnTestnet(t *testing.T) {
-	logger.SetTestMode(t)
-
-	var reflashLogCount int64
-	prevHandler := log.Root().GetHandler()
-	defer log.Root().SetHandler(prevHandler)
-	log.Root().SetHandler(log.FuncHandler(func(r *log.Record) error {
-		if r.Msg == "Re-applying SFC V2 bytecode upgrade (patch 8)" {
-			atomic.AddInt64(&reflashLogCount, 1)
-		}
-		return prevHandler.Log(r)
-	}))
-
-	env := newPreSfcV2Patch8TestEnv(2, 3)
-	defer env.Close()
-
-	// Staging in newService must have written DirtyRules with SfcV2Patch8 true,
-	// surfaced from the hardcoded testnet binary rules.
-	bs := env.store.GetBlockState()
-	require.NotNil(t, bs.DirtyRules,
-		"newService must stage DirtyRules from hardcoded testnet binary rules")
-	require.True(t, bs.DirtyRules.Upgrades.SfcV2Patch8,
-		"SfcV2Patch8 must be staged into DirtyRules at startup on testnet")
-
-	// Patch8 reflashes the Cycle-163 self-service-reactivation bytecode. Confirm
-	// the live SFC holds the Patch8 bytecode only AFTER the seal, not before.
-	patch8Bin := sfc.GetPatch8ContractBin()
-	gotAtStart, err := env.CodeAt(context.TODO(), sfc.ContractAddress, nil)
-	require.NoError(t, err)
-	require.False(t, bytes.Equal(gotAtStart, patch8Bin),
-		"test precondition: SFC must not already hold Patch8 bytecode before the seal")
-
-	// Drive blocks across the epoch boundary so the sealer fires.
-	admin := idx.ValidatorID(1)
-	other := idx.ValidatorID(2)
-	_, err = env.ApplyTxs(nextEpoch, env.Transfer(admin, other, utils.ToVC(1)))
-	require.NoError(t, err)
-	_, err = env.ApplyTxs(nextEpoch, env.Transfer(admin, other, utils.ToVC(1)))
-	require.NoError(t, err)
-
-	require.Equal(t, int64(1), atomic.LoadInt64(&reflashLogCount),
-		"the SfcV2Patch8 reflash log must fire exactly once at the activation seal")
-
-	gotAfterSeal, err := env.CodeAt(context.TODO(), sfc.ContractAddress, nil)
-	require.NoError(t, err)
-	require.True(t, bytes.Equal(gotAfterSeal, patch8Bin),
-		"expected Patch8 SFC bytecode (%d bytes) after epoch seal but got %d bytes; "+
-			"the SfcV2Patch8 reflash in block_processor.go did not fire",
-		len(patch8Bin), len(gotAfterSeal))
-
-	postSealEs := env.store.GetEpochState()
-	require.True(t, postSealEs.Rules.Upgrades.SfcV2Patch8,
-		"stored epoch state SfcV2Patch8 must be true after the seal")
-}
-
-// newPreSfcV2Patch9TestEnv builds a testEnv on the testnet NetworkID (206) whose
-// stored epoch state has every prior flag sealed INCLUDING SfcV2Patch8, but
-// SfcV2Patch9 OFF — the live testnet fleet's state on the SfcV2Patch9 binary
-// upgrade. The hardcoded testnet rules carry SfcV2Patch9=true, so service.go
-// staging must surface it as a DirtyRule and the next seal must activate it
-// (reflash Cycle-164 two-reward-fix bytecode + testnet backfill).
-func newPreSfcV2Patch9TestEnv(firstEpoch idx.Epoch, validatorsNum idx.Validator) *testEnv {
-	rules := opera.VinuChainTestNetRules()
-	rules.Epochs.MaxEpochDuration = inter.Timestamp(maxEpochDuration)
-	rules.Blocks.MaxEmptyBlockSkipPeriod = 0
-	// Pre-Patch9 stored state: every prior flag already sealed (Patch8 stays true,
-	// so only Patch9 transitions at the seal). SfcV2 stays true so the Patch9
-	// reflash is meaningful.
-	rules.Upgrades.SfcV2Patch9 = false
-
-	return newRuntimeActivationTestEnv(firstEpoch, validatorsNum, rules)
-}
-
-// TestSfcV2Patch9StagesAndActivatesOnTestnet proves the SfcV2Patch9 end-to-end
-// path: with every prior flag (including Patch8) already sealed, the service.go
-// staging branch surfaces SfcV2Patch9 into DirtyRules, and the next epoch seal
-// fires the activation guard in block_processor.go — emitting the "Re-applying
-// SFC V2 bytecode upgrade (patch 9)" reflash log, installing the Cycle-164
-// two-reward-fix bytecode, and (NetworkID 206) running the reactivation-heal
-// backfill (a verified no-op with the empty pair list) — then flipping the
-// stored flag. Mirrors TestSfcV2Patch8StagesAndActivatesOnTestnet.
-func TestSfcV2Patch9StagesAndActivatesOnTestnet(t *testing.T) {
-	logger.SetTestMode(t)
-
-	var reflashLogCount int64
-	prevHandler := log.Root().GetHandler()
-	defer log.Root().SetHandler(prevHandler)
-	log.Root().SetHandler(log.FuncHandler(func(r *log.Record) error {
-		if r.Msg == "Re-applying SFC V2 bytecode upgrade (patch 9)" {
-			atomic.AddInt64(&reflashLogCount, 1)
-		}
-		return prevHandler.Log(r)
-	}))
-
-	env := newPreSfcV2Patch9TestEnv(2, 3)
-	defer env.Close()
-
-	// Staging in newService must have written DirtyRules with SfcV2Patch9 true,
-	// surfaced from the hardcoded testnet binary rules.
-	bs := env.store.GetBlockState()
-	require.NotNil(t, bs.DirtyRules,
-		"newService must stage DirtyRules from hardcoded testnet binary rules")
-	require.True(t, bs.DirtyRules.Upgrades.SfcV2Patch9,
-		"SfcV2Patch9 must be staged into DirtyRules at startup on testnet")
-
-	// Patch9 reflashes the Cycle-164 two-reward-fix bytecode. Confirm the live
-	// SFC holds the Patch9 bytecode only AFTER the seal, not before.
-	patch9Bin := sfc.GetPatch9ContractBin()
-	gotAtStart, err := env.CodeAt(context.TODO(), sfc.ContractAddress, nil)
-	require.NoError(t, err)
-	require.False(t, bytes.Equal(gotAtStart, patch9Bin),
-		"test precondition: SFC must not already hold Patch9 bytecode before the seal")
-
-	// Drive blocks across the epoch boundary so the sealer fires.
-	admin := idx.ValidatorID(1)
-	other := idx.ValidatorID(2)
-	_, err = env.ApplyTxs(nextEpoch, env.Transfer(admin, other, utils.ToVC(1)))
-	require.NoError(t, err)
-	_, err = env.ApplyTxs(nextEpoch, env.Transfer(admin, other, utils.ToVC(1)))
-	require.NoError(t, err)
-
-	require.Equal(t, int64(1), atomic.LoadInt64(&reflashLogCount),
-		"the SfcV2Patch9 reflash log must fire exactly once at the activation seal")
-
-	gotAfterSeal, err := env.CodeAt(context.TODO(), sfc.ContractAddress, nil)
-	require.NoError(t, err)
-	require.True(t, bytes.Equal(gotAfterSeal, patch9Bin),
-		"expected Patch9 SFC bytecode (%d bytes) after epoch seal but got %d bytes; "+
-			"the SfcV2Patch9 reflash in block_processor.go did not fire",
-		len(patch9Bin), len(gotAfterSeal))
-
-	postSealEs := env.store.GetEpochState()
-	require.True(t, postSealEs.Rules.Upgrades.SfcV2Patch9,
-		"stored epoch state SfcV2Patch9 must be true after the seal")
-}
-
-// newPreSfcV2Patch10TestEnv builds a testEnv on the testnet NetworkID (206)
-// whose stored epoch state has every prior flag sealed INCLUDING SfcV2Patch9,
-// but SfcV2Patch10 OFF — the live testnet fleet's state on the SfcV2Patch10
-// binary upgrade. The hardcoded testnet rules carry SfcV2Patch10=true, so
-// service.go staging must surface it as a DirtyRule and the next seal must
-// activate it (reflash the Cycle-165 lockup-preservation bytecode; no
-// backfill — deliberately, see the activation branch comment).
-func newPreSfcV2Patch10TestEnv(firstEpoch idx.Epoch, validatorsNum idx.Validator) *testEnv {
-	rules := opera.VinuChainTestNetRules()
-	rules.Epochs.MaxEpochDuration = inter.Timestamp(maxEpochDuration)
-	rules.Blocks.MaxEmptyBlockSkipPeriod = 0
-	// Pre-Patch10 stored state: every prior flag already sealed (Patch9 stays
-	// true, so only Patch10 transitions at the seal).
-	rules.Upgrades.SfcV2Patch10 = false
-
-	return newRuntimeActivationTestEnv(firstEpoch, validatorsNum, rules)
-}
-
-// TestSfcV2Patch10StagesAndActivatesOnTestnet proves the SfcV2Patch10
-// end-to-end path: with every prior flag (including Patch9) already sealed,
-// the service.go staging branch surfaces SfcV2Patch10 into DirtyRules, and
-// the next epoch seal fires the activation guard in block_processor.go —
-// emitting the "Re-applying SFC V2 bytecode upgrade (patch 10)" reflash log
-// exactly once, installing the Cycle-165 lockup-preservation bytecode — then
-// flipping the stored flag. Mirrors TestSfcV2Patch9StagesAndActivatesOnTestnet.
-func TestSfcV2Patch10StagesAndActivatesOnTestnet(t *testing.T) {
-	logger.SetTestMode(t)
-
-	var reflashLogCount int64
-	prevHandler := log.Root().GetHandler()
-	defer log.Root().SetHandler(prevHandler)
-	log.Root().SetHandler(log.FuncHandler(func(r *log.Record) error {
-		if r.Msg == "Re-applying SFC V2 bytecode upgrade (patch 10)" {
-			atomic.AddInt64(&reflashLogCount, 1)
-		}
-		return prevHandler.Log(r)
-	}))
-
-	env := newPreSfcV2Patch10TestEnv(2, 3)
-	defer env.Close()
-
-	// Staging in newService must have written DirtyRules with SfcV2Patch10
-	// true, surfaced from the hardcoded testnet binary rules.
-	bs := env.store.GetBlockState()
-	require.NotNil(t, bs.DirtyRules,
-		"newService must stage DirtyRules from hardcoded testnet binary rules")
-	require.True(t, bs.DirtyRules.Upgrades.SfcV2Patch10,
-		"SfcV2Patch10 must be staged into DirtyRules at startup on testnet")
-
-	// Patch10 reflashes the Cycle-165 lockup-preservation bytecode. Confirm
-	// the live SFC holds the Patch10 bytecode only AFTER the seal, not before.
-	patch10Bin := sfc.GetPatch10ContractBin()
-	gotAtStart, err := env.CodeAt(context.TODO(), sfc.ContractAddress, nil)
-	require.NoError(t, err)
-	require.False(t, bytes.Equal(gotAtStart, patch10Bin),
-		"test precondition: SFC must not already hold Patch10 bytecode before the seal")
-
-	// Drive blocks across the epoch boundary so the sealer fires.
-	admin := idx.ValidatorID(1)
-	other := idx.ValidatorID(2)
-	_, err = env.ApplyTxs(nextEpoch, env.Transfer(admin, other, utils.ToVC(1)))
-	require.NoError(t, err)
-	_, err = env.ApplyTxs(nextEpoch, env.Transfer(admin, other, utils.ToVC(1)))
-	require.NoError(t, err)
-
-	require.Equal(t, int64(1), atomic.LoadInt64(&reflashLogCount),
-		"the SfcV2Patch10 reflash log must fire exactly once at the activation seal")
-
-	gotAfterSeal, err := env.CodeAt(context.TODO(), sfc.ContractAddress, nil)
-	require.NoError(t, err)
-	require.True(t, bytes.Equal(gotAfterSeal, patch10Bin),
-		"expected Patch10 SFC bytecode (%d bytes) after epoch seal but got %d bytes; "+
-			"the SfcV2Patch10 reflash in block_processor.go did not fire",
-		len(patch10Bin), len(gotAfterSeal))
-
-	postSealEs := env.store.GetEpochState()
-	require.True(t, postSealEs.Rules.Upgrades.SfcV2Patch10,
-		"stored epoch state SfcV2Patch10 must be true after the seal")
+			require.Equal(t, int64(1), atomic.LoadInt64(&reflashLogCount), "the patch must be applied exactly once")
+			code, err = env.CodeAt(context.TODO(), sfc.ContractAddress, nil)
+			require.NoError(t, err)
+			require.True(t, bytes.Equal(code, patchBin), "the SFC must have the patch bytecode after the seal")
+			es := env.store.GetEpochState()
+			require.True(t, *tc.flag(&es.Rules.Upgrades), "the stored rules must have the patch on after the seal")
+		})
+	}
 }

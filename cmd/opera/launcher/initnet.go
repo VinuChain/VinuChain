@@ -22,7 +22,7 @@ import (
 	cli "gopkg.in/urfave/cli.v1"
 )
 
-// FakeNetFlag enables special testnet, where validators are automatically created
+// InitNetCommand creates a new network with its validator keys and genesis.
 var InitNetCommand = cli.Command{
 	Name:     "network",
 	Usage:    "network command [command options] [arguments...]",
@@ -67,7 +67,7 @@ func getValidatorsNum(ctx *cli.Context) (num idx.Validator, err error) {
 	return
 }
 
-// validatorKeyCreate creates a new validator key into the keystore defined by the CLI flags.
+// ValidatorCreate creates a new validator key in the keystore defined by the CLI flags.
 func ValidatorCreate(ctx *cli.Context, valId int) (*gpos.Validator, error) {
 	cfg := makeAllConfigs(ctx)
 	utils.SetNodeConfig(ctx, &cfg.Node)
@@ -83,7 +83,6 @@ func ValidatorCreate(ctx *cli.Context, valId int) (*gpos.Validator, error) {
 
 	fmt.Println("Account address: ", addr.String())
 
-	//
 	stack := makeConfigNode(ctx, &cfg.Node)
 	defer func() { _ = stack.Close() }()
 	coinbase, err := storeValidatorAccount(stack.AccountManager(), privateKeyECDSA, password)
@@ -91,8 +90,6 @@ func ValidatorCreate(ctx *cli.Context, valId int) (*gpos.Validator, error) {
 		return nil, fmt.Errorf("failed to lock account: %w", err)
 	}
 	fmt.Println("Unlocked validator account", "address", coinbase.Address.Hex())
-
-	//
 
 	valKeystore := valkeystore.NewDefaultFileRawKeystore(path.Join(getValKeystoreDir(cfg.Node), "validator"))
 	publicKey, err := storeValidatorKey(valKeystore, privateKeyECDSA, password)
@@ -162,7 +159,6 @@ func newVinuChainNetwork(ctx *cli.Context) error {
 
 		_ = ctx.GlobalSet(DataDirFlag.Name, fmt.Sprintf("%s%d", origDatadir, val.ID))
 		tmpCfg := makeAllConfigs(ctx)
-		//tmpCfg.Node.DataDir = fmt.Sprintf("%s%d", cfg.Node.DataDir, val.ID)
 
 		tmpCfg.Emitter.Validator = emitter.ValidatorConfig{
 			ID:     val.ID,

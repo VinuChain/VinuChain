@@ -272,9 +272,6 @@ func Launch(args []string) error {
 	return app.Run(args)
 }
 
-// opera is the main entry point into the system if no special subcommand is ran.
-// It creates a default node based on the command line arguments and runs it in
-// blocking mode, waiting for it to be shut down.
 // startupBanner is printed on node startup so operators can visually confirm
 // they are running the expected release after an upgrade.
 const startupBanner = `
@@ -294,6 +291,9 @@ func printStartupBanner() {
 		params.VersionMajor, params.VersionMinor, params.VersionPatch, params.VersionMeta)
 }
 
+// vinuChainMain is the main entry point into the system if no special subcommand is run.
+// It creates a default node based on the command line arguments and runs it in
+// blocking mode, waiting for it to be shut down.
 func vinuChainMain(ctx *cli.Context) error {
 	if args := ctx.Args(); len(args) > 0 {
 		return fmt.Errorf("invalid command: %q", args[0])

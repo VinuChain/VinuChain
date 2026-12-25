@@ -83,7 +83,7 @@ type PaybackCache struct {
 	// PaybackUsedMap contains last quota used
 	PaybackUsedMap map[common.Address]*big.Int
 
-	// StakesMap contains stakes and unstakes
+	// StakesMap holds the stakes recorded in each epoch.
 	StakesMap map[idx.Epoch]*EpochStakes
 
 	// ABI to get names of called methods
@@ -309,7 +309,7 @@ func (pc *PaybackCache) SnapshotUsedMap() map[common.Address]*big.Int {
 // the given epoch, keyed by stake address with the per-address sum as a decimal
 // string. Returns an empty map when the epoch holds no stakes. Intended for
 // verifying that a warmed cache reconstructs StakesMap[E-1]/StakesMap[E]
-// (the P1 consensus property) identically to a never-restarted node.
+// identically to a never-restarted node.
 func (pc *PaybackCache) SnapshotStakesByEpoch(epoch idx.Epoch) map[common.Address]string {
 	pc.mu.RLock()
 	defer pc.mu.RUnlock()
