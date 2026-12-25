@@ -1,8 +1,10 @@
 package sealmodule
 
 import (
+	"fmt"
 	"math/big"
 	"sort"
+	"time"
 
 	"github.com/Fantom-foundation/lachesis-base/inter/idx"
 	"github.com/Fantom-foundation/lachesis-base/inter/pos"
@@ -37,6 +39,12 @@ func (s *OperaEpochsSealer) EpochSealing() bool {
 	sealEpoch := s.bs.EpochGas >= s.es.Rules.Epochs.MaxEpochGas
 	sealEpoch = sealEpoch || (s.block.Time-s.es.EpochStart) >= s.es.Rules.Epochs.MaxEpochDuration
 	sealEpoch = sealEpoch || s.bs.AdvanceEpochs > 0
+	if sealEpoch || s.bs.EpochCheaters.Len() != 0 {
+		fmt.Printf("SEAL gas=%v time=%v advance=%d cheaters=%d\n", s.bs.EpochGas >= s.es.Rules.Epochs.MaxEpochGas,
+			(s.block.Time-s.es.EpochStart) >= s.es.Rules.Epochs.MaxEpochDuration, s.bs.AdvanceEpochs, s.bs.EpochCheaters.Len())
+		fmt.Printf("DETAIL block=%d epoch=%d epochGas=%d max=%d elapsed=%s maxDuration=%s\n", s.block.Idx, s.es.Epoch, s.bs.EpochGas, s.es.Rules.Epochs.MaxEpochGas,
+			time.Duration(s.block.Time-s.es.EpochStart), time.Duration(s.es.Rules.Epochs.MaxEpochDuration))
+	}
 	return sealEpoch || s.bs.EpochCheaters.Len() != 0
 }
 

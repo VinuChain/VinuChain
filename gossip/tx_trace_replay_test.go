@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"math/big"
 	"strings"
@@ -149,6 +150,7 @@ func newReplayEnv(t *testing.T) *replayEnv {
 		*contract.address = receipts[0].ContractAddress
 	}
 
+	fmt.Printf("SETUP epoch=%d block=%d\n", env.store.GetEpoch(), env.store.GetLatestBlockIndex())
 	// read the payback stakes from the first contract, so that fees are refunded
 	env.changeRules(func(rules *opera.Rules) { rules.Economy.QuotaCacheAddress = payback })
 	// and record an epoch before the first one, which lasted 1000 seconds
