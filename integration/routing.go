@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/Fantom-foundation/lachesis-base/kvdb"
@@ -13,15 +14,35 @@ type RoutingConfig struct {
 	Table map[string]multidb.Route
 }
 
-func MakeMultiProducer(rawProducers map[multidb.TypeName]kvdb.IterableDBProducer, scopedProducers map[multidb.TypeName]kvdb.FullDBProducer, cfg RoutingConfig) (kvdb.FullDBProducer, error) {
-	cachedProducers := make(map[multidb.TypeName]kvdb.FullDBProducer)
-	var flushID []byte
-	var err error
+// initialize opens the databases, and returns the flush marker that they share.
+func initialize(rawProducers map[multidb.TypeName]kvdb.IterableDBProducer, scopedProducers map[multidb.TypeName]kvdb.FullDBProducer) (flushID []byte, err error) {
 	for typ, producer := range scopedProducers {
 		flushID, err = producer.Initialize(rawProducers[typ].Names(), flushID)
 		if err != nil {
-			return nil, fmt.Errorf("failed to open existing databases: %v. Try to use 'db heal' to recover", err)
+			return nil, err
 		}
+	}
+	return flushID, nil
+}
+
+// ReadFlushID returns the flush marker of the databases, or nil if they have none.
+// It returns an error if a node wouldn't accept them, because they have different
+// markers or weren't closed cleanly.
+func ReadFlushID(chaindataDir string, cfg DBsCacheConfig) ([]byte, error) {
+	rawProducers, scopedProducers := SupportedDBs(chaindataDir, cfg)
+	flushID, err := initialize(rawProducers, scopedProducers)
+	for _, producer := range scopedProducers {
+		err = errors.Join(err, producer.Close())
+	}
+	return flushID, err
+}
+
+func MakeMultiProducer(rawProducers map[multidb.TypeName]kvdb.IterableDBProducer, scopedProducers map[multidb.TypeName]kvdb.FullDBProducer, cfg RoutingConfig) (kvdb.FullDBProducer, error) {
+	if _, err := initialize(rawProducers, scopedProducers); err != nil {
+		return nil, fmt.Errorf("failed to open existing databases: %v. Try to use 'db heal' to recover", err)
+	}
+	cachedProducers := make(map[multidb.TypeName]kvdb.FullDBProducer)
+	for typ, producer := range scopedProducers {
 		cachedProducers[typ] = cachedproducer.WrapAll(producer)
 	}
 

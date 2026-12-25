@@ -82,6 +82,11 @@ fi
 mkdir -p "$output"
 
 ts_utc=$(date -u +%Y%m%dT%H%M%SZ)
+if [[ -e "$datadir/chaindata/transform/plan.json" ]]; then
+  echo "'opera db transform' was interrupted. Run it again to finish first." >&2
+  exit 1
+fi
+
 ts_iso=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 if [[ -z "$base_name" ]]; then
   base_name="${network}-chaindata-${binary_version}-${ts_utc}-clean"
@@ -125,7 +130,7 @@ tarball="$output/${base_name}.tar.gz"
 } > "$info_path"
 
 # Tarball excludes: validator identity, in-process socket, shell history,
-# pre-migration backups. These are either per-operator (nodekey / keystore)
+# pre-migration backups, leftovers of db transform. These are either per-operator (nodekey / keystore)
 # or irrelevant (shell history, chaindata.bak.*).
 tar -C "$datadir" \
   --exclude='go-opera/nodekey' \
@@ -135,6 +140,8 @@ tar -C "$datadir" \
   --exclude='go-opera/static-nodes.json' \
   --exclude='go-opera/trusted-nodes.json' \
   --exclude='chaindata.bak.*' \
+  --exclude='chaindata/transform' \
+  --exclude='chaindata.lock' \
   --exclude='.bash_history' \
   --exclude='history' \
   -czf "$tarball" \

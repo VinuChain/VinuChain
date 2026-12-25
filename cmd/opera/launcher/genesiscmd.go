@@ -256,6 +256,9 @@ func exportGenesis(ctx *cli.Context) error {
 	}
 
 	cfg := makeAllConfigs(ctx)
+	if err := checkOldTransformDir(cfg.Node.DataDir); err != nil {
+		return err
+	}
 	tmpPath := path.Join(cfg.Node.DataDir, "tmp")
 	_ = os.RemoveAll(tmpPath)
 	defer func() { _ = os.RemoveAll(tmpPath) }()
