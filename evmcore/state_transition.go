@@ -174,9 +174,6 @@ func IntrinsicGas(data []byte, accessList types.AccessList, authList []types.Set
 }
 
 // NewStateTransition initialises and returns a new state transition object.
-//
-// The congestion guard in refundGas reads its floor from evm.Context.BaseFeeFloor;
-// contexts built for read-only simulations leave it nil, which disables the guard.
 func NewStateTransition(evm *vm.EVM, msg Message, gp *GasPool, availableQuota *big.Int) *StateTransition {
 	return &StateTransition{
 		gp:             gp,
@@ -456,13 +453,7 @@ func (st *StateTransition) refundGas(refundQuotient uint64) {
 
 	// When the network is congested (base fee above the chain-configured floor),
 	// suppress quota refunds so EIP-1559 fee escalation can deter spam.
-	//
-	// Simulation paths (eth_call, estimateGas, tracers) also populate BaseFeeFloor
-	// since they fetch headers via ToEvmHeader. The guard may fire during simulation,
-	// but those callers pass availableQuota = 0, so the refund branch is already a
-	// no-op and the guard's effect is not observable. If a future simulation passes
-	// a non-zero quota, it will hit this guard under congestion — that's the correct
-	// behavior, not a bug.
+	// Simulations pass a quota of 0, so this makes no difference to them.
 	baseFee, floor := st.evm.Context.BaseFee, st.evm.Context.BaseFeeFloor
 	if floor != nil && baseFee != nil && baseFee.Cmp(floor) > 0 {
 		st.state.AddBalance(st.msg.From(), remaining)
