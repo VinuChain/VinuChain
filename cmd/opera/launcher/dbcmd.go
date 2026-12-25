@@ -55,6 +55,8 @@ will compact all databases under datadir's chaindata.
 				Description: `
 opera db transform
 will migrate tables layout according to the configuration.
+Make a backup of the data directory first. It needs free space for a second copy
+of the databases.
 `,
 			},
 			{
