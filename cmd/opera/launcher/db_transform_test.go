@@ -7,6 +7,7 @@ import (
 	osexec "os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -26,6 +27,7 @@ type transformTest struct {
 	*testing.T
 	cfg       *config
 	chaindata string
+	original  []string // the folders before the transformation
 }
 
 var transformReqs = []string{"gossip/e", "gossip/b", "lachesis/c", "evm/M", "evm/s", "evm-logs/r", "gossip-5/h", "lachesis-5/r"}
@@ -58,7 +60,7 @@ func newTransformTest(t *testing.T, layout string, prepare func(dataDir string))
 	if prepare != nil {
 		prepare(cfg.Node.DataDir)
 	}
-	test := &transformTest{t, cfg, filepath.Join(cfg.Node.DataDir, "chaindata")}
+	test := &transformTest{T: t, cfg: cfg, chaindata: filepath.Join(cfg.Node.DataDir, "chaindata")}
 	integration.MakeDBDirs(test.chaindata)
 	test.withDBs(integration.Pbl1RoutingConfig(), func(req string, db kvdb.Store) {
 		for i := 0; i < 300; i++ {
@@ -71,6 +73,7 @@ func newTransformTest(t *testing.T, layout string, prepare func(dataDir string))
 		}
 	}
 	require.NoError(t, test.nodeAccepts(integration.Pbl1RoutingConfig()))
+	test.original = test.folders()
 	return test
 }
 
@@ -172,15 +175,15 @@ func atStep(t testing.TB, n int, after, onward bool, stop func() error) (count *
 func resetSteps() { renameDB, removeAll = os.Rename, os.RemoveAll }
 
 // requireFinishes checks a data directory after an interrupted 'db transform'. A
-// node either accepts it with one of the layouts, or asks to run the command again.
-// The next run must finish the work.
+// node either accepts it with the old or the new layout, or asks to run the command
+// again. The next run must finish the work.
 func (t *transformTest) requireFinishes() (refused bool) {
 	t.Helper()
 	if err := integration.CheckTransform(t.chaindata); err != nil {
 		refused = true
 		require.ErrorContains(t, err, "'opera db transform' was interrupted")
 		require.Equal(t, err, t.nodeAccepts(t.cfg.DBs.Routing))
-	} else if t.nodeAccepts(t.cfg.DBs.Routing) == nil {
+	} else if folders := t.folders(); slices.ContainsFunc(t.original, func(name string) bool { return !slices.Contains(folders, name) }) {
 		t.requireLayout(t.cfg.DBs.Routing)
 	} else {
 		t.requireLayout(integration.Pbl1RoutingConfig())
