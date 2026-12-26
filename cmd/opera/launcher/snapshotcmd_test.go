@@ -16,8 +16,12 @@ import (
 	"github.com/Fantom-foundation/go-opera/internal/reexec"
 )
 
-// prune-state removes its own temporary files, but no others.
+// prune-state removes its own temporary files, but no others. It also logs
+// that it is excluding the genesis state only when asked to keep it
+// (--prune.genesis=false); the true default must not log it. If the `!`
+// before ctx.BoolT at the call site were lost, both sides of this would flip.
 func TestPruneStateKeepsOtherFiles(t *testing.T) {
+	const excludingGenesis = "Excluding genesis state from pruning"
 	datadir := t.TempDir()
 	opera := func(args ...string) (string, error) {
 		cmd := osexec.Command(reexec.Self())
@@ -34,13 +38,15 @@ func TestPruneStateKeepsOtherFiles(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Dir(other), 0700))
 	require.NoError(t, os.WriteFile(other, nil, 0600))
 	for _, tt := range []struct {
-		args string
-		log  string
-		ok   bool
+		args         string
+		log          string
+		keepsGenesis bool
+		ok           bool
 	}{
-		{"snapshot prune-state 1 2", "too many arguments", false},
-		{"snapshot prune-state --prune.exact", "State pruning successful", true},
-		{"snapshot prune-state", "State pruning successful", true},
+		{"snapshot prune-state 1 2", "too many arguments", false, false},
+		{"snapshot prune-state --prune.exact", "State pruning successful", false, true},
+		{"snapshot prune-state --prune.genesis=false", "State pruning successful", true, true},
+		{"snapshot prune-state", "State pruning successful", false, true},
 	} {
 		// left by an interrupted prune
 		require.NoError(t, os.MkdirAll(filepath.Join(tmp, evmpruner.ExactSetName), 0700))
@@ -48,6 +54,11 @@ func TestPruneStateKeepsOtherFiles(t *testing.T) {
 		out, err := opera(strings.Fields(tt.args)...)
 		require.Equal(t, tt.ok, err == nil, out)
 		require.Contains(t, out, tt.log)
+		if tt.keepsGenesis {
+			require.Contains(t, out, excludingGenesis)
+		} else {
+			require.NotContains(t, out, excludingGenesis)
+		}
 		require.FileExists(t, other)
 		entries, err := os.ReadDir(tmp)
 		require.NoError(t, err)
@@ -58,39 +69,6 @@ func TestPruneStateKeepsOtherFiles(t *testing.T) {
 	out, err = opera("snapshot", "prune-state")
 	require.NoError(t, err, out)
 	require.NoDirExists(t, tmp)
-}
-
-// --prune.genesis logs that it is excluding the genesis state only when
-// asked to keep it (false); the true default must not log it. If the `!`
-// before ctx.BoolT at the call site were lost, both sides of this would flip.
-func TestPruneStateLogsGenesisKeepOnlyWhenAsked(t *testing.T) {
-	const excluding = "Excluding genesis state from pruning"
-	for _, tt := range []struct {
-		args     []string
-		logsKeep bool
-	}{
-		{[]string{"snapshot", "prune-state", "--prune.genesis=false"}, true},
-		{[]string{"snapshot", "prune-state"}, false},
-	} {
-		datadir := t.TempDir()
-		opera := func(args ...string) (string, error) {
-			cmd := osexec.Command(reexec.Self())
-			cmd.Args = append([]string{"opera-test", "--datadir", datadir, "--fakenet", "0/1"}, args...)
-			cmd.Stdin = strings.NewReader("exit\n")
-			out, err := cmd.CombinedOutput()
-			return string(out), err
-		}
-		out, err := opera("--port", "0", "--maxpeers", "0", "--nodiscover", "--nat", "none", "console")
-		require.NoError(t, err, out)
-
-		out, err = opera(tt.args...)
-		require.NoError(t, err, out)
-		if tt.logsKeep {
-			require.Contains(t, out, excluding)
-		} else {
-			require.NotContains(t, out, excluding)
-		}
-	}
 }
 
 // --prune.genesis=false must not silently keep pruning when the genesis
@@ -115,8 +93,10 @@ func TestGenesisKeepRootRequiresTheState(t *testing.T) {
 	require.Error(t, err, "the state isn't there to keep")
 }
 
-// os.Remove on a symbolic link just unlinks the link, even when its target
-// still holds files, so it must be skipped instead of silently losing them.
+// removeTmpDirIfEmptyAndReal must skip a symbolic link entirely, never call
+// os.Remove on one: that call would only unlink the link itself, leaving its
+// target and target's files exactly where they are, just unreachable by that
+// path, which is not what the function is for.
 func TestRemoveTmpDirIfEmptyAndRealSkipsSymlinks(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "target")
