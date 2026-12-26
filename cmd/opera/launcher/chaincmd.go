@@ -151,7 +151,10 @@ If the export is interrupted, it can leave a file that ends with .partial, which
 is then incomplete. A .partial file can also be left behind complete: either the
 export finished but couldn't be given its final name (the error names the
 .partial file in that case), or it already has its final name too, and the
-.partial copy is a harmless leftover from failing to remove it.
+.partial copy is a harmless leftover from failing to remove it. In that second
+case the .partial file is a hard link: a second name for the exact same
+content as the final file, not a separate copy. Deleting it is always safe,
+but editing it changes the export too, since they are the same file.
 `,
 			},
 		},
