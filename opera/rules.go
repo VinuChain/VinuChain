@@ -223,7 +223,7 @@ type Upgrades struct {
 	// its first SfcV2 activation.
 	//
 	// The bytecode comes from sfc.GetPatch4ContractBin(). The node refuses to
-	// start if it is invalid (see sfc.EnforcePatch4StartupCheck).
+	// start if it is invalid (see sfc.EnforcePatchStartupCheck).
 	SfcV2Patch4 bool
 	// ElemontPubkeyValidation rejects validators whose pubkey deviates from
 	// the canonical secp256k1 shape (1 type byte 0xc0 + 65 raw bytes) at
@@ -252,7 +252,7 @@ type Upgrades struct {
 	// on its first SfcV2 activation.
 	//
 	// The bytecode comes from sfc.GetPatch5ContractBin(). The node refuses to
-	// start if it is invalid (see sfc.EnforcePatch5StartupCheck).
+	// start if it is invalid (see sfc.EnforcePatchStartupCheck).
 	SfcV2Patch5 bool
 	// SfcV2Patch6 re-flashes the SFC V2 bytecode a sixth time to install the
 	// Cycle-162 bytecode sourced from VinuChain/vinuchain-lists. Cycle-162
