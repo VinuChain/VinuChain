@@ -17,12 +17,6 @@ func init() {
 	if testing.Testing() {
 		return
 	}
-	sfc.EnforcePatch4StartupCheck()
-	sfc.EnforcePatch5StartupCheck()
-	sfc.EnforcePatch6StartupCheck()
-	sfc.EnforcePatch7StartupCheck()
-	sfc.EnforcePatch8StartupCheck()
-	sfc.EnforcePatch9StartupCheck()
-	sfc.EnforcePatch10StartupCheck()
+	sfc.EnforcePatchStartupCheck()
 	opera.EnforcePaybackV2StartupCheck()
 }
