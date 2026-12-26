@@ -64,6 +64,10 @@ type testEnv struct {
 	*Service
 	signer  valkeystore.SignerI
 	pubkeys []validatorpk.PubKey
+
+	// blockBusyTimeout bounds how long EmitUntil waits for the busy flag to
+	// clear. Zero means the default of 30s.
+	blockBusyTimeout time.Duration
 }
 
 func panics(name string) func(error) {
@@ -292,6 +296,10 @@ func (env *testEnv) ApplyMPs(spent time.Duration, mps ...inter.MisbehaviourProof
 
 func (env *testEnv) EmitUntil(stop func() bool) error {
 	t := time.Now()
+	busyTimeout := env.blockBusyTimeout
+	if busyTimeout == 0 {
+		busyTimeout = 30 * time.Second
+	}
 
 	for !stop() {
 		for _, em := range env.emitters {
@@ -304,8 +312,8 @@ func (env *testEnv) EmitUntil(stop func() bool) error {
 		// The busy flag is cleared shortly after the block ends. No event is
 		// emitted until then, so the clock must not run on.
 		for atomic.LoadUint32(&env.blockBusyFlag) != 0 {
-			if time.Since(t) > 30*time.Second {
-				return fmt.Errorf("block stayed busy for more than 30s")
+			if time.Since(t) > busyTimeout {
+				return fmt.Errorf("block stayed busy for more than %s", busyTimeout)
 			}
 			runtime.Gosched()
 		}
