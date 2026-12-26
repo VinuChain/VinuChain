@@ -8,11 +8,11 @@ import (
 )
 
 // Store is the chain data that PaybackCache reads. It is an interface because
-// importing gossip here would be an import cycle. gossip.PaybackStore implements it.
+// importing gossip here would be an import cycle. gossip.Store implements it.
 type Store interface {
-	GetLatestBlockIndex() uint64
+	GetLatestBlockIndex() idx.Block
 	GetHistoryEpochState(i idx.Epoch) *iblockproc.EpochState
 	GetRules() opera.Rules
-	GetCurrentEpoch() idx.Epoch
+	GetEpoch() idx.Epoch
 	GetBlock(i idx.Block) *inter.Block
 }

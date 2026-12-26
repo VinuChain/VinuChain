@@ -112,8 +112,7 @@ func TestWarmUpPaybackCacheConvergesWithNeverRestartedNode(t *testing.T) {
 	}
 
 	// Simulate a restart in the middle of the epoch.
-	freshStore := NewPaybackStore(env.store)
-	fresh, err := payback.NewPaybackCache(freshStore, env.store.GetRules().Economy.QuotaCacheMaxAddresses)
+	fresh, err := payback.NewPaybackCache(env.store, env.store.GetRules().Economy.QuotaCacheMaxAddresses)
 	require.NoError(t, err)
 	env.paybackCache = fresh
 
@@ -171,8 +170,7 @@ func TestWarmUpReconstructsStakesMapForPreviousEpochEndToEnd(t *testing.T) {
 	require.NotEmpty(t, warmCur, "never-restarted cache must hold StakesMap[E]")
 
 	// Simulate a restart in the middle of epoch E.
-	freshStore := NewPaybackStore(env.store)
-	fresh, err := payback.NewPaybackCache(freshStore, env.store.GetRules().Economy.QuotaCacheMaxAddresses)
+	fresh, err := payback.NewPaybackCache(env.store, env.store.GetRules().Economy.QuotaCacheMaxAddresses)
 	require.NoError(t, err)
 	env.paybackCache = fresh
 	require.Empty(t, fresh.SnapshotStakesByEpoch(prevEpoch),

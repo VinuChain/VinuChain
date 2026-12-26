@@ -910,7 +910,7 @@ func (pc *PaybackCache) getEpochLocked() idx.Epoch {
 	if pc.blkCtx != nil {
 		return pc.blkCtx.epoch
 	}
-	return pc.store.GetCurrentEpoch()
+	return pc.store.GetEpoch()
 }
 
 // getBlockTimeLocked returns the block time from block context if available.
@@ -919,7 +919,7 @@ func (pc *PaybackCache) getBlockTimeLocked() time.Time {
 	if pc.blkCtx != nil {
 		return pc.blkCtx.blockTime
 	}
-	block := pc.store.GetBlock(idx.Block(pc.store.GetLatestBlockIndex()))
+	block := pc.store.GetBlock(pc.store.GetLatestBlockIndex())
 	if block == nil {
 		return time.Time{}
 	}
