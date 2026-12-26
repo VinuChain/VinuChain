@@ -250,8 +250,8 @@ func TestRuntimeActivationIdempotentAcrossRestart(t *testing.T) {
 }
 
 // TestSfcV2PatchesActivateOnTestnet turns off one patch in the stored testnet
-// rules and leaves every other upgrade on. Startup must stage that patch, and
-// the next epoch seal must install its SFC bytecode.
+// rules (for patch 10, also patch 9) and leaves every other upgrade on. Startup
+// must stage that patch, and the next epoch seal must install its SFC bytecode.
 func TestSfcV2PatchesActivateOnTestnet(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -270,17 +270,28 @@ func TestSfcV2PatchesActivateOnTestnet(t *testing.T) {
 
 			rules := opera.VinuChainTestNetRules()
 			*tc.flag(&rules.Upgrades) = false
+			if tc.name == "patch 10" {
+				// A new network starts with the patch 10 bytecode. Turn off patch 9 too:
+				// the seal installs 9 before 10, so only patch 10 can bring it back.
+				rules.Upgrades.SfcV2Patch9 = false
+
+				patch9Swaps := countLogs(t, "Re-applying SFC V2 bytecode upgrade (patch 9)")
+				t.Cleanup(func() {
+					require.Equal(t, int64(1), patch9Swaps.Load(), "patch 9 must run before patch 10")
+				})
+			}
 			env := newTestEnvWithRules(2, 3, rules)
 			defer env.Close()
 
 			bs := env.store.GetBlockState()
 			require.NotNil(t, bs.DirtyRules, "startup must stage the missing upgrade")
 			require.True(t, *tc.flag(&bs.DirtyRules.Upgrades), "startup must stage the patch")
+			if tc.name == "patch 10" {
+				require.True(t, bs.DirtyRules.Upgrades.SfcV2Patch9, "startup must stage patch 9 too")
+			}
 
 			patchBin := tc.bin()
-			code, err := env.CodeAt(context.TODO(), sfc.ContractAddress, nil)
-			require.NoError(t, err)
-			require.False(t, bytes.Equal(code, patchBin), "the SFC must not have the patch bytecode before the seal")
+			requireSfcCode(t, env, sfc.GetLatestContractBin())
 
 			sealTestEpoch(t, env)
 

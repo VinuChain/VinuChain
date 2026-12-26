@@ -80,8 +80,8 @@ func FakeGenesisStoreWithRulesAndStart(num idx.Validator, balance, stake *big.In
 	builder.SetCode(driver.ContractAddress, driver.GetContractBin())
 	// pre deploy NodeDriverAuth
 	builder.SetCode(driverauth.ContractAddress, driverauth.GetContractBin())
-	// pre deploy SFC V1 bytecode for genesis initialization (initializeAll uses V1 ABI).
-	// If SfcV2 is active, the bytecode is upgraded to V2 after ExecuteGenesisTxs.
+	// pre deploy the V1 SFC, because the latest one can't run the genesis epoch seal.
+	// If SfcV2 is on, ExecuteGenesisTxs then installs the latest one.
 	builder.SetCode(sfc.ContractAddress, sfc.GetGenesisContractBin())
 	// set non-zero code for pre-compiled contracts
 	builder.SetCode(evmwriter.ContractAddress, []byte{0})
@@ -133,12 +133,6 @@ func FakeGenesisStoreWithRulesAndStart(num idx.Validator, balance, stake *big.In
 	err := builder.ExecuteGenesisTxs(blockProc, genesisTxs)
 	if err != nil {
 		panic(err)
-	}
-
-	// Upgrade SFC bytecode to V2 after genesis initialization if SfcV2 is active.
-	// The block_processor.go false→true transition won't fire when SfcV2=true at genesis.
-	if rules.Upgrades.SfcV2 {
-		builder.GetStateDB().SetCode(sfc.ContractAddress, sfc.GetContractBin())
 	}
 
 	return builder.Build(genesis.Header{
@@ -228,8 +222,8 @@ func VinuChainTestGenesisStoreWithRulesAndStart(balance, stake *big.Int, rules o
 	builder.SetCode(driver.ContractAddress, driver.GetContractBin())
 	// pre deploy NodeDriverAuth
 	builder.SetCode(driverauth.ContractAddress, driverauth.GetContractBin())
-	// pre deploy SFC V1 bytecode for genesis initialization (initializeAll uses V1 ABI).
-	// If SfcV2 is active, the bytecode is upgraded to V2 after ExecuteGenesisTxs.
+	// pre deploy the V1 SFC, because the latest one can't run the genesis epoch seal.
+	// If SfcV2 is on, ExecuteGenesisTxs then installs the latest one.
 	builder.SetCode(sfc.ContractAddress, sfc.GetGenesisContractBin())
 	// set non-zero code for pre-compiled contracts
 	builder.SetCode(evmwriter.ContractAddress, []byte{0})
@@ -281,12 +275,6 @@ func VinuChainTestGenesisStoreWithRulesAndStart(balance, stake *big.Int, rules o
 	err := builder.ExecuteGenesisTxs(blockProc, genesisTxs)
 	if err != nil {
 		panic(err)
-	}
-
-	// Upgrade SFC bytecode to V2 after genesis initialization if SfcV2 is active.
-	// The block_processor.go false→true transition won't fire when SfcV2=true at genesis.
-	if rules.Upgrades.SfcV2 {
-		builder.GetStateDB().SetCode(sfc.ContractAddress, sfc.GetContractBin())
 	}
 
 	return builder.Build(genesis.Header{
