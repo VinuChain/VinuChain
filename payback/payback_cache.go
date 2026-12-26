@@ -47,18 +47,6 @@ var (
 	unstakeForSelector = methodSelector("unstakeFor(address,uint256)")
 )
 
-type TxInfo struct {
-	Tx      *types.Transaction
-	Receipt *types.Receipt
-	Type    TxType
-}
-
-type BlockInfo struct {
-	BlockNumber   uint64
-	Txs           []TxInfo
-	BaseFeePerGas *big.Int
-}
-
 type StakeInfo struct {
 	Amount    *big.Int
 	Timestamp time.Time
@@ -95,7 +83,7 @@ type PaybackCache struct {
 	// PaybackUsedMap contains last quota used
 	PaybackUsedMap map[common.Address]*big.Int
 
-	// StakesMap contains stakes and unstakes
+	// StakesMap holds the stakes recorded in each epoch.
 	StakesMap map[idx.Epoch]*EpochStakes
 
 	// ABI to get names of called methods
@@ -160,9 +148,8 @@ func (pc *PaybackCache) AddTransaction(tx *types.Transaction, receipt *types.Rec
 		return nil
 	}
 
-	// tx.From() relies on go-vinu's fork which caches the sender
-	// recovered during signature verification. For internal txs the
-	// sender is set explicitly by internaltx package.
+	// tx.From() returns the sender that types.Sender cached (go-vinu). Internal txs have
+	// no cached sender, so they are skipped here.
 	sender := tx.From()
 	if sender == (common.Address{}) {
 		return nil
@@ -321,7 +308,7 @@ func (pc *PaybackCache) SnapshotUsedMap() map[common.Address]*big.Int {
 // the given epoch, keyed by stake address with the per-address sum as a decimal
 // string. Returns an empty map when the epoch holds no stakes. Intended for
 // verifying that a warmed cache reconstructs StakesMap[E-1]/StakesMap[E]
-// (the P1 consensus property) identically to a never-restarted node.
+// identically to a never-restarted node.
 func (pc *PaybackCache) SnapshotStakesByEpoch(epoch idx.Epoch) map[common.Address]string {
 	pc.mu.RLock()
 	defer pc.mu.RUnlock()
@@ -896,9 +883,8 @@ func (pc *PaybackCache) getSumStakeByAddressSplitLocked(address common.Address, 
 	return current, prev
 }
 
-// cleanupOldEpochsLocked removes epoch data older than 2 epochs and resets the
-// cleanupOldEpochsLocked prunes stale epoch data from StakesMap and resets
-// PaybackUsedMap. Quotas are per-epoch, so used amounts must be zeroed when
+// cleanupOldEpochsLocked prunes epochs before currentEpoch-2 from StakesMap and
+// resets PaybackUsedMap. Quotas are per-epoch, so used amounts must be zeroed when
 // the epoch advances. Called from PrepareForBlock before inBlockProcessing
 // is set, ensuring cleanup happens exactly once per epoch transition.
 // Caller must hold pc.mu write lock.

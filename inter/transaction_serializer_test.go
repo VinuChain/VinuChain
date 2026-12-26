@@ -33,8 +33,8 @@ func unmarshalTxCSER(t *testing.T, raw []byte) (*types.Transaction, error) {
 	return tx, err
 }
 
-// TestTransactionUnmarshalCSER_RoundTrip verifies round-trip serialization for
-// all three supported transaction types and contract creation.
+// TestTransactionUnmarshalCSER_RoundTrip checks that every supported transaction type
+// and a contract creation are the same after encoding and decoding.
 func TestTransactionUnmarshalCSER_RoundTrip(t *testing.T) {
 	t.Run("legacy", func(t *testing.T) {
 		tx := types.NewTx(&types.LegacyTx{
@@ -163,19 +163,28 @@ func TestTransactionUnmarshalCSER_RoundTrip(t *testing.T) {
 	})
 }
 
-// TestTransactionUnmarshalCSER_AccessListCap verifies that the access list
-// allocation cap rejects oversized lists, preventing OOM from crafted messages.
-// The cap must be ProtocolMaxMsgSize/accessListEntrySize so that allocating
-// the struct array never exceeds the protocol message size limit.
+// TestTransactionUnmarshalCSER_AccessListCap checks that the decoder returns
+// ErrTooLargeAlloc when the access list length is one over the cap.
 func TestTransactionUnmarshalCSER_AccessListCap(t *testing.T) {
-	// Cap constant sanity: allocation from max allowed accessListLen must not
-	// exceed the protocol message size. Each AccessTuple occupies
-	// accessListEntrySize bytes (Address + slice header).
-	maxAllowed := ProtocolMaxMsgSize / accessListEntrySize
-	maxAllocBytes := maxAllowed * accessListEntrySize
-	require.LessOrEqualf(t, maxAllocBytes, ProtocolMaxMsgSize,
-		"access list struct alloc (%d bytes) must not exceed protocol message cap (%d bytes)",
-		maxAllocBytes, ProtocolMaxMsgSize)
+	raw, err := cser.MarshalBinaryAdapter(func(w *cser.Writer) error {
+		w.BitsW.Write(6, 0) // not a legacy tx
+		w.U8(types.AccessListTxType)
+		w.U64(0)                       // nonce
+		w.U64(21000)                   // gas limit
+		w.BigInt(big.NewInt(1))        // gas price
+		w.BigInt(big.NewInt(0))        // amount
+		w.Bool(false)                  // no recipient
+		w.SliceBytes(nil)              // data
+		w.BigInt(big.NewInt(1))        // v
+		w.FixedBytes(make([]byte, 64)) // r and s
+		w.BigInt(big.NewInt(207))      // chain ID
+		w.U32(ProtocolMaxMsgSize/accessListEntrySize + 1)
+		return nil
+	})
+	require.NoError(t, err)
+
+	_, err = unmarshalTxCSER(t, raw)
+	require.ErrorIs(t, err, cser.ErrTooLargeAlloc)
 }
 
 // TestTransactionUnmarshalCSER_UnknownType verifies that an unknown tx type

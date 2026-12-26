@@ -272,9 +272,6 @@ func Launch(args []string) error {
 	return app.Run(args)
 }
 
-// opera is the main entry point into the system if no special subcommand is ran.
-// It creates a default node based on the command line arguments and runs it in
-// blocking mode, waiting for it to be shut down.
 // startupBanner is printed on node startup so operators can visually confirm
 // they are running the expected release after an upgrade.
 const startupBanner = `
@@ -290,10 +287,12 @@ const startupBanner = `
 
 func printStartupBanner() {
 	fmt.Fprint(os.Stderr, startupBanner)
-	fmt.Fprintf(os.Stderr, "  Version: %d.%d.%d-%s\n\n",
-		params.VersionMajor, params.VersionMinor, params.VersionPatch, params.VersionMeta)
+	fmt.Fprintf(os.Stderr, "  Version: %s\n\n", params.VersionWithMeta())
 }
 
+// vinuChainMain is the main entry point into the system if no special subcommand is run.
+// It creates a default node based on the command line arguments and runs it in
+// blocking mode, waiting for it to be shut down.
 func vinuChainMain(ctx *cli.Context) error {
 	if args := ctx.Args(); len(args) > 0 {
 		return fmt.Errorf("invalid command: %q", args[0])
@@ -317,7 +316,17 @@ func vinuChainMain(ctx *cli.Context) error {
 	return nil
 }
 
+// makeNode creates a node and then closes genesisStore, if there is one.
 func makeNode(ctx *cli.Context, cfg *config, genesisStore *genesisstore.Store) (*node.Node, *gossip.Service, func()) {
+	if genesisStore != nil {
+		defer func() { _ = genesisStore.Close() }()
+	}
+	return makeNodeFromGenesis(ctx, cfg, genesisStore)
+}
+
+// makeNodeFromGenesis is like makeNode, but leaves genesisStore open, so the
+// caller can create several nodes from it.
+func makeNodeFromGenesis(ctx *cli.Context, cfg *config, genesisStore *genesisstore.Store) (*node.Node, *gossip.Service, func()) {
 	// This is the first point at which the data directory is settled and about
 	// to be opened, so it is where its provenance is worth reporting.
 	LogDefaultDataDirNote(cfg.Node.DataDir)
@@ -333,9 +342,6 @@ func makeNode(ctx *cli.Context, cfg *config, genesisStore *genesisstore.Store) (
 	}
 
 	engine, dagIndex, gdb, cdb, blockProc, closeDBs := integration.MakeEngine(path.Join(cfg.Node.DataDir, "chaindata"), g, cfg.AppConfigs())
-	if genesisStore != nil {
-		_ = genesisStore.Close()
-	}
 	// Refuse a datadir of a known public network that has not genuinely
 	// crossed this binary's hardcoded upgrade activation seals — it would
 	// re-stage them at a wrong local seal and fork. Keyed on the persisted
@@ -372,7 +378,7 @@ func makeNode(ctx *cli.Context, cfg *config, genesisStore *genesisstore.Store) (
 	valPubkey := cfg.Emitter.Validator.PubKey
 	if key := getFakeValidatorKey(ctx); key != nil && cfg.Emitter.Validator.ID != 0 {
 		addFakeValidatorKey(ctx, key, valPubkey, valKeystore)
-		coinbase := integration.SetAccountKey(stack.AccountManager(), key, "fakepassword")
+		coinbase := integration.SetAccountKey(stack.AccountManager(), key, fakePassword)
 		log.Info("Unlocked fake validator account", "address", coinbase.Address.Hex())
 	}
 
@@ -386,11 +392,13 @@ func makeNode(ctx *cli.Context, cfg *config, genesisStore *genesisstore.Store) (
 	signer := valkeystore.NewSigner(valKeystore)
 
 	// Create and register a gossip network service.
+	var txPool *evmcore.TxPool
 	newTxPool := func(reader evmcore.StateReader) gossip.TxPool {
 		if cfg.TxPool.Journal != "" {
 			cfg.TxPool.Journal = stack.ResolvePath(cfg.TxPool.Journal)
 		}
-		return evmcore.NewTxPool(cfg.TxPool, reader.Config(), reader)
+		txPool = evmcore.NewTxPool(cfg.TxPool, reader.Config(), reader)
+		return txPool
 	}
 	haltCheck := func(oldEpoch, newEpoch idx.Epoch, age time.Time) bool {
 		stop := ctx.GlobalIsSet(ExitWhenAgeFlag.Name) && ctx.GlobalDuration(ExitWhenAgeFlag.Name) >= time.Since(age)
@@ -425,6 +433,8 @@ func makeNode(ctx *cli.Context, cfg *config, genesisStore *genesisstore.Store) (
 			valKeystore.Lock(valPubkey)
 		}
 		_ = stack.Close()
+		// the pool reads from the databases, even if the node was never started
+		txPool.Stop()
 		gdb.Close()
 		_ = cdb.Close()
 		if closeDBs != nil {

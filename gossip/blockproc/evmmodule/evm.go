@@ -75,17 +75,8 @@ type OperaEVMProcessor struct {
 	paybackCache *payback.PaybackCache
 }
 
-// SetRules refreshes the processor's consensus-rules view mid-block. Called
-// from block_processor.go::sealEpochIfNeeded right after an activation branch
-// that mutates bp.es.Rules (currently only the PaybackV2 QuotaCacheAddress
-// swap). Without this, the next Execute() in the same block would call
-// PaybackCache.PrepareForBlock + EvmWriter.SetPaybackProxyAddr with the
-// stale pre-seal address, leaving a one-block window where receipts encode
-// FeeRefund against the OLD contract and stakeFor txs targeting the NEW
-// contract are not recorded in StakesMap.
-//
-// Clears cachedBaseFee so the next evmBlockWith re-evaluates against the
-// fresh rules (London + MinGasPrice live on Rules).
+// SetRules implements blockproc.EVMProcessor. It clears cachedBaseFee, so that
+// the next EVM block header is built with the new rules.
 func (p *OperaEVMProcessor) SetRules(net opera.Rules) {
 	p.net = net
 	p.cachedBaseFee = nil
@@ -144,12 +135,8 @@ func (p *OperaEVMProcessor) Execute(txs types.Transactions) types.Receipts {
 		pc.SetElemont(p.net.Upgrades.Elemont)
 	}
 
-	// Traces record the transaction index statedb reports, which restarts at 0 in
-	// every Execute() batch, and unlike the logs, receipts and skipped indices
-	// below nothing shifted them afterwards. A block whose transactions arrive in
-	// separate batches therefore reported every one of them at position 0, which
-	// is what testnet `trace_block` returns today. Tell the tracer the offset so
-	// the positions are right when they are written rather than patched later.
+	// statedb's transaction index restarts at 0 in every Execute batch, so give
+	// the tracer this batch's offset within the block.
 	if traceLogger, ok := p.vmConfig.Tracer.(*txtrace.TraceStructLogger); ok {
 		traceLogger.SetTxIndexOffset(txsOffset)
 	}
@@ -162,9 +149,7 @@ func (p *OperaEVMProcessor) Execute(txs types.Transactions) types.Receipts {
 		p.onNewLog(l)
 	}, p.paybackCache)
 	if err != nil {
-		// log.Crit exits without flush — acceptable here because an EVM
-		// internal error (distinct from a reverted tx) signals a consensus-
-		// breaking fault; the node must halt to avoid a chain split.
+		// This is not a reverted tx: the node must stop to avoid a chain split.
 		log.Crit("EVM internal error", "err", err)
 	}
 
@@ -200,9 +185,7 @@ func (p *OperaEVMProcessor) Finalize() (evmBlock *evmcore.EvmBlock, skippedTxs [
 	// Get state root
 	newStateHash, err := p.statedb.Commit(true)
 	if err != nil {
-		// log.Crit exits without flush — acceptable here because a failed
-		// state commit means the trie is inconsistent; persisting partial
-		// state would corrupt the database.
+		// Reading or updating the state failed, so storing the result would corrupt the database.
 		log.Crit("Failed to commit state", "err", err)
 	}
 	evmBlock.Root = newStateHash

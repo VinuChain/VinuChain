@@ -7,60 +7,44 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestPeerRateLimiter_AllowCountsEachCall verifies that Allow increments the
-// counter on every call, so a rate-limited peer is always tracked regardless
-// of call order relative to other subsystems (e.g. semaphore acquire). If
-// the rate limiter were called only after a semaphore acquire that fails, the
-// counter would not be incremented for dropped messages — weakening the
-// disconnect-on-abuse guarantee under load.
 func TestPeerRateLimiter_AllowCountsEachCall(t *testing.T) {
 	r := newPeerRateLimiter()
 
-	// Fill the bucket to the limit.
-	for i := 0; i < peerRateLimitMaxMsgs; i++ {
+	for i := range peerRateLimitMaxMsgs {
 		require.True(t, r.Allow("peer1"), "expected Allow to return true for message %d", i+1)
 	}
-
-	// The very next call must be rejected — counter must have been incremented
-	// for every prior call.
 	require.False(t, r.Allow("peer1"), "expected Allow to return false after exceeding rate limit")
 }
 
-// TestPeerRateLimiter_WindowReset verifies that a new window resets the counter.
 func TestPeerRateLimiter_WindowReset(t *testing.T) {
 	r := newPeerRateLimiter()
 
-	// Exhaust the window.
-	for i := 0; i < peerRateLimitMaxMsgs; i++ {
+	for range peerRateLimitMaxMsgs {
 		r.Allow("peer1")
 	}
 	require.False(t, r.Allow("peer1"))
 
-	// Manually advance the clock by resetting the bucket's window start.
+	// Move the start of the window back, as if the window has ended.
 	r.mu.Lock()
 	r.buckets["peer1"].windowStart = r.buckets["peer1"].windowStart.Add(-peerRateLimitWindow)
 	r.mu.Unlock()
 
-	// After window expiry, Allow should reset and accept again.
 	require.True(t, r.Allow("peer1"), "expected Allow to return true after window reset")
 }
 
 func TestPeerEventQuota_AcquireRelease(t *testing.T) {
 	q := newPeerEventQuota()
 
-	// Can acquire up to maxPerPeer items.
 	ok := q.Acquire("peer1", defaultMaxEventsPerPeer)
 	require.True(t, ok)
 
-	// One more would exceed the quota.
 	ok = q.Acquire("peer1", 1)
 	require.False(t, ok)
 
-	// Different peer has independent quota.
+	// Another peer has its own quota.
 	ok = q.Acquire("peer2", defaultMaxEventsPerPeer)
 	require.True(t, ok)
 
-	// Release all for peer1; subsequent acquire succeeds again.
 	q.Release("peer1", defaultMaxEventsPerPeer)
 	ok = q.Acquire("peer1", 1)
 	require.True(t, ok)
@@ -71,18 +55,14 @@ func TestPeerEventQuota_AcquireRelease(t *testing.T) {
 func TestPeerStreamQuota_AcquireRelease(t *testing.T) {
 	q := newPeerStreamQuota()
 
-	// Can acquire up to maxPerPeer stream items.
 	ok := q.Acquire("peer1", defaultMaxStreamsPerPeer)
 	require.True(t, ok)
 
-	// One more would exceed the quota.
 	ok = q.Acquire("peer1", 1)
 	require.False(t, ok)
 
-	// Release all; quota is returned to zero so pending entry is deleted.
+	// A full release also deletes the peer's entry.
 	q.Release("peer1", defaultMaxStreamsPerPeer)
-
-	// After a full release the quota slot is gone.
 	q.mu.Lock()
 	_, exists := q.pending["peer1"]
 	q.mu.Unlock()
@@ -94,37 +74,28 @@ func TestPeerEventQuota_RemovePeer(t *testing.T) {
 	q.Acquire("peer1", 5)
 	q.RemovePeer("peer1")
 
-	// Quota fully freed; new acquire succeeds.
 	ok := q.Acquire("peer1", defaultMaxEventsPerPeer)
 	require.True(t, ok)
 	q.Release("peer1", defaultMaxEventsPerPeer)
 }
 
-// TestPeerStreamQuota_BlocksWhenFull verifies that peerStreamQuota properly
-// blocks BV/BR/EP stream items when the quota is exhausted.
-// (BVs/BRs/EPs hold the quota until their processor done() callback fires.)
 func TestPeerStreamQuota_BlocksWhenFull(t *testing.T) {
 	q := newPeerStreamQuota()
 	const peer = "peer1"
 	const n = defaultMaxStreamsPerPeer / 2
 
-	// First chunk acquired and held (simulating BVs processor holding quota).
 	ok := q.Acquire(peer, n)
 	require.True(t, ok)
 
-	// Second chunk would not exceed quota.
 	ok = q.Acquire(peer, n)
 	require.True(t, ok)
 
-	// Third chunk exceeds quota — must be rejected.
 	ok = q.Acquire(peer, 1)
 	require.False(t, ok)
 
-	// Release simulates BV processor done() callback.
 	q.Release(peer, n)
 	q.Release(peer, n)
 
-	// Now quota is free again.
 	ok = q.Acquire(peer, defaultMaxStreamsPerPeer)
 	require.True(t, ok)
 	q.Release(peer, defaultMaxStreamsPerPeer)
@@ -160,26 +131,21 @@ func TestPeerStreamQuota_FitsFullStreamChunk(t *testing.T) {
 		"stream quota must accept a single full BV/BR/EP chunk")
 }
 
-// TestPeerEventQuota_ConcurrentSafety verifies no data race under concurrent
-// Acquire/Release from multiple goroutines.
 func TestPeerEventQuota_ConcurrentSafety(t *testing.T) {
 	q := newPeerEventQuota()
 	const goroutines = 50
 	const batchSize = 1
 
 	var wg sync.WaitGroup
-	for i := 0; i < goroutines; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range goroutines {
+		wg.Go(func() {
 			if q.Acquire("peer", batchSize) {
 				q.Release("peer", batchSize)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 
-	// All goroutines complete; quota must be non-negative.
 	q.mu.Lock()
 	pending := q.pending["peer"]
 	q.mu.Unlock()

@@ -8,7 +8,6 @@ require (
 	github.com/davecgh/go-spew v1.1.1
 	github.com/deckarep/golang-set v1.7.1
 	github.com/ethereum/go-ethereum v1.17.0
-	github.com/getsentry/raven-go v0.2.0
 	github.com/golang/mock v1.6.0
 	github.com/hashicorp/golang-lru v0.5.5-0.20210104140557-80c98217689d
 	github.com/holiman/bloomfilter/v2 v2.0.3
@@ -26,7 +25,6 @@ require (
 	github.com/uber/jaeger-lib v2.2.0+incompatible
 	golang.org/x/crypto v0.60.0
 	golang.org/x/sys v0.50.0
-	golang.org/x/text v0.44.0
 	gopkg.in/urfave/cli.v1 v1.20.0
 )
 
@@ -39,7 +37,6 @@ require (
 	github.com/btcsuite/btcd/btcec/v2 v2.3.6 // indirect
 	github.com/btcsuite/btcd/chaincfg/chainhash v1.1.0 // indirect
 	github.com/cakturk/go-netstat v0.0.0-20200220111822-e5b49efee7a5 // indirect
-	github.com/certifi/gocertifi v0.0.0-20191021191039-0944d244cd40 // indirect
 	github.com/cespare/xxhash/v2 v2.1.1 // indirect
 	github.com/cockroachdb/errors v1.8.1 // indirect
 	github.com/cockroachdb/logtags v0.0.0-20190617123548-eb05cc24525f // indirect
@@ -93,6 +90,7 @@ require (
 	golang.org/x/lint v0.0.0-20191125180803-fdd1cda4f05f // indirect
 	golang.org/x/net v0.64.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
+	golang.org/x/text v0.44.0 // indirect
 	golang.org/x/time v0.9.0 // indirect
 	golang.org/x/tools v0.52.0 // indirect
 	google.golang.org/protobuf v1.33.0 // indirect
@@ -107,14 +105,10 @@ replace github.com/ethereum/go-ethereum => github.com/VinuChain/go-vinu v1.20.26
 
 replace github.com/Fantom-foundation/lachesis-base => github.com/VinuChain/lachesis-base v0.1.6-elemont
 
-replace github.com/dvyukov/go-fuzz => github.com/guzenok/go-fuzz v0.0.0-20210103140116-f9104dfb626f
-
 // btcd is transitive-only and absent from the opera binary; pin its advisory metadata to a fixed release.
 replace github.com/btcsuite/btcd v0.20.1-beta => github.com/btcsuite/btcd v0.24.2
 
-// CVE mitigation: logrus v1.2.0 carries GHSA-4f99-4q7p-p3gh (Entry.Writer DoS).
-// Nothing in the compiled binary imports logrus — it is only in the module graph
-// via prometheus/common's transitive requirement — but the replace directive
-// silences Dependabot and prevents any future code path from accidentally
-// pulling the vulnerable version.
+// logrus v1.2.0 carries GHSA-4f99-4q7p-p3gh. prometheus/common puts it in the
+// module graph, but nothing in the opera binary imports it. The replace keeps
+// dependency scanners quiet.
 replace github.com/sirupsen/logrus v1.2.0 => github.com/sirupsen/logrus v1.8.3

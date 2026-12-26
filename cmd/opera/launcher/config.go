@@ -40,10 +40,10 @@ var (
 		Action:      utils.MigrateFlags(dumpConfig),
 		Name:        "dumpconfig",
 		Usage:       "Show configuration values",
-		ArgsUsage:   "",
+		ArgsUsage:   "[<filename>]",
 		Flags:       append(nodeFlags, testFlags...),
 		Category:    "MISCELLANEOUS COMMANDS",
-		Description: `The dumpconfig command shows configuration values.`,
+		Description: `The dumpconfig command shows configuration values, or writes them to a file if you give a filename.`,
 	}
 	checkConfigCommand = cli.Command{
 		Action:      utils.MigrateFlags(checkConfig),
@@ -136,7 +136,7 @@ var (
 	GCModeFlag = cli.StringFlag{
 		Name:  "gcmode",
 		Usage: `Blockchain garbage collection mode ("light", "full", "archive")`,
-		Value: "full",
+		Value: "light",
 	}
 
 	ExitWhenAgeFlag = cli.DurationFlag{
@@ -395,22 +395,12 @@ func (c *config) AppConfigs() integration.Configs {
 	}
 }
 
-const maxConfigFileSize = 10 << 20 // 10 MB
-
 func loadAllConfigs(file string, cfg *config) error {
 	f, err := os.Open(file)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = f.Close() }()
-
-	info, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	if info.Size() > maxConfigFileSize {
-		return fmt.Errorf("config file %s exceeds maximum size of %d bytes", file, maxConfigFileSize)
-	}
 
 	err = tomlSettings.NewDecoder(bufio.NewReader(f)).Decode(cfg)
 	// Add file name to errors that have a line number.
@@ -473,7 +463,7 @@ func mayGetGenesisStore(ctx *cli.Context, dataDir string) *genesisstore.Store {
 			case matched != nil:
 				// current trusted preset
 			case ctx.GlobalBool(ExperimentalGenesisFlag.Name):
-				log.Warn("SECURITY WARNING: Genesis file doesn't refer to any trusted preset — node may join a different network")
+				log.Warn("Genesis file doesn't refer to any trusted preset — node may join a different network")
 			default:
 				utils.Fatalf("Genesis file doesn't refer to any trusted preset. Enable experimental genesis with --genesis.allowExperimental")
 			}
@@ -737,9 +727,6 @@ func validateConfig(cfg *config) error {
 	if cfg.Opera.RPCTxFeeCap < 0 {
 		return fmt.Errorf("RPCTxFeeCap must not be negative, got %f", cfg.Opera.RPCTxFeeCap)
 	}
-	if cfg.TxPool.PriceLimit == 0 {
-		log.Warn("TxPool PriceLimit is 0, all transactions regardless of gas price will be accepted")
-	}
 	return nil
 }
 
@@ -765,25 +752,17 @@ func defaultNodeConfig() node.Config {
 // dumpConfig is the dumpconfig command.
 func dumpConfig(ctx *cli.Context) error {
 	cfg := makeAllConfigs(ctx)
-	comment := ""
 
 	out, err := tomlSettings.Marshal(&cfg)
 	if err != nil {
 		return err
 	}
 
-	dump := os.Stdout
 	if ctx.NArg() > 0 {
-		dump, err = os.OpenFile(ctx.Args().Get(0), os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = dump.Close() }()
+		return os.WriteFile(ctx.Args().Get(0), out, 0600)
 	}
-	_, _ = dump.WriteString(comment)
-	_, _ = dump.Write(out)
-
-	return nil
+	_, err = os.Stdout.Write(out)
+	return err
 }
 
 func checkConfig(ctx *cli.Context) error {

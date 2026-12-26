@@ -2,42 +2,19 @@ package ethapi
 
 import (
 	"context"
-	"strings"
 	"testing"
 
-	"github.com/ethereum/go-ethereum/common/hexutil"
-	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/stretchr/testify/require"
 )
 
-func TestGetBlockRlp_RejectsExternalRPC(t *testing.T) {
+func TestPublicDebugAPIRejectsExternalRPC(t *testing.T) {
+	ctx := context.Background()
 	api := NewPublicDebugAPI(&stubBackend{extRPC: true})
-	_, err := api.GetBlockRlp(context.Background(), 0)
-	if err == nil {
-		t.Fatal("expected error when ExtRPCEnabled is true")
-	}
-	if !strings.Contains(err.Error(), "debug method not available over external RPC") {
-		t.Fatalf("unexpected error message: %s", err.Error())
-	}
-}
-
-func TestPrintBlock_RejectsExternalRPC(t *testing.T) {
-	api := NewPublicDebugAPI(&stubBackend{extRPC: true})
-	_, err := api.PrintBlock(context.Background(), 0)
-	if err == nil {
-		t.Fatal("expected error when ExtRPCEnabled is true")
-	}
-	if !strings.Contains(err.Error(), "debug method not available over external RPC") {
-		t.Fatalf("unexpected error message: %s", err.Error())
-	}
-}
-
-func TestBlocksTransactionTimes_RejectsExternalRPC(t *testing.T) {
-	api := NewPublicDebugAPI(&stubBackend{extRPC: true})
-	_, err := api.BlocksTransactionTimes(context.Background(), rpc.BlockNumber(0), hexutil.Uint64(10))
-	if err == nil {
-		t.Fatal("expected error when ExtRPCEnabled is true")
-	}
-	if !strings.Contains(err.Error(), "debug method not available over external RPC") {
-		t.Fatalf("unexpected error message: %s", err.Error())
+	for name, call := range map[string]func() error{
+		"GetBlockRlp":            func() error { _, err := api.GetBlockRlp(ctx, 0); return err },
+		"PrintBlock":             func() error { _, err := api.PrintBlock(ctx, 0); return err },
+		"BlocksTransactionTimes": func() error { _, err := api.BlocksTransactionTimes(ctx, 0, 10); return err },
+	} {
+		require.ErrorContains(t, call(), "debug method not available over external RPC", name)
 	}
 }

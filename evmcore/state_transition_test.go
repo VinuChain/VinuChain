@@ -23,6 +23,33 @@ type minimalDummyChain struct{}
 
 func (minimalDummyChain) GetHeader(_ common.Hash, _ uint64) *EvmHeader { return nil }
 
+var (
+	testSender   = common.HexToAddress("0x1111")
+	testReceiver = common.HexToAddress("0x2222")
+	testBalance  = big.NewInt(1e18)
+	testCoinbase = common.HexToAddress("0xc0de")
+)
+
+// newTransitionTestEVM returns an EVM for block 1 with a base fee of 0, on a new state
+// in which only testSender has a balance.
+func newTransitionTestEVM(t *testing.T, cfg *params.ChainConfig, gasLimit uint64) (*vm.EVM, *state.StateDB) {
+	t.Helper()
+	statedb, err := state.New(common.Hash{}, state.NewDatabase(rawdb.NewMemoryDatabase()), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statedb.SetBalance(testSender, testBalance)
+	header := &EvmHeader{Number: big.NewInt(1), GasLimit: gasLimit, BaseFee: big.NewInt(0), Coinbase: testCoinbase}
+	return vm.NewEVM(NewEVMBlockContext(header, minimalDummyChain{}, nil), vm.TxContext{}, statedb, cfg, vm.Config{}), statedb
+}
+
+// transitionTestMessage returns a message from testSender with nonce 0, value 0 and a gas
+// price of 1. A fake message skips the nonce, sender and gas cap checks.
+func transitionTestMessage(to *common.Address, gasLimit uint64, data []byte, auths []types.SetCodeAuthorization, isFake bool) types.Message {
+	one := big.NewInt(1)
+	return types.NewMessageWithSetCodeAuthorizations(testSender, to, 0, new(big.Int), gasLimit, one, one, one, data, nil, auths, isFake)
+}
+
 func shanghaiTestChainConfig() *params.ChainConfig {
 	cfg := *params.TestChainConfig
 	cfg.HomesteadBlock = common.Big0
@@ -87,8 +114,6 @@ func TestIntrinsicGasSetCodeAuthorizationCost(t *testing.T) {
 
 func TestTransitionDbAppliesSetCodeAuthorization(t *testing.T) {
 	const gasLimit = uint64(100_000)
-	sender := common.HexToAddress("0x1111")
-	receiver := common.HexToAddress("0x2222")
 	target := common.HexToAddress("0x3333")
 	authorityKey, err := crypto.GenerateKey()
 	if err != nil {
@@ -105,37 +130,13 @@ func TestTransitionDbAppliesSetCodeAuthorization(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	statedb, err := state.New(common.Hash{}, state.NewDatabase(rawdb.NewMemoryDatabase()), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	statedb.SetBalance(sender, big.NewInt(1_000_000_000))
-
-	header := &EvmHeader{Number: big.NewInt(1), GasLimit: gasLimit, BaseFee: big.NewInt(0)}
-	evm := vm.NewEVM(NewEVMBlockContext(header, minimalDummyChain{}, nil), vm.TxContext{}, statedb, cfg, vm.Config{})
-	msg := types.NewMessageWithSetCodeAuthorizations(
-		sender,
-		&receiver,
-		0,
-		big.NewInt(0),
-		gasLimit,
-		big.NewInt(1),
-		big.NewInt(1),
-		big.NewInt(1),
-		nil,
-		nil,
-		[]types.SetCodeAuthorization{auth},
-		true,
-	)
-
+	evm, statedb := newTransitionTestEVM(t, cfg, gasLimit)
+	msg := transitionTestMessage(&testReceiver, gasLimit, nil, []types.SetCodeAuthorization{auth}, true)
 	if _, err := ApplyMessage(evm, msg, new(GasPool).AddGas(gasLimit), nil); err != nil {
 		t.Fatalf("ApplyMessage: %v", err)
 	}
 	if got := statedb.GetNonce(authority); got != 1 {
 		t.Fatalf("authority nonce = %d, want 1", got)
-	}
-	if got := statedb.GetCode(authority); len(got) == 0 {
-		t.Fatal("authority code not set")
 	}
 	delegated, ok := types.ParseDelegation(statedb.GetCode(authority))
 	if !ok {
@@ -148,15 +149,10 @@ func TestTransitionDbAppliesSetCodeAuthorization(t *testing.T) {
 
 func TestTransitionDbExecutesDelegatedAccountCode(t *testing.T) {
 	const gasLimit = uint64(100_000)
-	sender := common.HexToAddress("0x1111")
 	authority := common.HexToAddress("0x2222")
 	target := common.HexToAddress("0x3333")
 
-	statedb, err := state.New(common.Hash{}, state.NewDatabase(rawdb.NewMemoryDatabase()), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	statedb.SetBalance(sender, big.NewInt(1_000_000_000))
+	evm, statedb := newTransitionTestEVM(t, pragueTestChainConfig(), gasLimit)
 	statedb.SetCode(authority, types.AddressToDelegation(target))
 	statedb.SetCode(target, []byte{
 		byte(vm.PUSH1), 0x2a,
@@ -167,22 +163,7 @@ func TestTransitionDbExecutesDelegatedAccountCode(t *testing.T) {
 		byte(vm.RETURN),
 	})
 
-	header := &EvmHeader{Number: big.NewInt(1), GasLimit: gasLimit, BaseFee: big.NewInt(0)}
-	evm := vm.NewEVM(NewEVMBlockContext(header, minimalDummyChain{}, nil), vm.TxContext{}, statedb, pragueTestChainConfig(), vm.Config{})
-	msg := types.NewMessage(
-		sender,
-		&authority,
-		0,
-		big.NewInt(0),
-		gasLimit,
-		big.NewInt(1),
-		big.NewInt(1),
-		big.NewInt(1),
-		nil,
-		nil,
-		true,
-	)
-
+	msg := transitionTestMessage(&authority, gasLimit, nil, nil, true)
 	result, err := ApplyMessage(evm, msg, new(GasPool).AddGas(gasLimit), nil)
 	if err != nil {
 		t.Fatalf("ApplyMessage: %v", err)
@@ -197,8 +178,6 @@ func TestTransitionDbExecutesDelegatedAccountCode(t *testing.T) {
 
 func TestTransitionDbGatesDelegatedSenderByPrague(t *testing.T) {
 	const gasLimit = uint64(50_000)
-	sender := common.HexToAddress("0x1111")
-	receiver := common.HexToAddress("0x2222")
 	target := common.HexToAddress("0x3333")
 
 	for _, tt := range []struct {
@@ -210,30 +189,11 @@ func TestTransitionDbGatesDelegatedSenderByPrague(t *testing.T) {
 		{name: "prague", cfg: pragueTestChainConfig()},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			statedb, err := state.New(common.Hash{}, state.NewDatabase(rawdb.NewMemoryDatabase()), nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			statedb.SetBalance(sender, big.NewInt(1_000_000_000))
-			statedb.SetCode(sender, types.AddressToDelegation(target))
+			evm, statedb := newTransitionTestEVM(t, tt.cfg, gasLimit)
+			statedb.SetCode(testSender, types.AddressToDelegation(target))
+			msg := transitionTestMessage(&testReceiver, gasLimit, nil, nil, false)
 
-			header := &EvmHeader{Number: big.NewInt(1), GasLimit: gasLimit, BaseFee: big.NewInt(0)}
-			evm := vm.NewEVM(NewEVMBlockContext(header, minimalDummyChain{}, nil), vm.TxContext{}, statedb, tt.cfg, vm.Config{})
-			msg := types.NewMessage(
-				sender,
-				&receiver,
-				0,
-				big.NewInt(0),
-				gasLimit,
-				big.NewInt(1),
-				big.NewInt(1),
-				big.NewInt(1),
-				nil,
-				nil,
-				false,
-			)
-
-			_, err = ApplyMessage(evm, msg, new(GasPool).AddGas(gasLimit), nil)
+			_, err := ApplyMessage(evm, msg, new(GasPool).AddGas(gasLimit), nil)
 			if !errors.Is(err, tt.wantError) {
 				t.Fatalf("ApplyMessage error = %v, want %v", err, tt.wantError)
 			}
@@ -242,10 +202,7 @@ func TestTransitionDbGatesDelegatedSenderByPrague(t *testing.T) {
 }
 
 func TestTransitionDbRejectsTransactionAboveVinuLatestEVMGasCap(t *testing.T) {
-	const gasPrice = uint64(1)
 	gasLimit := params.MaxTxGasLimit + 1
-	sender := common.HexToAddress("0x1111")
-	receiver := common.HexToAddress("0x2222")
 
 	for _, tt := range []struct {
 		name      string
@@ -256,29 +213,10 @@ func TestTransitionDbRejectsTransactionAboveVinuLatestEVMGasCap(t *testing.T) {
 		{name: "vinu-latest-evm", cfg: vinuLatestEVMTestChainConfig(true), wantError: ErrTxGasLimitExceeded},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			statedb, err := state.New(common.Hash{}, state.NewDatabase(rawdb.NewMemoryDatabase()), nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			statedb.SetBalance(sender, new(big.Int).SetUint64(gasLimit*gasPrice))
+			evm, _ := newTransitionTestEVM(t, tt.cfg, gasLimit)
+			msg := transitionTestMessage(&testReceiver, gasLimit, nil, nil, false)
 
-			header := &EvmHeader{Number: big.NewInt(1), GasLimit: gasLimit, BaseFee: big.NewInt(0)}
-			evm := vm.NewEVM(NewEVMBlockContext(header, minimalDummyChain{}, nil), vm.TxContext{}, statedb, tt.cfg, vm.Config{})
-			msg := types.NewMessage(
-				sender,
-				&receiver,
-				0,
-				big.NewInt(0),
-				gasLimit,
-				new(big.Int).SetUint64(gasPrice),
-				big.NewInt(1),
-				big.NewInt(1),
-				nil,
-				nil,
-				false,
-			)
-
-			_, err = ApplyMessage(evm, msg, new(GasPool).AddGas(gasLimit), nil)
+			_, err := ApplyMessage(evm, msg, new(GasPool).AddGas(gasLimit), nil)
 			if !errors.Is(err, tt.wantError) {
 				t.Fatalf("ApplyMessage error = %v, want %v", err, tt.wantError)
 			}
@@ -332,191 +270,76 @@ func TestStateProcessorSkipsOverCapTransactionInBlock(t *testing.T) {
 
 func TestTransitionDbRejectsOverUint256AuthorizationScalar(t *testing.T) {
 	const gasLimit = uint64(100_000)
-	sender := common.HexToAddress("0x1111")
-	receiver := common.HexToAddress("0x2222")
 	tooBig := new(big.Int).Lsh(big.NewInt(1), 256)
 
-	statedb, err := state.New(common.Hash{}, state.NewDatabase(rawdb.NewMemoryDatabase()), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	statedb.SetBalance(sender, big.NewInt(1_000_000_000))
+	evm, _ := newTransitionTestEVM(t, pragueTestChainConfig(), gasLimit)
+	auth := types.SetCodeAuthorization{ChainID: tooBig, R: big.NewInt(1), S: big.NewInt(1)}
+	msg := transitionTestMessage(&testReceiver, gasLimit, nil, []types.SetCodeAuthorization{auth}, false)
 
-	header := &EvmHeader{Number: big.NewInt(1), GasLimit: gasLimit, BaseFee: big.NewInt(0)}
-	evm := vm.NewEVM(NewEVMBlockContext(header, minimalDummyChain{}, nil), vm.TxContext{}, statedb, pragueTestChainConfig(), vm.Config{})
-	msg := types.NewMessageWithSetCodeAuthorizations(
-		sender,
-		&receiver,
-		0,
-		big.NewInt(0),
-		gasLimit,
-		big.NewInt(1),
-		big.NewInt(1),
-		big.NewInt(1),
-		nil,
-		nil,
-		[]types.SetCodeAuthorization{{
-			ChainID: tooBig,
-			R:       big.NewInt(1),
-			S:       big.NewInt(1),
-		}},
-		false,
-	)
-
-	_, err = ApplyMessage(evm, msg, new(GasPool).AddGas(gasLimit), nil)
+	_, err := ApplyMessage(evm, msg, new(GasPool).AddGas(gasLimit), nil)
 	if !errors.Is(err, types.ErrAuthorizationValueOverflow) {
 		t.Fatalf("ApplyMessage error = %v, want %v", err, types.ErrAuthorizationValueOverflow)
 	}
 }
 
-func TestTransitionDbShanghaiRejectsOversizedInitcode(t *testing.T) {
-	const gasLimit = uint64(1_000_000)
-	sender := common.HexToAddress("0x1111")
-	startBalance := big.NewInt(1_000_000_000)
-
-	statedb, err := state.New(common.Hash{}, state.NewDatabase(rawdb.NewMemoryDatabase()), nil)
+// TestTransitionDbRejectedCreationChangesNothing checks that a contract creation that
+// fails before execution takes no gas from the sender or the block.
+func TestTransitionDbRejectedCreationChangesNothing(t *testing.T) {
+	initcode := make([]byte, 33)
+	preShanghaiGas, err := IntrinsicGas(initcode, nil, nil, true, true, true, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	statedb.SetBalance(sender, startBalance)
 
-	header := &EvmHeader{
-		Number:   big.NewInt(1),
-		GasLimit: gasLimit,
-		BaseFee:  big.NewInt(0),
-	}
-	evm := vm.NewEVM(NewEVMBlockContext(header, minimalDummyChain{}, nil), vm.TxContext{}, statedb, shanghaiTestChainConfig(), vm.Config{})
-	msg := types.NewMessage(
-		sender,
-		nil,
-		0,
-		big.NewInt(0),
-		gasLimit,
-		big.NewInt(1),
-		nil,
-		nil,
-		make([]byte, params.MaxInitCodeSize+1),
-		nil,
-		true,
-	)
+	for _, tt := range []struct {
+		name      string
+		initcode  []byte
+		gasLimit  uint64
+		wantError error
+	}{
+		{"oversized initcode", make([]byte, params.MaxInitCodeSize+1), 1_000_000, ErrMaxInitCodeSizeExceeded},
+		{"no gas for the initcode words", initcode, preShanghaiGas, ErrIntrinsicGas},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			evm, statedb := newTransitionTestEVM(t, shanghaiTestChainConfig(), tt.gasLimit)
+			gp := new(GasPool).AddGas(tt.gasLimit)
 
-	gp := new(GasPool).AddGas(gasLimit)
-	_, err = ApplyMessage(evm, msg, gp, nil)
-	if !errors.Is(err, ErrMaxInitCodeSizeExceeded) {
-		t.Fatalf("ApplyMessage error = %v, want %v", err, ErrMaxInitCodeSizeExceeded)
-	}
-	if got := statedb.GetBalance(sender); got.Cmp(startBalance) != 0 {
-		t.Fatalf("sender balance mutated on skipped oversized initcode: got %v, want %v", got, startBalance)
-	}
-	if got := uint64(*gp); got != gasLimit {
-		t.Fatalf("gas pool mutated on skipped oversized initcode: got %d, want %d", got, gasLimit)
-	}
-}
-
-func TestTransitionDbShanghaiIntrinsicGasErrorDoesNotDebit(t *testing.T) {
-	data := make([]byte, 33)
-	gasLimit, err := IntrinsicGas(data, nil, nil, true, true, true, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sender := common.HexToAddress("0x1111")
-	startBalance := big.NewInt(1_000_000_000)
-
-	statedb, err := state.New(common.Hash{}, state.NewDatabase(rawdb.NewMemoryDatabase()), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	statedb.SetBalance(sender, startBalance)
-
-	header := &EvmHeader{
-		Number:   big.NewInt(1),
-		GasLimit: gasLimit,
-		BaseFee:  big.NewInt(0),
-	}
-	evm := vm.NewEVM(NewEVMBlockContext(header, minimalDummyChain{}, nil), vm.TxContext{}, statedb, shanghaiTestChainConfig(), vm.Config{})
-	msg := types.NewMessage(
-		sender,
-		nil,
-		0,
-		big.NewInt(0),
-		gasLimit,
-		big.NewInt(1),
-		nil,
-		nil,
-		data,
-		nil,
-		true,
-	)
-
-	gp := new(GasPool).AddGas(gasLimit)
-	_, err = ApplyMessage(evm, msg, gp, nil)
-	if !errors.Is(err, ErrIntrinsicGas) {
-		t.Fatalf("ApplyMessage error = %v, want %v", err, ErrIntrinsicGas)
-	}
-	if got := statedb.GetBalance(sender); got.Cmp(startBalance) != 0 {
-		t.Fatalf("sender balance mutated on skipped intrinsic gas error: got %v, want %v", got, startBalance)
-	}
-	if got := uint64(*gp); got != gasLimit {
-		t.Fatalf("gas pool mutated on skipped intrinsic gas error: got %d, want %d", got, gasLimit)
+			_, err := ApplyMessage(evm, transitionTestMessage(nil, tt.gasLimit, tt.initcode, nil, true), gp, nil)
+			if !errors.Is(err, tt.wantError) {
+				t.Fatalf("ApplyMessage error = %v, want %v", err, tt.wantError)
+			}
+			if got := statedb.GetBalance(testSender); got.Cmp(testBalance) != 0 {
+				t.Fatalf("sender balance = %v, want %v", got, testBalance)
+			}
+			if got := gp.Gas(); got != tt.gasLimit {
+				t.Fatalf("gas pool = %d, want %d", got, tt.gasLimit)
+			}
+		})
 	}
 }
 
 func TestTransitionDbShanghaiWarmsCoinbase(t *testing.T) {
 	const gasLimit = uint64(100_000)
-	sender := common.HexToAddress("0x1111")
-	receiver := common.HexToAddress("0x2222")
-	coinbase := common.HexToAddress("0xc0de")
-
-	statedb, err := state.New(common.Hash{}, state.NewDatabase(rawdb.NewMemoryDatabase()), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	statedb.SetBalance(sender, big.NewInt(1_000_000_000))
-
-	header := &EvmHeader{
-		Number:   big.NewInt(1),
-		GasLimit: gasLimit,
-		BaseFee:  big.NewInt(0),
-		Coinbase: coinbase,
-	}
-	evm := vm.NewEVM(NewEVMBlockContext(header, minimalDummyChain{}, nil), vm.TxContext{}, statedb, shanghaiTestChainConfig(), vm.Config{})
-	msg := types.NewMessage(
-		sender,
-		&receiver,
-		0,
-		big.NewInt(0),
-		gasLimit,
-		big.NewInt(1),
-		nil,
-		nil,
-		nil,
-		nil,
-		true,
-	)
+	evm, statedb := newTransitionTestEVM(t, shanghaiTestChainConfig(), gasLimit)
+	msg := transitionTestMessage(&testReceiver, gasLimit, nil, nil, true)
 
 	if _, err := ApplyMessage(evm, msg, new(GasPool).AddGas(gasLimit), nil); err != nil {
 		t.Fatalf("ApplyMessage: %v", err)
 	}
-	if !statedb.AddressInAccessList(coinbase) {
-		t.Fatalf("coinbase %s was not warmed under Shanghai rules", coinbase)
+	if !statedb.AddressInAccessList(testCoinbase) {
+		t.Fatalf("coinbase %s was not warmed under Shanghai rules", testCoinbase)
 	}
 }
 
-// TestFeeRefundBoundaries verifies that refundGas computes
-// feeRefund = min(fee, availableQuota) across all boundary cases.
-//
-// A simple ETH transfer costs 21000 gas; with gasPrice=2 the fee is 42000 wei.
+// TestFeeRefundBoundaries checks that the fee refund is the fee or the available quota,
+// whichever is smaller. The header has no BaseFeeFloor, so the congestion guard is off.
 func TestFeeRefundBoundaries(t *testing.T) {
 	const (
-		gasLimit = uint64(21000)
-		gasPrice = int64(2)
-		fee      = int64(gasLimit) * gasPrice // 42000 wei
+		gasPrice = 2
+		fee      = int64(params.TxGas) * gasPrice
 	)
 
-	sender := common.HexToAddress("0x1111")
-	receiver := common.HexToAddress("0x2222")
-
-	cases := []struct {
+	for _, tc := range []struct {
 		name           string
 		availableQuota *big.Int
 		wantRefund     int64
@@ -526,57 +349,21 @@ func TestFeeRefundBoundaries(t *testing.T) {
 		{"quota < fee (partial refund)", big.NewInt(10000), 10000},
 		{"quota == fee (exact refund)", big.NewInt(fee), fee},
 		{"quota > fee (full refund)", big.NewInt(fee * 2), fee},
-	}
-
-	cfg := params.TestChainConfig
-
-	for _, tc := range cases {
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			db := rawdb.NewMemoryDatabase()
-			statedb, err := state.New(common.Hash{}, state.NewDatabase(db), nil)
-			if err != nil {
-				t.Fatalf("state.New: %v", err)
-			}
-			// Fund sender: enough for gas cost (no value transfer in this test).
-			statedb.SetBalance(sender, big.NewInt(1e18))
+			evm, _ := newTransitionTestEVM(t, params.TestChainConfig, params.TxGas)
+			msg := types.NewMessage(testSender, &testReceiver, 0, new(big.Int), params.TxGas, big.NewInt(gasPrice), nil, nil, nil, nil, true)
 
-			header := &EvmHeader{
-				Number:   big.NewInt(1),
-				GasLimit: gasLimit * 2,
-				BaseFee:  big.NewInt(0),
-			}
-			blockCtx := NewEVMBlockContext(header, minimalDummyChain{}, nil)
-			evm := vm.NewEVM(blockCtx, vm.TxContext{}, statedb, cfg, vm.Config{})
-
-			msg := types.NewMessage(
-				sender,
-				&receiver,
-				0,             // nonce (isFake skips nonce check)
-				big.NewInt(0), // value
-				gasLimit,
-				big.NewInt(gasPrice),
-				nil,  // gasFeeCap (legacy tx)
-				nil,  // gasTipCap (legacy tx)
-				nil,  // data
-				nil,  // accessList
-				true, // isFake: skip nonce/signature validation
-			)
-
-			gp := new(GasPool).AddGas(gasLimit)
-			// The test header has no BaseFeeFloor set, so the context's BaseFeeFloor
-			// is nil and the congestion guard is inert. This keeps the test focused
-			// on refund-boundary logic.
-			result, err := ApplyMessage(evm, msg, gp, tc.availableQuota)
+			result, err := ApplyMessage(evm, msg, new(GasPool).AddGas(params.TxGas), tc.availableQuota)
 			if err != nil {
 				t.Fatalf("ApplyMessage: %v", err)
 			}
 
 			got := result.FeeRefund
 			if got == nil {
-				got = big.NewInt(0)
+				got = new(big.Int)
 			}
-			want := big.NewInt(tc.wantRefund)
-			if got.Cmp(want) != 0 {
+			if want := big.NewInt(tc.wantRefund); got.Cmp(want) != 0 {
 				t.Errorf("FeeRefund = %s, want %s", got, want)
 			}
 		})

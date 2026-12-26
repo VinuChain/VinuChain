@@ -6,37 +6,36 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 )
 
-// TestFinishTx_RemovesSpan verifies that FinishTx removes the span so that
-// a subsequent FinishTx is a no-op and a subsequent StartTx can register a
-// fresh span for the same hash.
+// TestFinishTx_RemovesSpan checks that FinishTx removes the span, and that
+// repeated StartTx and FinishTx calls for the same tx are safe.
 func TestFinishTx_RemovesSpan(t *testing.T) {
 	SetEnabled(true)
 	defer SetEnabled(false)
 
 	h := common.HexToHash("0x1234")
-
-	StartTx(h, "test.enter")
-
-	// Duplicate StartTx must be a no-op (span already tracked).
-	StartTx(h, "test.enter2")
-
-	FinishTx(h, "test.exit")
-
-	// Span must be gone: a second FinishTx must not panic or double-finish.
-	FinishTx(h, "test.exit2")
-
-	// Re-registering after finish must succeed — proves the span was removed.
-	StartTx(h, "test.reenter")
-
-	txSpansMu.Lock()
-	_, ok := txSpans[h]
-	txSpansMu.Unlock()
-	if !ok {
-		t.Fatal("expected span to be re-registered after FinishTx + StartTx")
+	tracked := func() bool {
+		txSpansMu.RLock()
+		defer txSpansMu.RUnlock()
+		_, ok := txSpans[h]
+		return ok
 	}
 
-	// Clean up.
-	FinishTx(h, "test.cleanup")
+	StartTx(h, "test.enter")
+	StartTx(h, "test.enter2")
+	if !tracked() {
+		t.Fatal("StartTx must add the span")
+	}
+
+	FinishTx(h, "test.exit")
+	if tracked() {
+		t.Fatal("FinishTx must remove the span")
+	}
+	FinishTx(h, "test.exit2")
+
+	StartTx(h, "test.reenter")
+	if !tracked() {
+		t.Fatal("StartTx must add a new span after FinishTx")
+	}
 }
 
 // TestSetEnabled_DrainsPendingSpans verifies that SetEnabled(false) finishes
@@ -63,24 +62,5 @@ func TestSetEnabled_DrainsPendingSpans(t *testing.T) {
 	txSpansMu.RUnlock()
 	if count != 0 {
 		t.Fatalf("expected 0 spans after SetEnabled(false), got %d", count)
-	}
-}
-
-// TestFinishTx_SkippedOperation verifies the "skipped" operation tag used by
-// BlockProcessor when a transaction is excluded from execution.
-func TestFinishTx_SkippedOperation(t *testing.T) {
-	SetEnabled(true)
-	defer SetEnabled(false)
-
-	h := common.HexToHash("0xdead")
-
-	StartTx(h, "EthAPIBackend.SendTx()")
-	FinishTx(h, "BlockProcessor.skipped")
-
-	txSpansMu.Lock()
-	_, ok := txSpans[h]
-	txSpansMu.Unlock()
-	if ok {
-		t.Fatal("span must be removed after FinishTx with skipped operation")
 	}
 }

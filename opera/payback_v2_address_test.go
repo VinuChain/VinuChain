@@ -36,7 +36,6 @@ func TestPaybackV2ContractAddress_KnownNetworks(t *testing.T) {
 		{"staging", VinuChainStagingNetworkID, mainnetV2},
 	}
 	for _, c := range cases {
-		c := c
 		t.Run(c.name, func(t *testing.T) {
 			addr, err := PaybackV2ContractAddress(c.networkID)
 			require.NoError(t, err, "known networkID must not error")
@@ -63,7 +62,6 @@ func TestPaybackV2AddressIsSentinel(t *testing.T) {
 func TestSetPaybackV2ContractAddressForTesting(t *testing.T) {
 	target := common.HexToAddress("0x1111111111111111111111111111111111111111")
 	for _, networkID := range []uint64{VinuChainTestNetworkID, VinuChainMainNetworkID, VinuChainStagingNetworkID} {
-		networkID := networkID
 		t.Run("network_"+strconv.FormatUint(networkID, 16), func(t *testing.T) {
 			before, err := PaybackV2ContractAddress(networkID)
 			require.NoError(t, err)
@@ -155,15 +153,11 @@ func TestEnforcePaybackV2StartupCheck_StagingCoverage(t *testing.T) {
 		"staging is synthesised from mainnet with NetworkID rewritten; if MainNetRulesForNetwork changes shape, the startup check must follow")
 }
 
-// TestSetPaybackV2ContractAddressForTesting_FakenetSlot covers the gap the
-// code review flagged: the comment in PaybackV2ContractAddress promised
-// fakenet test-override capability that the helper didn't actually provide.
-// Fix: the helper now supports VinuChainNewNetworkID (and the legacy
-// TestNetworkID / MainNetworkID) backed by paybackV2FakenetAddress.
+// TestSetPaybackV2ContractAddressForTesting_FakenetSlot checks that the override
+// also works for the fakenet and the two old Fantom network IDs.
 func TestSetPaybackV2ContractAddressForTesting_FakenetSlot(t *testing.T) {
 	target := common.HexToAddress("0x3333333333333333333333333333333333333333")
 	for _, networkID := range []uint64{VinuChainNewNetworkID, TestNetworkID, MainNetworkID} {
-		networkID := networkID
 		t.Run("network_"+strconv.FormatUint(networkID, 16), func(t *testing.T) {
 			restore := SetPaybackV2ContractAddressForTesting(networkID, target)
 			t.Cleanup(restore)

@@ -186,8 +186,6 @@ func NewService(stack *node.Node, config Config, store *Store, blockProc BlockPr
 	svc.netRPCService = ethapi.NewPublicNetAPI(svc.p2pServer, store.GetRules().NetworkID)
 	svc.haltCheck = haltCheck
 
-	log.Debug("Payback cache initialized", "payback_cache", svc.paybackCache.String())
-
 	// Initialize the EvmWriter's payback proxy address from current rules
 	// so RPC calls (eth_call, eth_estimateGas) have the protection active
 	// before the first block is processed.
@@ -398,6 +396,8 @@ func newService(config Config, store *Store, blockProc BlockProc, engine lachesi
 	es := svc.store.getEpochStore(svc.store.GetEpoch())
 	svc.dagIndexer.Reset(svc.store.GetValidators(), es.table.DagIndex, func(id hash.Event) dag.Event {
 		e := svc.store.GetEvent(id)
+		// Return a plain nil: a nil *inter.Event inside a dag.Event is not == nil,
+		// so lachesis-base would treat the missing event as present and panic.
 		if e == nil {
 			return nil
 		}
@@ -669,12 +669,8 @@ func (s *Service) Start() error {
 		return errors.New("cannot halt snapsync and start fullsync")
 	}
 	s.RecoverEVM()
-	// CONSENSUS-CRITICAL (audit A1/T2): rebuild the volatile PaybackUsedMap for
-	// the current epoch before the engine (engine.Bootstrap → GetConsensusCallbacks)
-	// hands s.paybackCache to the live block processor. Without this, the first
-	// new block sealed after a mid-epoch restart would read quotaUsed=0 and seal a
-	// different block.Root than non-restarted peers. Must run after RecoverEVM
-	// (so the trailing EVM state exists) and before any forward sealing.
+	// Fee refunds in new blocks depend on this cache, so fill it before the node seals
+	// one. payback_restart_recovery_test.go also checks that it runs after RecoverEVM.
 	s.WarmUpPaybackCache()
 	root := s.store.GetBlockState().FinalizedStateRoot
 	if !s.store.evm.HasStateDB(root) {

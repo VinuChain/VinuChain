@@ -26,7 +26,7 @@ type (
 		TrieCleanJournal string
 		// Whether to disable trie write caching and GC altogether (archive node)
 		TrieDirtyDisabled bool
-		// Memory limit (MB) at which to start flushing dirty trie nodes to disk
+		// Memory limit (bytes) at which to start flushing dirty trie nodes to disk
 		TrieDirtyLimit uint
 		// Whether to enable greedy gc mode
 		GreedyGC bool
@@ -43,13 +43,13 @@ type (
 func DefaultStoreConfig(scale cachescale.Func) StoreConfig {
 	return StoreConfig{
 		Cache: StoreCacheConfig{
-			ReceiptsSize:      scale.U(4 * opt.MiB),
-			ReceiptsBlocks:    scale.I(4000),
-			TxPositions:       scale.I(20000),
-			EvmDatabase:       scale.I(32 * opt.MiB),
-			EvmSnap:           scale.I(32 * opt.MiB),
-			EvmBlocksNum:      scale.I(5000),
-			EvmBlocksSize:     scale.U(6 * opt.MiB),
+			ReceiptsSize:   scale.U(4 * opt.MiB),
+			ReceiptsBlocks: scale.I(4000),
+			TxPositions:    scale.I(20000),
+			EvmDatabase:    scale.I(32 * opt.MiB),
+			EvmSnap:        scale.I(32 * opt.MiB),
+			EvmBlocksNum:   scale.I(5000),
+			EvmBlocksSize:  scale.U(6 * opt.MiB),
 			// Archive nodes should set this to true for full trie persistence per block.
 			// For normal validators, false enables the dirty cache for batched writes.
 			TrieDirtyDisabled: false,

@@ -163,6 +163,11 @@ jobs:
       - name: go test -race (fork delta)
         run: go test -count=1 -race ./payback/... ./opera/... ./evmcore/... ./gossip/... ./valkeystore/...
 
+      # Creates and closes a node, so it sees whether anything still
+      # uses its databases while they close.
+      - name: go test -race (create a network)
+        run: go test -count=1 -race -run '^TestNetworkNewClosesNode$' ./cmd/opera/launcher
+
       - name: Save Go caches (elemont pushes only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/elemont'
         uses: actions/cache/save@v6
@@ -279,12 +284,18 @@ jobs:
             ${{ steps.gocache.outputs.base }}-
 
       # Full-tree BLOCKING gate: the inherited go-ethereum backlog was burned
-      # down (every finding fixed or //nolint-with-rationale), so golangci-lint
-      # now runs on the whole repo on every push and PR and must stay at zero.
+      # down (every finding fixed, marked //nolint, or excluded in .golangci.yml),
+      # so golangci-lint now runs on the whole repo on every push and PR and must
+      # stay at zero.
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v9
         with:
           version: v2.12.2
+
+      # `golangci-lint run` skips files that don't build on Linux. This checks the
+      # format of every file that .golangci.yml doesn't exclude.
+      - name: golangci-lint fmt
+        run: golangci-lint fmt --diff
 
       - name: Save Go caches (elemont pushes only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/elemont'
@@ -355,9 +366,8 @@ jobs:
           go tool cover -func=cover.prof | tail -n 1 >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
 
-      # Regression gate: fail if total coverage falls below the floor
-      # (baseline 35.5% minus a 1-point slack). Raise the floor in
-      # scripts/check-coverage.sh deliberately as coverage climbs.
+      # Regression gate: fail if total coverage falls below the floor in
+      # scripts/check-coverage.sh.
       - name: Enforce coverage floor
         run: bash scripts/check-coverage.sh cover.prof
 

@@ -44,8 +44,8 @@ func (p *dummyTxPool) AddLocal(tx *types.Transaction) error {
 	return p.AddLocals([]*types.Transaction{tx})[0]
 }
 
-func (p *dummyTxPool) Nonce(addr common.Address) uint64 {
-	return 0
+func (p *dummyTxPool) Nonce(addr common.Address) (uint64, error) {
+	return 0, nil
 }
 
 func (p *dummyTxPool) Stats() (int, int) {

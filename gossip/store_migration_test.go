@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/Fantom-foundation/lachesis-base/kvdb"
-	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/stretchr/testify/require"
 )
 
@@ -29,9 +28,6 @@ func (i *errIter) Key() []byte   { return nil }
 func (i *errIter) Value() []byte { return nil }
 func (i *errIter) Release()      {}
 
-// Verify errIter satisfies the ethdb.Iterator interface.
-var _ ethdb.Iterator = (*errIter)(nil)
-
 // TestIsEmptyDBPropagatesIteratorError verifies that isEmptyDB returns an error
 // when the underlying iterator reports a DB read failure rather than silently
 // treating the failure as an empty table.
@@ -40,9 +36,8 @@ func TestIsEmptyDBPropagatesIteratorError(t *testing.T) {
 	db := &errIterator{err: dbErr}
 
 	empty, err := isEmptyDB(db)
-	require.Error(t, err, "isEmptyDB must propagate iterator errors")
 	require.True(t, empty, "empty should be true when error occurs (no valid keys)")
-	require.ErrorIs(t, err, dbErr)
+	require.ErrorIs(t, err, dbErr, "isEmptyDB must propagate iterator errors")
 }
 
 // TestIsEmptyDBTrueForEmpty verifies that isEmptyDB returns true and no error

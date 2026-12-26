@@ -20,7 +20,6 @@ import (
 	"crypto/ecdsa"
 	"errors"
 	"fmt"
-
 	"math/big"
 	"math/rand"
 	"os"
@@ -122,7 +121,7 @@ func pricedTransaction(nonce uint64, gaslimit uint64, gasprice *big.Int, key *ec
 
 func pricedDataTransaction(nonce uint64, gaslimit uint64, gasprice *big.Int, key *ecdsa.PrivateKey, bytes uint64) *types.Transaction {
 	data := make([]byte, bytes)
-	rand.Read(data) //nolint:staticcheck // deterministic math/rand fill is intentional for test data
+	rand.Read(data) //nolint:staticcheck // SA1019: random test data that needs no security
 
 	tx, _ := types.SignTx(types.NewTransaction(nonce, common.Address{}, big.NewInt(0), gaslimit, gasprice, data), types.HomesteadSigner{}, key)
 	return tx
@@ -212,8 +211,8 @@ func validateTxPoolInternals(pool *TxPool) error {
 				last = nonce
 			}
 		}
-		if nonce := pool.pendingNonces.get(addr); nonce != last+1 {
-			return fmt.Errorf("pending nonce mismatch: have %v, want %v", nonce, last+1)
+		if nonce, err := pool.pendingNonces.get(addr); err != nil || nonce != last+1 {
+			return fmt.Errorf("pending nonce mismatch: have %v, want %v, error %v", nonce, last+1, err)
 		}
 	}
 	return nil
@@ -257,27 +256,23 @@ type testChain struct {
 	trigger *bool
 }
 
-// testChain.State() is used multiple times to reset the pending state.
-// when simulate is true it will create a state that indicates
-// that tx0 and tx1 are included in the chain.
-func (c *testChain) State() (*state.StateDB, error) {
-	// delay "state change" by one. The tx pool fetches the
-	// state multiple times and by delaying it a bit we simulate
-	// a state change between those fetches.
-	stdb := c.statedb
+// StateAt returns another state after trigger is set, as if the new head block
+// included tx0, tx1 and one more transaction of the account.
+func (c *testChain) StateAt(root common.Hash) (*state.StateDB, error) {
 	if *c.trigger {
-		c.statedb, _ = state.New(common.Hash{}, state.NewDatabase(rawdb.NewMemoryDatabase()), nil)
-		// simulate that the new head block included tx0 and tx1
-		c.statedb.SetNonce(c.address, 2)
-		c.statedb.SetBalance(c.address, new(big.Int).SetUint64(params.Ether))
+		statedb, err := state.New(common.Hash{}, state.NewDatabase(rawdb.NewMemoryDatabase()), nil)
+		if err != nil {
+			return nil, err
+		}
+		statedb.SetNonce(c.address, 3)
+		statedb.SetBalance(c.address, new(big.Int).SetUint64(params.Ether))
+		c.statedb = statedb
 		*c.trigger = false
 	}
-	return stdb, nil
+	return c.testBlockChain.StateAt(root)
 }
 
-// This test simulates a scenario where a new block is imported during a
-// state reset and tests whether the pending state is in sync with the
-// block head event that initiated the resetState().
+// This test checks that a reset takes over the state of a new block.
 func TestStateChangeDuringTransactionPoolReset(t *testing.T) {
 	t.Parallel()
 
@@ -298,30 +293,31 @@ func TestStateChangeDuringTransactionPoolReset(t *testing.T) {
 	pool := NewTxPool(testTxPoolConfig, params.TestChainConfig, blockchain)
 	defer pool.Stop()
 
-	nonce := pool.Nonce(address)
-	if nonce != 0 {
-		t.Fatalf("Invalid nonce, want 0, got %d", nonce)
+	check := func(wantNonce uint64, wantPending int) {
+		t.Helper()
+		nonce, err := pool.Nonce(address)
+		if err != nil || nonce != wantNonce {
+			t.Fatalf("Invalid nonce, want %d, got %d, %v", wantNonce, nonce, err)
+		}
+		pending, err := pool.Pending(false)
+		if err != nil {
+			t.Fatalf("Could not fetch pending transactions: %v", err)
+		}
+		if len(pending[address]) != wantPending {
+			t.Fatalf("Invalid pending transactions, want %d, got %d", wantPending, len(pending[address]))
+		}
 	}
-
+	check(0, 0)
 	pool.AddRemotesSync([]*types.Transaction{tx0, tx1})
+	check(2, 2)
 
-	nonce = pool.Nonce(address)
-	if nonce != 2 {
-		t.Fatalf("Invalid nonce, want 2, got %d", nonce)
-	}
-
-	// trigger state change in the background
+	// the next reset gets the new state
 	trigger = true
 	<-pool.requestReset(nil, nil)
-
-	_, err := pool.Pending(false)
-	if err != nil {
-		t.Fatalf("Could not fetch pending transactions: %v", err)
+	if trigger {
+		t.Fatal("The pool did not read the new state")
 	}
-	nonce = pool.Nonce(address)
-	if nonce != 2 {
-		t.Fatalf("Invalid nonce, want 2, got %d", nonce)
-	}
+	check(3, 0)
 }
 
 func testAddBalance(pool *TxPool, addr common.Address, amount *big.Int) {
@@ -933,8 +929,8 @@ func TestTransactionNonceRecovery(t *testing.T) {
 	// simulate some weird re-order of transactions and missing nonce(s)
 	testSetNonce(pool, addr, n-1)
 	<-pool.requestReset(nil, nil)
-	if fn := pool.Nonce(addr); fn != n-1 {
-		t.Errorf("expected nonce to be %d, got %d", n-1, fn)
+	if fn, err := pool.Nonce(addr); err != nil || fn != n-1 {
+		t.Errorf("expected nonce to be %d, got %d, %v", n-1, fn, err)
 	}
 }
 

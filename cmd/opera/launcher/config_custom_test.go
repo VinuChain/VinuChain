@@ -2,12 +2,16 @@ package launcher
 
 import (
 	"bytes"
+	"flag"
+	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/Fantom-foundation/lachesis-base/abft"
 	"github.com/Fantom-foundation/lachesis-base/utils/cachescale"
 	"github.com/ethereum/go-ethereum/p2p/enode"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/urfave/cli.v1"
 
 	"github.com/Fantom-foundation/go-opera/evmcore"
 	"github.com/Fantom-foundation/go-opera/gossip"
@@ -70,5 +74,38 @@ func TestConfigFile(t *testing.T) {
 			require.Equal(src.Node.P2P.BootstrapNodes, got.Node.P2P.BootstrapNodes)
 			require.Equal(src.Node.P2P.BootstrapNodesV5, got.Node.P2P.BootstrapNodesV5)
 		})
+	}
+}
+
+// The help shows the flag's value as the default mode, but the node applies the flag
+// only when it is given. Giving the shown default must therefore change nothing.
+func TestGCModeHelpShowsRealDefault(t *testing.T) {
+	flags := flag.NewFlagSet("", flag.ContinueOnError)
+	GCModeFlag.Apply(flags)
+	require.NoError(t, flags.Set(GCModeFlag.Name, GCModeFlag.Value))
+
+	defaults := gossip.DefaultStoreConfig(cachescale.Identity)
+	got, err := gossipStoreConfigWithFlags(cli.NewContext(nil, flags, nil), defaults)
+	require.NoError(t, err)
+	require.Equal(t, defaults, got)
+}
+
+// dumpconfig must write a file that the node can read, and report a failed write.
+func TestDumpConfig(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "config.toml")
+	dump := exec(t, "dumpconfig", file)
+	dump.ExpectExit()
+	require.Zero(t, dump.ExitStatus(), dump.StderrText())
+
+	check := exec(t, "--config", file, "checkconfig")
+	check.ExpectExit()
+	require.Zero(t, check.ExitStatus(), check.StderrText())
+
+	// On Linux, every write to /dev/full fails.
+	if runtime.GOOS == "linux" {
+		full := exec(t, "dumpconfig", "/dev/full")
+		full.ExpectExit()
+		require.Equal(t, 1, full.ExitStatus())
+		require.Contains(t, full.StderrText(), "no space left on device")
 	}
 }

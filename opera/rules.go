@@ -222,13 +222,8 @@ type Upgrades struct {
 	// SfcV2* flag and will consume the latest available bytecode directly on
 	// its first SfcV2 activation.
 	//
-	// The patch4 bytecode is re-flashed via sfc.GetPatch4ContractBin(), which
-	// is a separate source from GetContractBin() so the Cycle-160 asset can
-	// be compiled and dropped in as a scaffolded placeholder until PR #2
-	// merges. A validation guard in sfc_patch4_bytecode.go log.Crits at the
-	// first attempted re-flash if the placeholder bytes have not yet been
-	// replaced with a real compiled SFC, preventing a release from silently
-	// shipping the sentinel.
+	// The bytecode comes from sfc.GetPatch4ContractBin(). The node refuses to
+	// start if it is invalid (see sfc.EnforcePatch4StartupCheck).
 	SfcV2Patch4 bool
 	// ElemontPubkeyValidation rejects validators whose pubkey deviates from
 	// the canonical secp256k1 shape (1 type byte 0xc0 + 65 raw bytes) at
@@ -256,13 +251,8 @@ type Upgrades struct {
 	// SfcV2* flag and will consume the latest available bytecode directly
 	// on its first SfcV2 activation.
 	//
-	// The patch5 bytecode is re-flashed via sfc.GetPatch5ContractBin(),
-	// which is a separate source from GetContractBin() and
-	// GetPatch4ContractBin() so the Cycle-161 asset can be compiled and
-	// dropped in as a scaffolded placeholder. A validation guard in
-	// sfc_patch5_bytecode.go log.Crits at the first attempted re-flash if
-	// the placeholder bytes have not yet been replaced with a real compiled
-	// SFC, preventing a release from silently shipping the sentinel.
+	// The bytecode comes from sfc.GetPatch5ContractBin(). The node refuses to
+	// start if it is invalid (see sfc.EnforcePatch5StartupCheck).
 	SfcV2Patch5 bool
 	// SfcV2Patch6 re-flashes the SFC V2 bytecode a sixth time to install the
 	// Cycle-162 bytecode sourced from VinuChain/vinuchain-lists. Cycle-162

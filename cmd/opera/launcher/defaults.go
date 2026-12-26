@@ -59,17 +59,6 @@ func DefaultDataDir() string {
 	return dir
 }
 
-// DefaultDataDirNote returns a human-readable diagnostic about how the default
-// data directory was resolved, or "" when there is nothing to report. It is
-// deliberately not logged at resolution time: the default is frequently
-// computed on runs that then override it with --datadir, and logging there
-// reports a directory the node never opens. It is surfaced only once the node
-// is about to open that directory — see LogDefaultDataDirNote.
-func DefaultDataDirNote() string {
-	_, note := defaultDataDir()
-	return note
-}
-
 var (
 	defaultDataDirOnce sync.Once
 	defaultDataDirVal  string
@@ -169,14 +158,10 @@ func isUnusedDataDir(dir string) bool {
 // It is deliberately not called while configuration is merely being assembled.
 // dumpconfig and checkconfig build a full config without opening anything, and
 // an explicit --datadir or a config-file [Node] DataDir means the note
-// describes a directory nothing will open — reporting it there is what made the
-// legacy notice look like the node was using .opera when it was not.
+// describes a directory nothing will open.
 func LogDefaultDataDirNote(dataDir string) {
 	def, note := defaultDataDir()
-	if note == "" || def == "" {
-		return
-	}
-	if !usesDefaultDataDir(dataDir, def) {
+	if note == "" || !usesDefaultDataDir(dataDir, def) {
 		return
 	}
 	log.Warn(note)

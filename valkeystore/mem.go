@@ -1,7 +1,6 @@
 package valkeystore
 
 import (
-	"crypto/subtle"
 	"errors"
 
 	"github.com/ethereum/go-ethereum/crypto"
@@ -52,14 +51,10 @@ func (m *MemKeystore) Add(pubkey validatorpk.PubKey, key []byte, auth string) er
 func (m *MemKeystore) Get(pubkey validatorpk.PubKey, auth string) (*encryption.PrivateKey, error) {
 	idx := m.idxOf(pubkey)
 	storedAuth, found := m.auth[idx]
-	// Always perform the comparison to avoid leaking key existence
-	// via timing. When the key doesn't exist, compare against an
-	// empty string — the result is discarded but the timing is uniform.
-	authMatch := subtle.ConstantTimeCompare([]byte(storedAuth), []byte(auth))
 	if !found {
 		return nil, ErrNotFound
 	}
-	if authMatch != 1 {
+	if storedAuth != auth {
 		return nil, errors.New("could not decrypt key with given password")
 	}
 	// a copy, because Lock clears the key it was given

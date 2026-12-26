@@ -10,7 +10,6 @@ import (
 	"github.com/Fantom-foundation/go-opera/inter"
 	"github.com/Fantom-foundation/go-opera/inter/validatorpk"
 	"github.com/Fantom-foundation/go-opera/opera"
-	"github.com/ethereum/go-ethereum/log"
 )
 
 // GasPowerCheckReader is a helper to run gas power check
@@ -96,10 +95,9 @@ func (r *HeavyCheckReader) GetEpochPubKeysOf(epoch idx.Epoch) map[idx.ValidatorI
 	return auth.PubKeys
 }
 
-// GetEpochBlockStart is safe for concurrent use.
-// NOTE: Returns LastBlock.Idx of the requested epoch (not the first block).
-// The BVs range check in heavycheck uses this with MaxBlocksPerEpoch to bound
-// the valid range. See audit finding V-03 for the semantic concern.
+// GetEpochBlockStart returns the last block before the requested epoch, or 0 if
+// the epoch's state is not stored. The BVs range check in heavycheck uses it with
+// MaxBlocksPerEpoch to bound the valid range. It is safe for concurrent use.
 func (r *HeavyCheckReader) GetEpochBlockStart(epoch idx.Epoch) idx.Block {
 	bs, _ := r.Store.GetHistoryBlockEpochState(epoch)
 	if bs == nil {
@@ -114,8 +112,6 @@ func readEpochPubKeys(s *Store, epoch idx.Epoch) *ValidatorsPubKeys {
 	if es == nil {
 		return nil
 	}
-	log.Debug("GetHistoryEpochState", "epoch", epoch, "len(es.ValidatorProfiles)", len(es.ValidatorProfiles))
-
 	var pubkeys = make(map[idx.ValidatorID]validatorpk.PubKey, len(es.ValidatorProfiles))
 	for id, profile := range es.ValidatorProfiles {
 		pubkeys[id] = profile.PubKey

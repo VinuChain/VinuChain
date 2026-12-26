@@ -92,11 +92,9 @@ func MustApplyFakeGenesis(statedb *state.StateDB, time inter.Timestamp, balances
 	return block
 }
 
-// origFakeKey derives the n-th fake key (n >= 4) from a hash of n.
-// It does not use ecdsa.GenerateKey: that call never gave repeatable keys from
-// a seeded reader (Go 1.11 and later randomly skip a byte of it, and Go 1.26
-// ignores the reader entirely).
-func origFakeKey(n int) *ecdsa.PrivateKey {
+// derivedFakeKey derives a fake key from a hash of n. Don't use
+// ecdsa.GenerateKey here: it doesn't give repeatable keys, even with a seeded reader.
+func derivedFakeKey(n int) *ecdsa.PrivateKey {
 	h := sha256.Sum256([]byte(fmt.Sprintf("vinuchain fake key %d", n)))
 	d := new(big.Int).SetBytes(h[:])
 	order := crypto.S256().Params().N
@@ -111,22 +109,22 @@ func origFakeKey(n int) *ecdsa.PrivateKey {
 	return key
 }
 
+// fakeKeys are the fixed private keys of the first fake accounts.
+var fakeKeys = [...]string{
+	"d881dc14cdf9621a36ae939138ed90ea787a1adc87b0f320bd67febbd56e2e35",
+	"7f947dbc55f9c12cf976ed5adaa62d1935a6659d659035efad789a98b19f94ee",
+	"e1dc824daaf5757c6e8d1a65de22a88c63d6dfa02df0a09f98074a4ff23b08b5",
+	"82410b11d55de7d52e916888742365ea74489b6f7f52032162fc1423f60e26c8",
+}
+
 // FakeKey gets n-th fake private key.
 func FakeKey(n int) *ecdsa.PrivateKey {
-	switch n {
-	case 0:
-		key, _ := crypto.HexToECDSA("d881dc14cdf9621a36ae939138ed90ea787a1adc87b0f320bd67febbd56e2e35")
-		return key
-	case 1:
-		key, _ := crypto.HexToECDSA("7f947dbc55f9c12cf976ed5adaa62d1935a6659d659035efad789a98b19f94ee")
-		return key
-	case 2:
-		key, _ := crypto.HexToECDSA("e1dc824daaf5757c6e8d1a65de22a88c63d6dfa02df0a09f98074a4ff23b08b5")
-		return key
-	case 3:
-		key, _ := crypto.HexToECDSA("82410b11d55de7d52e916888742365ea74489b6f7f52032162fc1423f60e26c8")
-		return key
-	default:
-		return origFakeKey(n)
+	if n < 0 || n >= len(fakeKeys) {
+		return derivedFakeKey(n)
 	}
+	key, err := crypto.HexToECDSA(fakeKeys[n])
+	if err != nil {
+		panic(err)
+	}
+	return key
 }

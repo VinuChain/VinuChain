@@ -132,6 +132,8 @@ func (s *Service) switchEpochTo(newEpoch idx.Epoch) {
 	es := s.store.getEpochStore(newEpoch)
 	s.dagIndexer.Reset(s.store.GetValidators(), es.table.DagIndex, func(id hash.Event) dag.Event {
 		e := s.store.GetEvent(id)
+		// Return a plain nil: a nil *inter.Event inside a dag.Event is not == nil,
+		// so lachesis-base would treat the missing event as present and panic.
 		if e == nil {
 			return nil
 		}
@@ -300,7 +302,7 @@ func (s *Service) commit(epochSealing bool) {
 		// cannot be lost by a transaction-bearing sealing block.
 		stageHardcodedUpgrades(s.store)
 	}
-	// if gcmode is full and snapsync is finalized, clean all the old state trie
+	// if gcmode is not archive and snapsync is finalized, clean all the old state trie
 	// and commit the state trie at the current block
 	if !s.store.cfg.EVM.Cache.TrieDirtyDisabled && s.handler.syncStatus.AcceptEvents() {
 		s.store.cleanCommitEVM()

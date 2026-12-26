@@ -429,15 +429,3 @@ func findBloomFilter(datadir string) (string, common.Hash, error) {
 	}
 	return stateBloomPath, stateBloomRoot, nil
 }
-
-//nolint:unused // upstream go-ethereum prune-state CLI warning text kept for parity
-const warningLog = `
-
-WARNING!
-
-The clean trie cache is not found. Please delete it by yourself after the
-pruning. Remember don't start the opera without deleting the clean trie cache
-otherwise the entire database may be damaged!
-
-Check the command description "opera snapshot prune-state --help" for more details.
-`

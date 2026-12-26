@@ -16,6 +16,12 @@ Please note we have a code of conduct, please follow it in all your interactions
 4. You may merge the Pull Request in once you have the sign-off of two other developers, or if you 
    do not have permission to do that, you may request the second reviewer to merge it for you.
 
+## Code inherited from go-opera
+
+- The module path stays `github.com/Fantom-foundation/go-opera`. All imports use it.
+- Don't refactor large inherited files such as `ethapi/api.go` and `evmcore/tx_pool.go`, or the
+  generated contract bindings. The risk is high and the gain is small.
+
 ## Code of Conduct
 
 ### Our Pledge
