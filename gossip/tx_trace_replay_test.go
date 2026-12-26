@@ -570,6 +570,14 @@ func TestTraceReplayWithoutEpochState(t *testing.T) {
 	requireNoTraces(t, env.testEnv, env.EthAPI, block, "rules of epoch")
 }
 
+// A replay needs the parent's own rules too, not only the block's: see
+// TestProcessingBaseFeeWithoutParentEpochState in block_replay_test.go.
+// processingBaseFee's new check runs unconditionally, before any replay
+// candidate is built, so it errors out before the ambiguity comparison (which
+// needs more than one candidate) could ever run: a block whose parent's epoch
+// history is missing never reaches that comparison, with or without an
+// otherwise-ambiguous fee.
+
 // A newer release can process blocks before the Elemont upgrade is active. A
 // replay tries that only for blocks close to the upgrade.
 func TestTraceReplayBeforeElemont(t *testing.T) {
@@ -581,12 +589,13 @@ func TestTraceReplayBeforeElemont(t *testing.T) {
 	before := env.store.GetRules().Upgrades
 	after := before
 	after.Elemont = true
-	check := func(block *evmcore.EvmBlock, processed *txtrace.Store) {
+	check := func(block *evmcore.EvmBlock, processed *txtrace.Store, wantReplays int) {
 		n, recorded := idx.Block(block.NumberU64()), env.store.GetUpgradeHeights()
 		defer setUpgrades(env.testEnv, recorded...)
 		setUpgrades(env.testEnv, opera.UpgradeHeight{Upgrades: before}, opera.UpgradeHeight{Upgrades: after, Height: n + upgradeDistance - 1})
-		// the old combination, the new one, and v2.0.2-elemont's
-		requireSameTracesAfter(t, 3, env.testEnv, block, processed)
+		// the old combination, the new one, and, only when the computed fee
+		// actually differs from the flat one, v2.0.2-elemont's too
+		requireSameTracesAfter(t, wantReplays, env.testEnv, block, processed)
 
 		// other blocks return the error at once
 		for _, heights := range [][]opera.UpgradeHeight{
@@ -602,13 +611,15 @@ func TestTraceReplayBeforeElemont(t *testing.T) {
 			require.Equal(t, 1, *replays)
 		}
 	}
+	// the computed fee equals the flat one here: only two candidates, not three
 	block, processed := env.processBlock(t, time.Second, callTx(t, env.testEnv, env.stakeReader), callTx(t, env.testEnv, env.stakeReader))
-	check(block, processed)
+	require.Zero(t, block.BaseFee.Cmp(env.store.GetRules().Economy.MinGasPrice), "flat base fee")
+	check(block, processed, 2)
 	block, processed = env.processEvents(t, time.Second,
 		types.Transactions{callTxWithGas(t, env.testEnv, env.looper, maxGasLimit)},
 		types.Transactions{dynamicFeeCallTx(t, env.testEnv, env.blockReader)})
 	require.Equal(t, 1, block.BaseFee.Cmp(env.store.GetRules().Economy.MinGasPrice), "raised base fee")
-	check(block, processed)
+	check(block, processed, 3)
 }
 
 // A contract can pass BASEFEE to another call that doesn't log or return it,
@@ -631,6 +642,10 @@ func TestTraceReplayAmbiguousBaseFee(t *testing.T) {
 	_, err := ethapi.NewPublicTxTraceAPI(backend).Block(context.Background(), numberOf(block))
 	require.ErrorContains(t, err, "matches more than one way to run it")
 	require.Equal(t, 2, *replays)
+
+	// not only trace_block: every way to ask for this block's traces must
+	// refuse the same way, and save nothing.
+	requireNoTraces(t, env.testEnv, env.EthAPI, block, "matches more than one way to run it")
 }
 
 // A legacy transaction's gas use doesn't depend on the base fee, and a log
@@ -1042,6 +1057,31 @@ func TestTraceReplayKeepsSavedTraces(t *testing.T) {
 			}
 		}
 	}
+}
+
+// A request whose own time limit already passed doesn't still write what it
+// computed: TxTraceSave checks that itself, not only its callers.
+func TestTxTraceSaveChecksTimeLimit(t *testing.T) {
+	env := newReplayEnv(t)
+	env.store.txtraceStore = newTraceStore()
+	h := common.Hash{1}
+
+	data := []byte("[]") // a validly encoded, if empty, list of traces
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := env.EthAPI.TxTraceSave(ctx, h, data)
+	require.ErrorIs(t, err, context.Canceled)
+
+	stored, err := env.EthAPI.TxTraceByHash(context.Background(), h)
+	require.NoError(t, err)
+	require.Nil(t, stored, "a cancelled save must not have written anything")
+
+	// an ordinary request still saves normally
+	require.NoError(t, env.EthAPI.TxTraceSave(context.Background(), h, data))
+	stored, err = env.EthAPI.TxTraceByHash(context.Background(), h)
+	require.NoError(t, err)
+	require.NotNil(t, stored)
 }
 
 // The EvmWriter contract of block processing changes with the rules, so a replay

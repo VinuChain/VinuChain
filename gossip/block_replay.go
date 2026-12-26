@@ -56,7 +56,11 @@ func (b *EthAPIBackend) BlockReplay(evmBlock *evmcore.EvmBlock) (*ethapi.BlockRe
 	vmConfig := opera.DefaultVMConfig
 	vmConfig.StatePrecompiles = map[common.Address]vm.PrecompiledStateContract{evmwriter.ContractAddress: writer}
 
-	return &ethapi.BlockReplay{Txs: txs, VMConfig: vmConfig, Conditions: b.replayConditions(evmBlock, es.Rules)}, nil
+	conditions, err := b.replayConditions(evmBlock, es.Rules)
+	if err != nil {
+		return nil, err
+	}
+	return &ethapi.BlockReplay{Txs: txs, VMConfig: vmConfig, Conditions: conditions}, nil
 }
 
 // contractUpgrades returns only the upgrades for which BlockProcessor changes a
@@ -120,7 +124,8 @@ func (b *EthAPIBackend) replayTxs(evmBlock *evmcore.EvmBlock, block *inter.Block
 // block: the one the current rules suggest, and, close to a recorded upgrade,
 // every other one a release near that upgrade could have used instead, because
 // the block doesn't say which release ran it. Away from an upgrade there is
-// only one, so only there can a block need more than one replay.
+// only one combination, so a block there never needs more than one replay;
+// only close to an upgrade can it need more than one.
 //
 // v2.0.0-rc.1 used the minimum gas price as the base fee and other stake reads.
 // Releases with the Elemont upgrade have the current stake reads, and since
@@ -128,7 +133,7 @@ func (b *EthAPIBackend) replayTxs(evmBlock *evmcore.EvmBlock, block *inter.Block
 // first with the current stake reads, still used the minimum gas price. Nodes
 // ran a newer release's stake reads before the upgrade became active, and some
 // ran v2.0.2-elemont's combination on either side of the boundary.
-func (b *EthAPIBackend) replayConditions(evmBlock *evmcore.EvmBlock, rules opera.Rules) []ethapi.ReplayConditions {
+func (b *EthAPIBackend) replayConditions(evmBlock *evmcore.EvmBlock, rules opera.Rules) ([]ethapi.ReplayConditions, error) {
 	conditions := func(baseFee *big.Int, reads func(opera.Rules) func(common.Address, *vm.EVM)) ethapi.ReplayConditions {
 		header := evmBlock.Header()
 		header.GasLimit = math.MaxUint64
@@ -138,7 +143,11 @@ func (b *EthAPIBackend) replayConditions(evmBlock *evmcore.EvmBlock, rules opera
 			NewStakeReads: func() func(common.Address, *vm.EVM) { return reads(rules) },
 		}
 	}
-	minFee, computed := evmcore.BaseFeeFloorFor(rules), b.processingBaseFee(evmBlock, rules)
+	minFee := evmcore.BaseFeeFloorFor(rules)
+	computed, err := b.processingBaseFee(evmBlock, rules)
+	if err != nil {
+		return nil, err
+	}
 	otherFee := minFee != nil && minFee.Cmp(computed) != 0
 
 	n := idx.Block(evmBlock.NumberU64())
@@ -148,7 +157,7 @@ func (b *EthAPIBackend) replayConditions(evmBlock *evmcore.EvmBlock, rules opera
 			// v2.0.2-elemont: the new stake reads, still with the flat fee.
 			res = append(res, conditions(minFee, b.svc.paybackCache.BlockStakeReads))
 		}
-		return res
+		return res, nil
 	}
 	res := []ethapi.ReplayConditions{conditions(minFee, b.svc.paybackCache.OldBlockStakeReads)}
 	if (otherFee || rules.Upgrades.Podgorica) &&
@@ -156,12 +165,16 @@ func (b *EthAPIBackend) replayConditions(evmBlock *evmcore.EvmBlock, rules opera
 		// a release with the current stake reads, already deployed before the
 		// chain's own rules record the upgrade.
 		res = append(res, conditions(computed, b.svc.paybackCache.BlockStakeReads))
-		// v2.0.2-elemont again, this time on the other side of the boundary: the
-		// chain's rules don't yet say Elemont, but the node already made the new
-		// stake reads and still used the flat fee.
-		res = append(res, conditions(minFee, b.svc.paybackCache.BlockStakeReads))
+		if otherFee {
+			// v2.0.2-elemont again, this time on the other side of the boundary:
+			// the chain's rules don't yet say Elemont, but the node already made
+			// the new stake reads and still used the flat fee. When the computed
+			// fee already equals the flat one, this would be the same conditions
+			// as the candidate just added, run a second time for nothing.
+			res = append(res, conditions(minFee, b.svc.paybackCache.BlockStakeReads))
+		}
 	}
-	return res
+	return res, nil
 }
 
 // closeToUpgrade returns whether the block is close to a recorded upgrade that
@@ -179,22 +192,37 @@ func (b *EthAPIBackend) closeToUpgrade(n idx.Block, match func(before, after ope
 
 // processingBaseFee returns the base fee that OperaEVMProcessor computes for the
 // block. The header of a stored block doesn't have it.
-func (b *EthAPIBackend) processingBaseFee(evmBlock *evmcore.EvmBlock, rules opera.Rules) *big.Int {
+func (b *EthAPIBackend) processingBaseFee(evmBlock *evmcore.EvmBlock, rules opera.Rules) (*big.Int, error) {
 	if !rules.Upgrades.London {
-		return nil
+		return nil, nil
 	}
 	minFee := new(big.Int).Set(rules.Economy.MinGasPrice)
-	parent := b.state.GetHeader(evmBlock.ParentHash, evmBlock.NumberU64()-1)
-	if parent == nil || parent.BaseFee == nil {
+	parentNum := idx.Block(evmBlock.NumberU64() - 1)
+	// GetHeader silently falls back to empty rules, and so to a nil BaseFee, when
+	// the parent's own epoch's rules are gone from history (they're pruned after
+	// enough epochs pass); that looks exactly like a real pre-London parent, and
+	// either way a plain nil would make this candidate the only one tried. Tell
+	// the two apart first, so a missing history doesn't get silently treated as
+	// London never having activated.
+	parentEpoch := b.svc.store.FindBlockEpoch(parentNum)
+	if b.svc.store.GetHistoryEpochState(parentEpoch) == nil {
+		return nil, fmt.Errorf("the rules of epoch %d, the parent of block %d, are not available", parentEpoch, evmBlock.NumberU64())
+	}
+	parent := b.state.GetHeader(evmBlock.ParentHash, uint64(parentNum))
+	if parent == nil {
+		return nil, fmt.Errorf("parent of block %d not found", evmBlock.NumberU64())
+	}
+	if parent.BaseFee == nil {
+		// a real pre-London parent, now that its rules are confirmed available.
 		// this also makes otherFee false in replayConditions, so no second fee
 		// candidate is added even inside the window; a mismatch still tells
 		// whether minFee was the wrong guess, just without another one to try.
-		return minFee
+		return minFee, nil
 	}
 	header := parent.EthHeader()
 	header.GasLimit = rules.Blocks.MaxBlockGas
 	if baseFee := misc.CalcBaseFee(b.ChainConfig(), header); baseFee.Cmp(minFee) > 0 {
-		return baseFee
+		return baseFee, nil
 	}
-	return minFee
+	return minFee, nil
 }
