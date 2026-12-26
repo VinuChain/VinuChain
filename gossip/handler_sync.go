@@ -39,8 +39,9 @@ import (
 )
 
 // validatePeerProgress rejects a progress message with no epoch. It does not limit how
-// far ahead a peer may be: a node that was offline must be able to sync from such peers,
-// and a false claim cannot change our state, because events are checked by epoch.
+// far ahead a peer may be: a node that was offline must be able to sync from such peers.
+// Reported progress guides peer selection, but cannot by itself advance our chain.
+// Incoming events are checked against the local epoch.
 func (h *handler) validatePeerProgress(progress PeerProgress) error {
 	if progress.Epoch == 0 {
 		return errResp(ErrDecode, "peer progress with zero epoch")
