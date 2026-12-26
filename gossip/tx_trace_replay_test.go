@@ -123,6 +123,7 @@ type replayEnv struct {
 	reverter    common.Address // always reverts
 	stakeReader common.Address // reads the total stake of the SFC contract
 	blockReader common.Address // returns the gas limit, the base fee and the gas price
+	baseFeeLog  common.Address // logs the base fee, instead of returning it
 	looper      common.Address // uses all gas
 }
 
@@ -141,6 +142,7 @@ func newReplayEnv(t *testing.T) *replayEnv {
 		{&env.reverter, "0x6460006000fd6000526005601bf3"},
 		{&env.stakeReader, "0x602880600b6000396000f3" + "638b0e9f3f600052600060006004601c73" + sfc.ContractAddress.Hex()[2:] + "5afa00"},
 		{&env.blockReader, "0x601180600b6000396000f3" + "45600052486020523a60405260606000f3"},
+		{&env.baseFeeLog, "0x600a80600b6000396000f3" + "4860005260206000a000"},
 		{&env.looper, "0x600480600b6000396000f3" + "5b600056"},
 	} {
 		receipts, err := env.ApplyTxs(time.Second, env.Contract(1, common.Big0, contract.code))
@@ -595,6 +597,30 @@ func TestTraceReplayBeforeElemont(t *testing.T) {
 	check(block, processed)
 }
 
+// A legacy transaction's gas use doesn't depend on the base fee, and a log
+// isn't part of the state root, so a wrong base fee a contract only logs
+// isn't caught by any of those. Far from a recorded upgrade, the replay
+// tries only the flat base fee, which is wrong once the parent is busy
+// enough to raise it; this must still be caught, by the log instead.
+func TestTraceReplayLegacyLogsWrongBaseFee(t *testing.T) {
+	env := newReplayEnv(t)
+	env.changeRules(func(rules *opera.Rules) {
+		rules.Upgrades.Elemont = false
+		rules.Blocks.MaxBlockGas = 8000000
+	})
+	block, _ := env.processEvents(t, time.Second,
+		types.Transactions{callTxWithGas(t, env.testEnv, env.looper, maxGasLimit)},
+		types.Transactions{callTx(t, env.testEnv, env.baseFeeLog)})
+	require.Equal(t, 1, block.BaseFee.Cmp(env.store.GetRules().Economy.MinGasPrice), "raised base fee")
+	require.False(t, env.EthAPI.closeToUpgrade(idx.Block(block.NumberU64()), func(_, _ opera.Upgrades) bool { return true }), "no retry available")
+
+	env.store.txtraceStore = newTraceStore()
+	backend, replays := countReplays(env.testEnv)
+	_, err := ethapi.NewPublicTxTraceAPI(backend).Block(context.Background(), numberOf(block))
+	require.ErrorContains(t, err, "state mismatch")
+	require.Equal(t, 1, *replays)
+}
+
 // oldStakeReads makes the stake reads of release v2.0.0-rc.1, see
 // GetAvailablePaybackByAddress in its payback/payback_cache.go.
 func oldStakeReads(evm *vm.EVM, payback, sender common.Address) {
@@ -643,7 +669,7 @@ func TestTraceReplayOfOldReleases(t *testing.T) {
 		name    string
 		elemont bool
 		replays int // of a block close to an upgrade
-	}{{"v2.0.0-rc.1", false, 1}, {"before v2.0.10-elemont", true, 2}} {
+	}{{"v2.0.0-rc.1", false, 1}, {"before v2.0.3-elemont", true, 2}} {
 		t.Run(test.name, func(t *testing.T) { testTraceReplayOfOldRelease(t, test.elemont, test.replays) })
 	}
 }

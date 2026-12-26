@@ -1,6 +1,7 @@
 package ethapi
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -206,6 +207,9 @@ func (r *blockReplayer) runTx(ctx context.Context, tx *types.Transaction, index 
 	case result.FeeRefund.Cmp(quota) != 0:
 		return nil, fmt.Errorf("%w: fee refund %s, the receipt has %s", errReplayMismatch, result.FeeRefund, quota)
 	}
+	if err := matchLogs(r.state.GetLogs(tx.Hash(), r.block.Hash), receipt.Logs); err != nil {
+		return nil, err
+	}
 
 	if !trace {
 		return nil, nil
@@ -218,4 +222,26 @@ func (r *blockReplayer) runTx(ctx context.Context, tx *types.Transaction, index 
 	tracer.SetFeeRefund(result.FeeRefund)
 	tracer.ProcessTx()
 	return tracer.FinishTrace(), nil
+}
+
+// matchLogs compares a replayed transaction's logs with its receipt's. A log
+// isn't part of the state root, so a value a contract only logs or returns,
+// such as BASEFEE under a flat fee, doesn't show up in the state-root check
+// at the end of the block: this is the only way to catch it.
+func matchLogs(got []*types.Log, want []*types.Log) error {
+	if len(got) != len(want) {
+		return fmt.Errorf("%w: %d logs, the receipt has %d", errReplayMismatch, len(got), len(want))
+	}
+	for i, g := range got {
+		w := want[i]
+		if g.Address != w.Address || len(g.Topics) != len(w.Topics) || !bytes.Equal(g.Data, w.Data) {
+			return fmt.Errorf("%w: log %d differs from the receipt", errReplayMismatch, i)
+		}
+		for j, t := range g.Topics {
+			if t != w.Topics[j] {
+				return fmt.Errorf("%w: log %d differs from the receipt", errReplayMismatch, i)
+			}
+		}
+	}
+	return nil
 }
