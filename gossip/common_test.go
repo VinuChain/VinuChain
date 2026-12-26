@@ -304,6 +304,9 @@ func (env *testEnv) EmitUntil(stop func() bool) error {
 		// The busy flag is cleared shortly after the block ends. No event is
 		// emitted until then, so the clock must not run on.
 		for atomic.LoadUint32(&env.blockBusyFlag) != 0 {
+			if time.Since(t) > 30*time.Second {
+				return fmt.Errorf("block stayed busy for more than 30s")
+			}
 			runtime.Gosched()
 		}
 		env.t = env.t.Add(time.Second)
