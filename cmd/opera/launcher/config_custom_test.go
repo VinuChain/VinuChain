@@ -3,6 +3,8 @@ package launcher
 import (
 	"bytes"
 	"flag"
+	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/Fantom-foundation/lachesis-base/abft"
@@ -86,4 +88,24 @@ func TestGCModeHelpShowsRealDefault(t *testing.T) {
 	got, err := gossipStoreConfigWithFlags(cli.NewContext(nil, flags, nil), defaults)
 	require.NoError(t, err)
 	require.Equal(t, defaults, got)
+}
+
+// dumpconfig must write a file that the node can read, and report a failed write.
+func TestDumpConfig(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "config.toml")
+	dump := exec(t, "dumpconfig", file)
+	dump.ExpectExit()
+	require.Zero(t, dump.ExitStatus(), dump.StderrText())
+
+	check := exec(t, "--config", file, "checkconfig")
+	check.ExpectExit()
+	require.Zero(t, check.ExitStatus(), check.StderrText())
+
+	// On Linux, every write to /dev/full fails.
+	if runtime.GOOS == "linux" {
+		full := exec(t, "dumpconfig", "/dev/full")
+		full.ExpectExit()
+		require.Equal(t, 1, full.ExitStatus())
+		require.Contains(t, full.StderrText(), "no space left on device")
+	}
 }
