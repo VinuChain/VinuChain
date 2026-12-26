@@ -16,6 +16,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/state/snapshot"
 	"github.com/ethereum/go-ethereum/ethdb"
+	"github.com/ethereum/go-ethereum/trie"
 	"github.com/stretchr/testify/require"
 )
 
@@ -372,6 +373,10 @@ func TestExtractGenesisRequiresCode(t *testing.T) {
 	err = extractGenesis(db, root, bloom)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), codeHash.Hex())
+	require.Contains(t, err.Error(), "leave out --prune.genesis=false")
+
+	err = extractGenesis(db, common.Hash{0xaa}, bloom)
+	require.ErrorContains(t, err, "leave out --prune.genesis=false", "a missing trie node names the flag too")
 
 	// With the code back in place, extraction succeeds: the error above was
 	// specifically about the missing code, not some other mismatch.
@@ -409,6 +414,43 @@ func TestPruneRefusesANonHeadRoot(t *testing.T) {
 
 	require.NoError(t, p.Prune(common.Hash{}), "the zero value still means the head state")
 	require.NoError(t, p.Prune(root), "the head state's own root, given explicitly, must still work")
+}
+
+// With a snapshot diff layer above the disk layer, pruning must keep the head
+// state, which is the diff layer's, and refuse the older one by name.
+func TestPruneKeepsTheHeadAboveADiffLayer(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	sdb := state.NewDatabase(db)
+	st, err := state.New(common.Hash{}, sdb, nil)
+	require.NoError(t, err)
+	st.SetBalance(common.Address{1}, big.NewInt(1))
+	old, err := st.Commit(false)
+	require.NoError(t, err)
+	require.NoError(t, sdb.TrieDB().Commit(old, false, nil))
+	snaps, err := snapshot.New(db, sdb.TrieDB(), 16, old, false, true, false)
+	require.NoError(t, err)
+
+	st, err = state.New(old, sdb, snaps)
+	require.NoError(t, err)
+	st.SetBalance(common.Address{2}, big.NewInt(2))
+	head, err := st.Commit(false)
+	require.NoError(t, err)
+	require.NoError(t, sdb.TrieDB().Commit(head, false, nil))
+	_, err = snaps.Journal(head)
+	require.NoError(t, err)
+
+	bloom, err := NewProbabilisticSet(256)
+	require.NoError(t, err)
+	p, err := NewPruner(db, common.Hash{}, head, bloom)
+	require.NoError(t, err)
+	require.Len(t, p.snaptree.Snapshots(head, 8, false), 2, "a diff layer on the disk layer")
+
+	require.Error(t, p.Prune(old), "an older layer's root must be refused")
+	require.NoError(t, p.Prune(common.Hash{}))
+	_, err = trie.NewSecure(head, trie.NewDatabase(db))
+	require.NoError(t, err, "the head state must survive")
+	_, err = trie.NewSecure(old, trie.NewDatabase(db))
+	require.Error(t, err, "the older state is stale")
 }
 
 // deleteFailingBatch fails Delete after some number of calls, like the

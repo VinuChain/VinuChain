@@ -272,6 +272,12 @@ func pruneState(ctx *cli.Context) error {
 		return errors.New("failed to open snapshot tree: genesis is not written")
 	}
 
+	// Before the first removal: a refused run must leave everything as it was.
+	genesisRoot, err := genesisKeepRoot(!ctx.BoolT(PruneGenesisCommand.Name), gdb.GetGenesisBlockIndex(), gdb.GetBlock, gdb.EvmStore().HasStateDB)
+	if err != nil {
+		return err
+	}
+
 	tmpDir := path.Join(cfg.Node.DataDir, "tmp")
 	if err := os.MkdirAll(tmpDir, 0700); err != nil {
 		return fmt.Errorf("failed to create %s: %w", tmpDir, err)
@@ -288,10 +294,6 @@ func pruneState(ctx *cli.Context) error {
 		removeTmpDirIfEmptyAndReal(tmpDir)
 	}()
 
-	genesisRoot, err := genesisKeepRoot(!ctx.BoolT(PruneGenesisCommand.Name), gdb.GetGenesisBlockIndex(), gdb.GetBlock, gdb.EvmStore().HasStateDB)
-	if err != nil {
-		return err
-	}
 	root := common.Hash(gdb.GetBlockState().FinalizedStateRoot)
 	var bloom evmpruner.StateBloom
 	if ctx.Bool(PruneExactCommand.Name) {

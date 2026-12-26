@@ -1,120 +1,209 @@
 package launcher
 
 import (
+	"encoding/hex"
+	"fmt"
 	"os"
 	osexec "os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/Fantom-foundation/lachesis-base/hash"
 	"github.com/Fantom-foundation/lachesis-base/inter/idx"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/stretchr/testify/require"
 
 	"github.com/Fantom-foundation/go-opera/gossip/evmstore/evmpruner"
+	"github.com/Fantom-foundation/go-opera/integration/makefakegenesis"
 	"github.com/Fantom-foundation/go-opera/inter"
 	"github.com/Fantom-foundation/go-opera/internal/reexec"
 )
 
-// prune-state removes its own temporary files, but no others, and only once
-// its arguments are known to be valid: an invalid invocation must leave
-// everything it would have touched untouched. It also logs that it is
-// excluding the genesis state only when asked to keep it
-// (--prune.genesis=false); the true default must not log it. If the `!`
-// before ctx.BoolT at the call site were lost, both sides of this would
-// flip. --prune.exact must actually select the LevelDB staging path, not
-// just be accepted and ignored.
+// prune-state keeps the head state, and the genesis state only when asked
+// (--prune.genesis=false), in both set modes; the states in between go. It
+// removes its own temporary files, but no others. A run that is refused, for
+// its arguments or for a genesis state that isn't there, removes nothing.
 func TestPruneStateKeepsOtherFiles(t *testing.T) {
 	const (
 		excludingGenesis = "Excluding genesis state from pruning"
 		exactLog         = "Initializing LevelDB storage of in-use-keys"
 		bloomLog         = "Initializing bloom filter of in-use-keys"
+		success          = "State pruning successful"
 	)
 	datadir := t.TempDir()
-	opera := func(args ...string) (string, error) {
+	command := func(args ...string) *osexec.Cmd {
 		cmd := osexec.Command(reexec.Self())
-		cmd.Args = append([]string{"opera-test", "--datadir", datadir, "--fakenet", "0/1"}, args...)
+		cmd.Args = append([]string{"opera-test", "--datadir", datadir, "--fakenet", "1/1"}, args...)
 		cmd.Stdin = strings.NewReader("exit\n")
-		out, err := cmd.CombinedOutput()
-		return string(out), err
+		return cmd
 	}
-	console := osexec.Command(reexec.Self())
-	console.Args = append([]string{"opera-test", "--datadir", datadir, "--fakenet", "0/1"},
-		"--port", "0", "--maxpeers", "0", "--nodiscover", "--nat", "none", "console")
-	console.Stdin = strings.NewReader("exit\n")
-	// GORACE=exitcode=0 applies only to this setup console. It suppresses
-	// race-related exit failures for this child, including #111.
-	// CombinedOutput captures its diagnostics. Remove the override when the
-	// go-vinu fix for #111 lands.
-	console.Env = append(os.Environ(), "GORACE=exitcode=0")
-	consoleOut, err := console.CombinedOutput()
-	require.NoError(t, err, string(consoleOut))
+	opera := func(args ...string) (string, int) {
+		cmd := command(args...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			require.IsType(t, &osexec.ExitError{}, err, string(out))
+		}
+		return string(out), cmd.ProcessState.ExitCode()
+	}
+	traverse := func(root ...string) (string, int) {
+		return opera(append([]string{"snapshot", "traverse-state"}, root...)...)
+	}
+	present := func(root string) {
+		out, code := traverse(root)
+		require.Zero(t, code, out)
+	}
+	pruned := func(root string) {
+		out, code := traverse(root)
+		require.Equal(t, 1, code, out)
+		require.Contains(t, out, "Failed to open trie")
+	}
+	headComplete := func() {
+		out, code := traverse()
+		require.Zero(t, code, out)
+	}
+
+	key := makefakegenesis.FakeKey(1)
+	from := crypto.PubkeyToAddress(key.PublicKey)
+	// session runs a validator node, sends the transactions one block after
+	// another, and returns the state roots of the genesis block, of the block
+	// before the first transaction and of the block of each transaction.
+	session := func(txs int) []string {
+		script := fmt.Sprintf(`
+			// the node may already hold this key, under fakePassword
+			try { personal.importRawKey("%[1]s", "%[3]s") } catch (e) {}
+			function root(n) { console.log("STATEROOT " + vc.getBlock(n).stateRoot) }
+			function send() {
+				var hash = personal.sendTransaction({from: "%[2]s", to: "0x00000000000000000000000000000000000000aa", value: 1}, "%[3]s")
+				for (var i = 0; i < 120; i++) {
+					var receipt = vc.getTransactionReceipt(hash)
+					if (receipt) { root(receipt.blockNumber); return }
+					admin.sleep(1)
+				}
+				throw new Error("no receipt")
+			}
+			root(1)
+			root("latest")
+			for (var n = 0; n < %[4]d; n++) { send() }
+		`, hex.EncodeToString(crypto.FromECDSA(key)), from.Hex(), fakePassword, txs)
+		// --gcmode archive writes the state of every block to the database.
+		cmd := command("--gcmode", "archive", "--port", "0", "--maxpeers", "0", "--nodiscover", "--nat", "none",
+			"console", "--exec", script)
+		// GORACE=exitcode=0 applies only to this setup console. It suppresses
+		// race-related exit failures for this child, including #111.
+		// CombinedOutput captures its diagnostics. Remove the override when the
+		// go-vinu fix for #111 lands.
+		cmd.Env = append(os.Environ(), "GORACE=exitcode=0")
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+		var roots []string
+		for _, m := range regexp.MustCompile(`STATEROOT (0x[0-9a-f]{64})`).FindAllStringSubmatch(string(out), -1) {
+			roots = append(roots, m[1])
+		}
+		require.Len(t, roots, txs+2, string(out))
+		return roots
+	}
+
+	roots := session(2)
+	genesis, historical := roots[0], roots[2]
+	require.NotEqual(t, genesis, historical)
+	require.NotEqual(t, historical, roots[3], "the head state must differ from the historical one")
+	require.NotEqual(t, genesis, roots[3])
+	present(genesis)
+	present(historical)
+	headComplete()
 
 	tmp := filepath.Join(datadir, "tmp")
 	other := filepath.Join(tmp, "gossip", "CURRENT")
 	otherContent := []byte("not this command's file")
 	require.NoError(t, os.MkdirAll(filepath.Dir(other), 0700))
 	require.NoError(t, os.WriteFile(other, otherContent, 0600))
-	for _, tt := range []struct {
-		args          string
-		log           string
-		keepsGenesis  bool
-		exact         bool
-		ok            bool
-		cleansStaging bool
-	}{
-		{"snapshot prune-state 1 2", "too many arguments", false, false, false, false},
-		{"snapshot prune-state --prune.exact", "State pruning successful", false, true, true, true},
-		{"snapshot prune-state --prune.genesis=false", "State pruning successful", true, false, true, true},
-		{"snapshot prune-state --prune.exact --prune.genesis=false", "State pruning successful", true, true, true, true},
-		{"snapshot prune-state", "State pruning successful", false, false, true, true},
-	} {
-		// left by an interrupted --prune.exact run: a real LevelDB set, so
-		// it carries this package's own ownership marker, same as a
-		// genuinely interrupted prune would.
-		_, closer, err := evmpruner.NewLevelDBSet(filepath.Join(tmp, evmpruner.ExactSetName))
-		require.NoError(t, err)
-		require.NoError(t, closer.Close())
-
-		out, err := opera(strings.Fields(tt.args)...)
-		require.Equal(t, tt.ok, err == nil, out)
-		require.Contains(t, out, tt.log)
-		if tt.keepsGenesis {
-			require.Contains(t, out, excludingGenesis)
-		} else {
-			require.NotContains(t, out, excludingGenesis)
-		}
-		if tt.ok {
-			if tt.exact {
-				require.Contains(t, out, exactLog)
-				require.NotContains(t, out, bloomLog)
-			} else {
-				require.Contains(t, out, bloomLog)
-				require.NotContains(t, out, exactLog)
-			}
-		}
-		require.FileExists(t, other)
+	unrelatedSurvives := func() {
 		content, err := os.ReadFile(other)
 		require.NoError(t, err)
 		require.Equal(t, otherContent, content, "an unrelated file in tmp must survive byte for byte")
-		entries, err := os.ReadDir(tmp)
+	}
+	staging := filepath.Join(tmp, evmpruner.ExactSetName)
+	bloomFile := filepath.Join(tmp, "statebloom."+common.Hash{1}.Hex()+".bf.gz")
+	// interrupted leaves what an interrupted prune leaves in tmp: a set with
+	// this package's ownership marker, and a filter file of an older version.
+	interrupted := func() {
+		_, closer, err := evmpruner.NewLevelDBSet(staging)
 		require.NoError(t, err)
-		if tt.cleansStaging {
-			require.Len(t, entries, 1, "only the gossip folder is left")
-		} else {
-			// An invalid invocation must leave the leftover staging
-			// directory exactly as it found it: it never got far enough to
-			// even look at it.
-			require.Len(t, entries, 2, "the invalid call must not have touched the interrupted prune's leftovers")
-			require.DirExists(t, filepath.Join(tmp, evmpruner.ExactSetName))
-			require.NoError(t, os.RemoveAll(filepath.Join(tmp, evmpruner.ExactSetName)))
-		}
+		require.NoError(t, closer.Close())
+		require.NoError(t, os.WriteFile(bloomFile, nil, 0600))
+	}
+	untouched := func() {
+		require.DirExists(t, staging, "a refused run must not remove anything")
+		require.FileExists(t, bloomFile, "a refused run must not remove anything")
+		unrelatedSurvives()
 	}
 
+	interrupted()
+	out, code := opera("snapshot", "prune-state", "1", "2")
+	require.Equal(t, 1, code, out)
+	require.Contains(t, out, "too many arguments")
+	untouched()
+	present(historical)
+
+	// The rows that keep the genesis state come first: the others remove it.
+	for _, tt := range []struct {
+		args  []string
+		keeps bool
+		exact bool
+	}{
+		{[]string{"--prune.exact", "--prune.genesis=false"}, true, true},
+		{[]string{"--prune.genesis=false"}, true, false},
+		{[]string{"--prune.exact"}, false, true},
+		{nil, false, false},
+	} {
+		interrupted()
+		out, code := opera(append([]string{"snapshot", "prune-state"}, tt.args...)...)
+		require.Zero(t, code, out)
+		require.Contains(t, out, success)
+		if tt.keeps {
+			require.Contains(t, out, excludingGenesis)
+			present(genesis)
+		} else {
+			require.NotContains(t, out, excludingGenesis)
+			pruned(genesis)
+		}
+		if tt.exact {
+			require.Contains(t, out, exactLog)
+			require.NotContains(t, out, bloomLog)
+		} else {
+			require.Contains(t, out, bloomLog)
+			require.NotContains(t, out, exactLog)
+		}
+		pruned(historical)
+		headComplete()
+		unrelatedSurvives()
+		entries, err := os.ReadDir(tmp)
+		require.NoError(t, err)
+		require.Len(t, entries, 1, "only the gossip folder is left")
+	}
+
+	// The genesis state is gone now. Make a new stale state, then ask to keep
+	// the genesis state.
+	stale := session(1)[1]
+	interrupted()
+	out, code = opera("snapshot", "prune-state", "--prune.genesis=false")
+	require.Equal(t, 1, code, out)
+	require.Contains(t, out, "the genesis state isn't available to keep; leave out --prune.genesis=false to continue")
+	require.NotContains(t, out, "Deleting old states")
+	untouched()
+	present(stale)
+	headComplete()
+
+	out, code = opera("snapshot", "prune-state")
+	require.Zero(t, code, out)
+	pruned(stale)
+
 	require.NoError(t, os.RemoveAll(filepath.Dir(other)))
-	out, err := opera("snapshot", "prune-state")
-	require.NoError(t, err, out)
+	out, code = opera("snapshot", "prune-state")
+	require.Zero(t, code, out)
 	require.NoDirExists(t, tmp)
 }
 
@@ -134,7 +223,8 @@ func TestGenesisKeepRootRequiresTheState(t *testing.T) {
 		}
 		return nil
 	}
-	has := func(from hash.Hash) bool { return from == block.Root }
+	// like Store.HasStateDB, which opens the zero root as an empty state
+	has := func(from hash.Hash) bool { return from == block.Root || from == hash.Hash{} }
 
 	root, err := genesisKeepRoot(false, &index, getBlock, has)
 	require.NoError(t, err)

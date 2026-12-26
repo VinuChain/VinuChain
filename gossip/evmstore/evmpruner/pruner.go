@@ -395,7 +395,12 @@ func (p *Pruner) Prune(root common.Hash) error {
 
 // extractGenesis loads the genesis state and commits all the state entries
 // into the given bloomfilter.
-func extractGenesis(db ethdb.Database, root common.Hash, stateBloom ethdb.KeyValueWriter) error {
+func extractGenesis(db ethdb.Database, root common.Hash, stateBloom ethdb.KeyValueWriter) (err error) {
+	defer func() {
+		if err != nil {
+			err = fmt.Errorf("the genesis state is incomplete: %w; leave out --prune.genesis=false to continue", err)
+		}
+	}()
 	if root == (common.Hash{}) {
 		return nil
 	}
@@ -442,7 +447,7 @@ func extractGenesis(db ethdb.Database, root common.Hash, stateBloom ethdb.KeyVal
 				// genesis account that already lost its code can't still
 				// report a successful prune.
 				if len(rawdb.ReadCode(db, codeHash)) == 0 {
-					return fmt.Errorf("genesis contract code %s is unavailable; leave out --prune.genesis=false to continue", codeHash)
+					return fmt.Errorf("genesis contract code %s is unavailable", codeHash)
 				}
 				_ = stateBloom.Put(acc.CodeHash, nil)
 			}

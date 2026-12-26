@@ -3,6 +3,7 @@ package integration
 import (
 	"os"
 	"path"
+	"runtime"
 	"testing"
 
 	"github.com/Fantom-foundation/lachesis-base/abft"
@@ -78,6 +79,29 @@ func TestDropAllDBs(t *testing.T) {
 	require.FileExists(t, found)
 	require.False(t, isInterrupted(chaindata))
 	require.True(t, FirstLaunchPending(chaindata))
+}
+
+// The marker goes last: when a database can't be removed, the next start must
+// still see an unfinished first start and try again.
+func TestDropAllDBsKeepsTheMarkerWhenARemovalFails(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs a directory whose contents can't be removed")
+	}
+	chaindata := path.Join(t.TempDir(), "chaindata")
+	MakeDBDirs(chaindata)
+	setGenesisProcessing(chaindata)
+	locked := path.Join(chaindata, "leveldb-fsh", "locked")
+	require.NoError(t, os.Mkdir(locked, 0700))
+	require.NoError(t, os.WriteFile(path.Join(locked, "file"), nil, 0600))
+	require.NoError(t, os.Chmod(locked, 0500))
+	t.Cleanup(func() { _ = os.Chmod(locked, 0700) })
+
+	require.Error(t, dropAllDBs(chaindata))
+	require.True(t, isInterrupted(chaindata), "the marker must survive a failed removal")
+
+	require.NoError(t, os.Chmod(locked, 0700))
+	require.NoError(t, dropAllDBsIfInterrupted(chaindata))
+	require.NoDirExists(t, chaindata)
 }
 
 // dropAllDBs must refuse a symlinked chaindataDir rather than clean up
