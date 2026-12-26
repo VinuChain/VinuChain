@@ -274,14 +274,18 @@ func MakeEngine(chaindataDir string, g *genesis.Genesis, cfg Configs) (*abft.Lac
 		}
 	}
 
-	dropAllDBsIfInterrupted(chaindataDir)
+	if err := dropAllDBsIfInterrupted(chaindataDir); err != nil {
+		utils.Fatalf("Failed to clean up an interrupted first start: %v", err)
+	}
 	firstLaunch := FirstLaunchPending(chaindataDir)
 	MakeDBDirs(chaindataDir)
 
 	engine, vecClock, gdb, cdb, blockProc, closeDBs, err := makeEngine(chaindataDir, g, firstLaunch, cfg)
 	if err != nil {
 		if firstLaunch {
-			dropAllDBs(chaindataDir)
+			if dropErr := dropAllDBs(chaindataDir); dropErr != nil {
+				log.Error("Failed to clean up after a failed first start", "err", dropErr)
+			}
 		}
 		utils.Fatalf("Failed to make engine: %v", err)
 	}

@@ -49,15 +49,21 @@ func TestMakeEngineIgnoresOtherFiles(t *testing.T) {
 	start(false)
 }
 
-// A first start that fails removes its databases, but not a lost+found folder.
+// A first start that fails removes its own databases, but never an
+// unrelated file or folder it finds alongside them, and never a lost+found
+// folder either way.
 func TestDropAllDBs(t *testing.T) {
 	chaindata := path.Join(t.TempDir(), "chaindata")
 	MakeDBDirs(chaindata)
 	require.True(t, FirstLaunchPending(chaindata))
-	other := path.Join(chaindata, "other")
-	require.NoError(t, os.WriteFile(other, nil, 0600))
+	other := path.Join(chaindata, "backup")
+	require.NoError(t, os.WriteFile(other, []byte("not this node's"), 0600))
 	require.False(t, FirstLaunchPending(chaindata))
-	dropAllDBs(chaindata)
+	require.Error(t, dropAllDBs(chaindata), "an unrecognized entry must refuse, not guess")
+	require.FileExists(t, other, "refusing must not have deleted anything else either")
+	require.DirExists(t, path.Join(chaindata, "leveldb-fsh"))
+	require.NoError(t, os.Remove(other))
+	require.NoError(t, dropAllDBs(chaindata))
 	require.NoDirExists(t, chaindata)
 
 	MakeDBDirs(chaindata)
@@ -65,11 +71,50 @@ func TestDropAllDBs(t *testing.T) {
 	found := path.Join(chaindata, lostAndFound, "#1")
 	require.NoError(t, os.Mkdir(path.Dir(found), 0700))
 	require.NoError(t, os.WriteFile(found, []byte{1}, 0600))
-	dropAllDBsIfInterrupted(chaindata)
+	require.NoError(t, dropAllDBsIfInterrupted(chaindata))
 	entries, err := os.ReadDir(chaindata)
 	require.NoError(t, err)
 	require.Len(t, entries, 1)
 	require.FileExists(t, found)
 	require.False(t, isInterrupted(chaindata))
 	require.True(t, FirstLaunchPending(chaindata))
+}
+
+// dropAllDBs must refuse a symlinked chaindataDir rather than clean up
+// whatever its target actually holds.
+func TestDropAllDBsRefusesASymlinkedChaindata(t *testing.T) {
+	dir := t.TempDir()
+	target := path.Join(dir, "target")
+	MakeDBDirs(target)
+	setGenesisProcessing(target)
+	outside := path.Join(target, "leveldb-fsh", "someone-elses-file")
+	require.NoError(t, os.WriteFile(outside, []byte("do not touch"), 0600))
+
+	link := path.Join(dir, "chaindata")
+	require.NoError(t, os.Symlink(target, link))
+
+	require.Error(t, dropAllDBs(link))
+	require.FileExists(t, outside, "the symlink's target must be untouched")
+	_, err := os.Lstat(link)
+	require.NoError(t, err, "the symlink itself is left alone too")
+}
+
+// dropAllDBsIfInterrupted does nothing to a healthy, already-initialized
+// node, a lost+found folder or a symlinked chaindataDir included: it must
+// never even look at those unless the "unfinished" marker says this is an
+// interrupted first start.
+func TestDropAllDBsIfInterruptedLeavesAHealthyNodeAlone(t *testing.T) {
+	dir := t.TempDir()
+	target := path.Join(dir, "target")
+	MakeDBDirs(target)
+	require.NoError(t, os.Mkdir(path.Join(target, lostAndFound), 0700))
+	kept := path.Join(target, "leveldb-fsh", "real-data")
+	require.NoError(t, os.WriteFile(kept, []byte("state"), 0600))
+
+	link := path.Join(dir, "chaindata")
+	require.NoError(t, os.Symlink(target, link))
+
+	require.False(t, isInterrupted(link))
+	require.NoError(t, dropAllDBsIfInterrupted(link))
+	require.FileExists(t, kept)
 }
