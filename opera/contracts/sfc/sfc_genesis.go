@@ -4,12 +4,10 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 )
 
-// GetGenesisContractBin returns the V1 SFC bytecode used during genesis creation.
-// The V2 bytecode (GetContractBin) is applied later as a runtime upgrade when the
-// SfcV2 flag activates. The V1 bytecode must be used for genesis because:
-//   - It accepts pubkeys with the VinuChain type prefix (66 bytes) that the genesis
-//     tx builder produces via PubKey.Bytes().
-//   - It does not impose ordering constraints between sealEpoch and sealEpochValidators.
+// GetGenesisContractBin returns the V1 SFC bytecode, which runs the genesis
+// transactions. If SfcV2 is on, ExecuteGenesisTxs then installs GetLatestContractBin().
+// The latest bytecode can't run them all: genesis seals an epoch before any validators
+// are set, and its sealEpoch reverts with "validators not sealed yet".
 //
 // Built from opera-sfc c1d33c81f74abf82c0e22807f16e609578e10ad8,
 // solc 0.5.17+commit.d19bba13.Emscripten.clang, optimize-runs 200

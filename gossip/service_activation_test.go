@@ -270,6 +270,11 @@ func TestSfcV2PatchesActivateOnTestnet(t *testing.T) {
 
 			rules := opera.VinuChainTestNetRules()
 			*tc.flag(&rules.Upgrades) = false
+			if tc.name == "patch 10" {
+				// A new network starts with the patch 10 bytecode. Turn off patch 9 too:
+				// the seal installs 9 before 10, so only patch 10 can bring it back.
+				rules.Upgrades.SfcV2Patch9 = false
+			}
 			env := newTestEnvWithRules(2, 3, rules)
 			defer env.Close()
 
@@ -278,9 +283,7 @@ func TestSfcV2PatchesActivateOnTestnet(t *testing.T) {
 			require.True(t, *tc.flag(&bs.DirtyRules.Upgrades), "startup must stage the patch")
 
 			patchBin := tc.bin()
-			code, err := env.CodeAt(context.TODO(), sfc.ContractAddress, nil)
-			require.NoError(t, err)
-			require.False(t, bytes.Equal(code, patchBin), "the SFC must not have the patch bytecode before the seal")
+			requireSfcCode(t, env, sfc.GetLatestContractBin())
 
 			sealTestEpoch(t, env)
 
