@@ -326,19 +326,23 @@ func TestOracle_SuggestTip(t *testing.T) {
 	gpo.backend = backend
 
 	// No free gas power: 25 times the 1 GWei minimum price, less that minimum.
+	start := time.Now()
 	require.Equal(t, "24000000000", gpo.SuggestTip(AsDefaultCertainty).String())
 
-	// All gas power is free now, so a newly calculated tip is 0. The cached one
-	// is returned until it is too old, even in a later block.
-	backend.block++
-	backend.totalGasPowerLeft = 2 * gpo.maxTotalGasPower().Uint64()
+	// The tip is cached with the time of the call.
 	require.Equal(t, 1, gpo.tCache.Len())
 	key := gpo.tCache.Keys()[0]
-	cached, _ := gpo.tCache.Peek(key)
-	tip := cached.(tipCache).tip
-	gpo.tCache.Add(key, tipCache{upd: time.Now().Add(time.Hour), tip: tip})
+	entry, _ := gpo.tCache.Peek(key)
+	cached := entry.(tipCache)
+	require.WithinRange(t, cached.upd, start, time.Now())
+
+	// Twice the maximum gas power is free now, so a newly calculated tip is 0.
+	// The cached one is returned until it is too old, even in a later block.
+	backend.block++
+	backend.totalGasPowerLeft = 2 * gpo.maxTotalGasPower().Uint64()
+	gpo.tCache.Add(key, tipCache{upd: time.Now().Add(time.Hour), tip: cached.tip})
 	require.Equal(t, "24000000000", gpo.SuggestTip(AsDefaultCertainty).String())
-	gpo.tCache.Add(key, tipCache{upd: time.Now().Add(-statUpdatePeriod), tip: tip})
+	gpo.tCache.Add(key, tipCache{upd: time.Now().Add(-statUpdatePeriod), tip: cached.tip})
 	require.Equal(t, "0", gpo.SuggestTip(AsDefaultCertainty).String())
 
 	// With no backend the oracle must return zero without panicking.

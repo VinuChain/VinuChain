@@ -107,7 +107,8 @@ type EventSystem struct {
 // parses and filters them. It uses the all map to retrieve filter changes. The
 // work loop holds its own index that is used to forward events to filters.
 //
-// The returned manager has a loop that needs to be stopped with the Stop function.
+// The returned manager has a loop that runs until one of its subscriptions to
+// the backend ends.
 func NewEventSystem(backend Backend) *EventSystem {
 	m := &EventSystem{
 		backend:   backend,
