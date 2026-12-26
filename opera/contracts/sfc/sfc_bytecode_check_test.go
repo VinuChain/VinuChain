@@ -19,8 +19,8 @@ func TestPatchDigests(t *testing.T) {
 	}
 }
 
-// TestLatestContractBinIsPinned checks that the bytecode for networks that turn on
-// SfcV2, or start with it on, is the newest one in the table.
+// TestLatestContractBinIsPinned checks that the bytecode a network gets when it turns
+// on SfcV2 is the newest one in the table.
 func TestLatestContractBinIsPinned(t *testing.T) {
 	newest := patchDigests[len(patchDigests)-1]
 	require.NoError(t, checkDigest(GetLatestContractBin(), newest.sha256))
