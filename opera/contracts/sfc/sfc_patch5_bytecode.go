@@ -36,7 +36,7 @@ import (
 // is governance-driven (deactivateValidator path), not bytecode-driven.
 //
 // Validity of the compiled asset is enforced at opera binary startup via
-// EnforcePatch5StartupCheck (wired from cmd/opera/launcher/patch5_startup_check.go).
+// EnforcePatch5StartupCheck (wired from cmd/opera/launcher/startup_checks.go).
 // A build whose Patch5 bytes are still the scaffolding placeholder, all
 // zero, below the minimum SFC size, or byte-identical to Patch4 refuses to
 // start the node rather than crashing at on-chain re-flash time.
