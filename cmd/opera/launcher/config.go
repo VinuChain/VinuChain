@@ -40,10 +40,10 @@ var (
 		Action:      utils.MigrateFlags(dumpConfig),
 		Name:        "dumpconfig",
 		Usage:       "Show configuration values",
-		ArgsUsage:   "",
+		ArgsUsage:   "[<filename>]",
 		Flags:       append(nodeFlags, testFlags...),
 		Category:    "MISCELLANEOUS COMMANDS",
-		Description: `The dumpconfig command shows configuration values.`,
+		Description: `The dumpconfig command shows configuration values, or writes them to a file if you give a filename.`,
 	}
 	checkConfigCommand = cli.Command{
 		Action:      utils.MigrateFlags(checkConfig),

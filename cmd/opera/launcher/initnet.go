@@ -124,9 +124,6 @@ func newVinuChainNetwork(ctx *cli.Context) error {
 			return err
 		}
 		validators = append(validators, *val)
-		if err := ctx.GlobalSet(DataDirFlag.Name, origDatadir); err != nil {
-			return err
-		}
 	}
 
 	epoch := idx.Epoch(2)

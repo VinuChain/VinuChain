@@ -101,11 +101,11 @@ func TestDumpConfig(t *testing.T) {
 	check.ExpectExit()
 	require.Zero(t, check.ExitStatus(), check.StderrText())
 
-	if runtime.GOOS != "linux" {
-		t.Skip("needs /dev/full, where every write fails")
+	// On Linux, every write to /dev/full fails.
+	if runtime.GOOS == "linux" {
+		full := exec(t, "dumpconfig", "/dev/full")
+		full.ExpectExit()
+		require.Equal(t, 1, full.ExitStatus())
+		require.Contains(t, full.StderrText(), "no space left on device")
 	}
-	full := exec(t, "dumpconfig", "/dev/full")
-	full.ExpectExit()
-	require.Equal(t, 1, full.ExitStatus())
-	require.Contains(t, full.StderrText(), "no space left on device")
 }

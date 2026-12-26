@@ -32,7 +32,14 @@ var (
 // always print out progress. This avoids the user wondering what's going on.
 const statsReportLimit = 8 * time.Second
 
-func exportEvents(ctx *cli.Context) error {
+// closeAndKeepErr closes c. If err holds no error yet, it stores the one from closing.
+func closeAndKeepErr(c io.Closer, err *error) {
+	if closeErr := c.Close(); *err == nil {
+		*err = closeErr
+	}
+}
+
+func exportEvents(ctx *cli.Context) (err error) {
 	if len(ctx.Args()) < 1 {
 		utils.Fatalf("This command requires an argument.")
 	}
@@ -50,12 +57,13 @@ func exportEvents(ctx *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = fh.Close() }()
+	defer closeAndKeepErr(fh, &err)
 
 	var writer io.Writer = fh
 	if strings.HasSuffix(fn, ".gz") {
-		writer = gzip.NewWriter(writer)
-		defer func() { _ = writer.(*gzip.Writer).Close() }()
+		gz := gzip.NewWriter(writer)
+		defer closeAndKeepErr(gz, &err) // writes the last data
+		writer = gz
 	}
 
 	from := idx.Epoch(1)
@@ -118,7 +126,7 @@ func exportTo(w io.Writer, gdb *gossip.Store, from, to idx.Epoch) (err error) {
 	return
 }
 
-func exportEvmKeys(ctx *cli.Context) error {
+func exportEvmKeys(ctx *cli.Context) (err error) {
 	if len(ctx.Args()) < 1 {
 		utils.Fatalf("This command requires an argument.")
 	}
@@ -136,7 +144,7 @@ func exportEvmKeys(ctx *cli.Context) error {
 		return err
 	}
 	keysDB := batched.Wrap(keysDB_)
-	defer func() { _ = keysDB.Close() }()
+	defer closeAndKeepErr(keysDB, &err) // writes the last keys
 
 	it := gdb.EvmStore().EvmDb.NewIterator(nil, nil)
 	// iterate only over MPT data
@@ -148,6 +156,9 @@ func exportEvmKeys(ctx *cli.Context) error {
 		if err := keysDB.Put(it.Key(), []byte{0}); err != nil {
 			return err
 		}
+	}
+	if err := it.Error(); err != nil {
+		return err
 	}
 	log.Info("Exported EVM keys", "dir", fn)
 	return nil
