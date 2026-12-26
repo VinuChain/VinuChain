@@ -3,6 +3,7 @@ package launcher
 import (
 	"bytes"
 	"flag"
+	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -88,6 +89,49 @@ func TestGCModeHelpShowsRealDefault(t *testing.T) {
 	got, err := gossipStoreConfigWithFlags(cli.NewContext(nil, flags, nil), defaults)
 	require.NoError(t, err)
 	require.Equal(t, defaults, got)
+}
+
+// --tracenode=false must turn tracing off, and without the flag the config file decides.
+func TestTraceNodeFlag(t *testing.T) {
+	for _, tc := range []struct {
+		flag     string
+		inConfig bool
+		want     bool
+	}{
+		{flag: "", inConfig: false, want: false},
+		{flag: "", inConfig: true, want: true},
+		{flag: "true", inConfig: false, want: true},
+		{flag: "true", inConfig: true, want: true},
+		{flag: "false", inConfig: false, want: false},
+		{flag: "false", inConfig: true, want: false},
+	} {
+		flags := flag.NewFlagSet("", flag.ContinueOnError)
+		TraceNodeFlag.Apply(flags)
+		if tc.flag != "" {
+			require.NoError(t, flags.Set(TraceNodeFlag.Name, tc.flag))
+		}
+
+		cfg := gossip.DefaultStoreConfig(cachescale.Identity)
+		cfg.TraceTransactions = tc.inConfig
+		got, err := gossipStoreConfigWithFlags(cli.NewContext(nil, flags, nil), cfg)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, got.TraceTransactions, "flag %q, config %v", tc.flag, tc.inConfig)
+	}
+}
+
+// The command line wins over a config file that turns tracing on.
+func TestTraceNodeFlagOverridesConfigFile(t *testing.T) {
+	dir := t.TempDir()
+	in, out := filepath.Join(dir, "in.toml"), filepath.Join(dir, "out.toml")
+	require.NoError(t, os.WriteFile(in, []byte("[OperaStore]\nTraceTransactions = true\n"), 0600))
+
+	dump := exec(t, "--config", in, "--tracenode=false", "dumpconfig", out)
+	dump.ExpectExit()
+	require.Zero(t, dump.ExitStatus(), dump.StderrText())
+
+	var got config
+	require.NoError(t, loadAllConfigs(out, &got))
+	require.False(t, got.OperaStore.TraceTransactions)
 }
 
 // dumpconfig must write a file that the node can read, and report a failed write.

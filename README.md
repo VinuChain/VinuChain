@@ -90,6 +90,8 @@ Export your current configuration:
 $ opera --your-favourite-flags dumpconfig
 ```
 
+`--tracenode` enables transaction trace recording. `--tracenode=false` disables it, even if `[OperaStore]` sets `TraceTransactions = true`. Earlier versions enabled recording whenever the flag was present.
+
 ### Validator
 
 Create a new validator private key:
