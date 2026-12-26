@@ -8,6 +8,10 @@
 # Idempotent: with no new tags it is a no-op. Existing (possibly hand-curated)
 # entries are never modified.
 #
+# An entry lists every commit subject except those that start with docs, test(s),
+# ci, lint, chore or refactor. Edit the result by hand before tagging: keep what
+# matters to users and node operators.
+#
 #   scripts/gen-changelog.sh           update CHANGELOG.md in place
 #   scripts/gen-changelog.sh --check    exit 1 if any tag lacks an entry (CI/dev)
 set -euo pipefail
@@ -51,7 +55,7 @@ for t in "${desc[@]}"; do                 # newest-first so inserted block is or
   date="$(git log -1 --format=%as "$t")"
   prev="$(prev_of "$t")"
   if [[ -n "$prev" ]]; then
-    subs="$(git log --no-merges --pretty='- %s' "${prev}..${t}" | grep -E '^- (feat|fix|perf|ci|refactor|chore\(release\))' || true)"
+    subs="$(git log --no-merges --pretty='- %s' "${prev}..${t}" | grep -vE '^- (docs|tests?|ci|lint|chore|refactor)(\(.*\))?:' || true)"
   else
     subs="- Initial elemont release."
   fi
