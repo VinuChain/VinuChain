@@ -183,16 +183,18 @@ func (b *GenesisBuilder) ExecuteGenesisTxs(blockProc BlockProc, genesisTxs types
 		txListener.Update(bs, es)
 	}
 
-	// Execute post-internal transactions
-	internalTxs := blockProc.PostTxTransactor.PopInternalTxs(blockCtx, bs, es, sealing, b.tmpStateDB)
-	evmProcessor.Execute(internalTxs)
-
-	// The genesis transactions need the V1 staking contract. A network that starts
-	// with SfcV2 on never reaches the epoch seal that installs V2, so install it
-	// here, before Finalize saves the state.
+	// The transactions above need the V1 staking contract. A network that starts with
+	// SfcV2 on never switches it on at an epoch seal, so install the latest contract
+	// here, at the same step as that seal. It must come before the post-internal
+	// transactions: they record the epoch, and with V1's records the validators would
+	// lose their commission for it.
 	if es.Rules.Upgrades.SfcV2 {
 		b.tmpStateDB.SetCode(sfc.ContractAddress, sfc.GetLatestContractBin())
 	}
+
+	// Execute post-internal transactions
+	internalTxs := blockProc.PostTxTransactor.PopInternalTxs(blockCtx, bs, es, sealing, b.tmpStateDB)
+	evmProcessor.Execute(internalTxs)
 
 	evmBlock, skippedTxs, receipts := evmProcessor.Finalize()
 	for i, r := range receipts {

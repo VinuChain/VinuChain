@@ -80,8 +80,8 @@ func FakeGenesisStoreWithRulesAndStart(num idx.Validator, balance, stake *big.In
 	builder.SetCode(driver.ContractAddress, driver.GetContractBin())
 	// pre deploy NodeDriverAuth
 	builder.SetCode(driverauth.ContractAddress, driverauth.GetContractBin())
-	// pre deploy SFC V1 bytecode for genesis initialization (initializeAll uses V1 ABI).
-	// If SfcV2 is active, ExecuteGenesisTxs then installs the latest V2 bytecode.
+	// pre deploy the V1 SFC, because the latest one can't run the genesis epoch seal.
+	// If SfcV2 is on, ExecuteGenesisTxs then installs the latest one.
 	builder.SetCode(sfc.ContractAddress, sfc.GetGenesisContractBin())
 	// set non-zero code for pre-compiled contracts
 	builder.SetCode(evmwriter.ContractAddress, []byte{0})
@@ -222,8 +222,8 @@ func VinuChainTestGenesisStoreWithRulesAndStart(balance, stake *big.Int, rules o
 	builder.SetCode(driver.ContractAddress, driver.GetContractBin())
 	// pre deploy NodeDriverAuth
 	builder.SetCode(driverauth.ContractAddress, driverauth.GetContractBin())
-	// pre deploy SFC V1 bytecode for genesis initialization (initializeAll uses V1 ABI).
-	// If SfcV2 is active, ExecuteGenesisTxs then installs the latest V2 bytecode.
+	// pre deploy the V1 SFC, because the latest one can't run the genesis epoch seal.
+	// If SfcV2 is on, ExecuteGenesisTxs then installs the latest one.
 	builder.SetCode(sfc.ContractAddress, sfc.GetGenesisContractBin())
 	// set non-zero code for pre-compiled contracts
 	builder.SetCode(evmwriter.ContractAddress, []byte{0})
