@@ -517,7 +517,6 @@ func (pc *PaybackCache) GetAvailablePaybackByAddress(address common.Address, evm
 	pc.mu.RUnlock()
 	if !processing {
 		log.Crit("GetAvailablePaybackByAddress called outside block processing")
-		return payback
 	}
 
 	if address == (common.Address{}) {
