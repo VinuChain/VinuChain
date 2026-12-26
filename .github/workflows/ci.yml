@@ -465,7 +465,7 @@ jobs:
     name: changelog entry (release tags)
     runs-on: ubuntu-latest
     # Runs only on vX.Y.Z release-tag pushes: a release must carry its CHANGELOG
-    # entry. Generate it locally with scripts/gen-changelog.sh before tagging.
+    # entry. Generate it locally with scripts/gen-changelog.sh before pushing the tag.
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
       - name: Checkout

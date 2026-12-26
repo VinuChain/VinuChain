@@ -40,10 +40,19 @@ Hard forks are gated by boolean flags in `opera.Upgrades`. Each flag enables con
 |------|----------------|
 | `Berlin` | EIP-2565, EIP-2929, EIP-2718, EIP-2930 |
 | `London` | EIP-1559 base fee, EIP-3529 |
+| `Shanghai` | Warm coinbase, `PUSH0`, initcode size limit and gas cost |
+| `Cancun` | Transient storage (`TLOAD`/`TSTORE`), `MCOPY` and the EIP-6780 `SELFDESTRUCT` limits, without blob transactions |
+| `Prague` | EIP-7702 set-code transactions |
+| `VinuBLS12381` | EIP-2537 BLS12-381 precompiles |
+| `VinuLatestEVM` | `P256VERIFY`, `CLZ`, new `MODEXP` limits and prices, EIP-7825 gas cap per transaction |
 | `Llr` | Lightweight Lachesis revision |
 | `Podgorica` | Fee refund / payback system |
 | `SfcV2` | SFC V2 contract upgrade, 30% base fee burn |
 | `Elemont` | Consensus fixes: NoCheaters merged view, epoch boundary hardening |
+| `ElemontPubkeyValidation` | Rejects validators with a malformed public key at the epoch seal |
+| `PaybackV2` | Moves the fee refund system to the second quota contract |
+
+Mainnet and testnet have all of these. Testnet also has `SfcV2Patch` to `SfcV2Patch10` and `PaybackV2Patch`, which corrected contracts that were already live there.
 
 ## Building the source
 
@@ -59,13 +68,15 @@ The build output is `build/opera`.
 
 ### Launching a network
 
-You will need a genesis file to join a network, which may be found at https://drive.google.com/drive/folders/1_LKq9ljXYwH4LkxO-6e8UnVgiWncGCBH?usp=sharing
+To join mainnet or testnet, restore a chain data snapshot first: see [Bootstrap the Chain Data](https://vinu.gitbook.io/vinuchain/technical-docs/nodes-and-validators/read-only-node#bootstrap-the-chain-data). Don't use a genesis file from before the network upgrades: a node started from one can't follow the network.
 
-Launching a readonly (non-validator) node:
+Then launch a read-only (non-validator) node on the restored data:
 
 ```shell
-$ opera --genesis file.g
+$ opera --datadir /path/to/datadir
 ```
+
+If a mainnet node missed the August 2026 upgrade, follow the [snapshot recovery guide](https://vinu.gitbook.io/vinuchain/technical-docs/vinuchain-mainnet/snapshot-recovery).
 
 ### Configuration
 
@@ -107,16 +118,10 @@ $ opera --nat extip:1.2.3.4
 
 ### Running testnet
 
-The network is specified by its genesis file:
+The restored snapshot decides which network the node joins. Use a separate datadir for testnet to avoid collisions:
 
 ```shell
-$ opera --genesis /path/to/testnet.g
-```
-
-Use a separate datadir for testnet to avoid collisions:
-
-```shell
-$ opera --genesis /path/to/testnet.g --datadir /path/to/datadir
+$ opera --datadir /path/to/datadir
 $ opera --datadir /path/to/datadir account new
 $ opera --datadir /path/to/datadir attach
 ```
