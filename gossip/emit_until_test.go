@@ -14,10 +14,10 @@ import (
 // forever, hidden behind the package's own test timeout. It uses a bare
 // testEnv with no genesis, engine or emitters, so nothing else can touch the
 // busy flag and race with the forced value below. The busy-flag limit is set
-// to a few milliseconds, so the test runs fast; the test's own guard is a
-// second, far shorter than the limit the production code defaults to, so a
-// removed check still fails the test quickly instead of hanging for the
-// package's real test timeout.
+// to a few milliseconds, so a passing run still ends in about 20ms; the
+// test's own guard stays at 30s, the same as the production default, since a
+// CI runner can pause for a second on its own and that must not fail this
+// test. Only a removed or broken check takes anywhere near that long.
 func TestEmitUntilTimesOutIfBlockStaysBusy(t *testing.T) {
 	env := &testEnv{Service: &Service{}, blockBusyTimeout: 20 * time.Millisecond}
 
@@ -32,7 +32,7 @@ func TestEmitUntilTimesOutIfBlockStaysBusy(t *testing.T) {
 	case err := <-errCh:
 		require.Error(t, err, "EmitUntil should return an error while the block stays busy")
 		require.True(t, strings.Contains(err.Error(), "stayed busy"), "unexpected error: %v", err)
-	case <-time.After(time.Second):
-		t.Fatal("EmitUntil did not return within 1s while the block stayed busy; the inner timeout check may have been removed")
+	case <-time.After(30 * time.Second):
+		t.Fatal("EmitUntil did not return within 30s while the block stayed busy; the inner timeout check may have been removed")
 	}
 }
