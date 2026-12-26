@@ -198,6 +198,9 @@ func dropAllDBs(chaindataDir string) error {
 			return err
 		}
 	}
+	// Only succeeds when chaindataDir is now actually empty, i.e. there was
+	// no lost+found to keep it non-empty on purpose.
+	_ = os.Remove(chaindataDir)
 	return nil
 }
 

@@ -265,10 +265,10 @@ func TestRemoveUnfinishedOldBloomFile(t *testing.T) {
 		"statebloom." + hash + ".bf.gz":                           true,
 		"statebloom." + hash + ".bf.gz.tmp":                       true,
 		"statebloom." + strings.TrimPrefix(hash, "0x") + ".bf.gz": false,
-		"statebloom.bf.gz":                  false,
-		"statebloom." + hash + "00.bf.gz":   false,
-		"statebloom." + hash + ".bf.gz.old": false,
-		"other":                             false,
+		"statebloom.bf.gz":                                        false,
+		"statebloom." + hash + "00.bf.gz":                         false,
+		"statebloom." + hash + ".bf.gz.old":                       false,
+		"other":                                                   false,
 	} {
 		file := filepath.Join(dir, name)
 		require.NoError(t, os.WriteFile(file, nil, 0600))
