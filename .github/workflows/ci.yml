@@ -181,9 +181,7 @@ jobs:
     name: test (cmd/opera/launcher, windows)
     runs-on: windows-latest
     # Confirms cmd/opera/launcher builds and its own tests pass on Windows (see
-    # #154): nothing else in CI runs there. TestExportTraceToPipe is skipped on
-    # Windows at its own call site (no filesystem path for a named pipe there),
-    # not run and not counted as a pass or a failure. Not yet raced here: #111's
+    # #154): nothing else in CI runs there. Not yet raced here: #111's
     # console-startup data race has no go-vinu-side fix pulled into this repo
     # yet, and parallelizing/race-checking this package's other child-process
     # tests on Windows is tracked separately by #111's own plan.
