@@ -116,13 +116,17 @@ func newVinuChainNetwork(ctx *cli.Context) error {
 
 	origDatadir := ctx.GlobalString(DataDirFlag.Name)
 	for i := 1; i <= int(num); i++ {
-		_ = ctx.GlobalSet(DataDirFlag.Name, fmt.Sprintf("%s%d", origDatadir, i))
+		if err := ctx.GlobalSet(DataDirFlag.Name, fmt.Sprintf("%s%d", origDatadir, i)); err != nil {
+			return err
+		}
 		val, err := ValidatorCreate(ctx, i)
 		if err != nil {
 			return err
 		}
 		validators = append(validators, *val)
-		_ = ctx.GlobalSet(DataDirFlag.Name, origDatadir)
+		if err := ctx.GlobalSet(DataDirFlag.Name, origDatadir); err != nil {
+			return err
+		}
 	}
 
 	epoch := idx.Epoch(2)
@@ -144,7 +148,9 @@ func newVinuChainNetwork(ctx *cli.Context) error {
 	}
 
 	for _, val := range validators {
-		_ = ctx.GlobalSet(DataDirFlag.Name, fmt.Sprintf("%s%d", origDatadir, val.ID))
+		if err := ctx.GlobalSet(DataDirFlag.Name, fmt.Sprintf("%s%d", origDatadir, val.ID)); err != nil {
+			return err
+		}
 		tmpCfg := makeAllConfigs(ctx)
 
 		tmpCfg.Emitter.Validator = emitter.ValidatorConfig{
