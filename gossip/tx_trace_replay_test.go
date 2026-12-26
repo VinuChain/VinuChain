@@ -125,12 +125,22 @@ type replayEnv struct {
 	blockReader common.Address // returns the gas limit, the base fee and the gas price
 	baseFeeLog  common.Address // logs the base fee, instead of returning it
 	looper      common.Address // uses all gas
+	caller      common.Address // passes the base fee to a call that ignores it
 }
 
 func newReplayEnv(t *testing.T) *replayEnv {
 	logger.SetTestMode(t)
 	env := &replayEnv{testEnv: newTestEnv(2, 1)}
 	t.Cleanup(env.Close)
+
+	// deployed first, so caller's own code below can call it by address
+	var ignorer common.Address
+	{
+		receipts, err := env.ApplyTxs(time.Second, env.Contract(1, common.Big0, "0x600180600b6000396000f3"+"00"))
+		require.NoError(t, err)
+		require.Equal(t, types.ReceiptStatusSuccessful, receipts[0].Status)
+		ignorer = receipts[0].ContractAddress
+	}
 
 	var payback common.Address
 	for _, contract := range []struct {
@@ -144,6 +154,9 @@ func newReplayEnv(t *testing.T) *replayEnv {
 		{&env.blockReader, "0x601180600b6000396000f3" + "45600052486020523a60405260606000f3"},
 		{&env.baseFeeLog, "0x600a80600b6000396000f3" + "4860005260206000a000"},
 		{&env.looper, "0x600480600b6000396000f3" + "5b600056"},
+		// stores BASEFEE in memory and calls ignorer with it as the only input,
+		// so nothing in its receipt, logs or state depends on its value
+		{&env.caller, "0x602680600b6000396000f3" + "486000526000600060206000600073" + ignorer.Hex()[2:] + "5af100"},
 	} {
 		receipts, err := env.ApplyTxs(time.Second, env.Contract(1, common.Big0, contract.code))
 		require.NoError(t, err)
@@ -595,6 +608,28 @@ func TestTraceReplayBeforeElemont(t *testing.T) {
 		types.Transactions{dynamicFeeCallTx(t, env.testEnv, env.blockReader)})
 	require.Equal(t, 1, block.BaseFee.Cmp(env.store.GetRules().Economy.MinGasPrice), "raised base fee")
 	check(block, processed)
+}
+
+// A contract can pass BASEFEE to another call that doesn't log or return it,
+// so a wrong base fee isn't caught by the receipt, the logs or the state root
+// either. Close to an upgrade, where more than one base fee is tried, this
+// must still be caught, by comparing the matching candidates' traces instead.
+func TestTraceReplayAmbiguousBaseFee(t *testing.T) {
+	env := newReplayEnv(t)
+	env.changeRules(func(rules *opera.Rules) { rules.Blocks.MaxBlockGas = 8000000 })
+	block, _ := env.processEvents(t, time.Second,
+		types.Transactions{callTxWithGas(t, env.testEnv, env.looper, maxGasLimit)},
+		types.Transactions{callTx(t, env.testEnv, env.caller)})
+	require.Equal(t, 1, block.BaseFee.Cmp(env.store.GetRules().Economy.MinGasPrice), "raised base fee")
+
+	n, before := idx.Block(block.NumberU64()), env.store.GetRules().Upgrades
+	setUpgrades(env.testEnv, opera.UpgradeHeight{Upgrades: before}, opera.UpgradeHeight{Upgrades: before, Height: n + upgradeDistance - 1})
+
+	env.store.txtraceStore = newTraceStore()
+	backend, replays := countReplays(env.testEnv)
+	_, err := ethapi.NewPublicTxTraceAPI(backend).Block(context.Background(), numberOf(block))
+	require.ErrorContains(t, err, "matches more than one way to run it")
+	require.Equal(t, 2, *replays)
 }
 
 // A legacy transaction's gas use doesn't depend on the base fee, and a log
