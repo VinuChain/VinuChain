@@ -74,11 +74,9 @@ func TestSFC(t *testing.T) {
 		t.Run("Genesis SFC", func(t *testing.T) {
 			require := require.New(t)
 
-			exp := sfc.GetGenesisContractBin()
-			got, err := env.CodeAt(context.TODO(), sfc.ContractAddress, nil)
-			require.NoError(err)
-			require.Equal(exp, got, "genesis SFC contract")
-			require.Equal(exp, hexutil.MustDecode(sfc100.ContractBinRuntime), "genesis SFC contract version")
+			// FakeNetRules turns SfcV2 on, so the network must start with the latest SFC.
+			requireSfcCode(t, env, sfc.GetLatestContractBin())
+			require.Equal(sfc.GetGenesisContractBin(), hexutil.MustDecode(sfc100.ContractBinRuntime), "V1 SFC contract version")
 		}) &&
 		t.Run("Genesis Driver", func(t *testing.T) {
 			require := require.New(t)
