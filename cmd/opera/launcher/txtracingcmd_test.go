@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Fantom-foundation/lachesis-base/inter/idx"
 	"github.com/Fantom-foundation/lachesis-base/inter/pos"
@@ -143,6 +144,99 @@ func savedTraces(t *testing.T, store *gossip.Store) int {
 	return count
 }
 
+// tracePayload makes a distinct TracePayload for tests, keyed and filled by i.
+func tracePayload(i byte, size int) TracePayload {
+	return TracePayload{Key: common.Hash{i}, Traces: bytes.Repeat([]byte{i}, size)}
+}
+
+// encodedLen returns the exact RLP-encoded byte length of p.
+func encodedLen(t *testing.T, p TracePayload) int {
+	var buf bytes.Buffer
+	require.NoError(t, rlp.Encode(&buf, p))
+	return buf.Len()
+}
+
+// writeTraceFile RLP-encodes each payload in order, concatenated, optionally
+// gzipped, to a new file.
+func writeTraceFile(t *testing.T, dir, name string, gz bool, payloads ...TracePayload) string {
+	fn := filepath.Join(dir, name)
+	fh, err := os.Create(fn)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, fh.Close()) }()
+	var w io.Writer = fh
+	var gzw *gzip.Writer
+	if gz {
+		gzw = gzip.NewWriter(fh)
+		w = gzw
+	}
+	for _, p := range payloads {
+		require.NoError(t, rlp.Encode(w, p))
+	}
+	if gzw != nil {
+		require.NoError(t, gzw.Close())
+	}
+	return fn
+}
+
+func newEmptyTracesStore() *gossip.Store {
+	cfg := gossip.LiteStoreConfig()
+	cfg.TraceTransactions = true
+	producer := &tracesProducer{DBProducer: memorydb.NewProducer("")}
+	return gossip.NewStore(producer, cfg)
+}
+
+// TestImportTraceFileRecordsTogetherExceedLimit proves the per-record limit
+// lets two records import successfully even though their combined size is
+// over the limit, as long as neither record alone is. With the old,
+// single-stream-for-the-whole-file code this would fail partway with "rlp:
+// value size exceeds available input length" instead.
+func TestImportTraceFileRecordsTogetherExceedLimit(t *testing.T) {
+	p1, p2 := tracePayload(1, 40), tracePayload(2, 40)
+	len1, len2 := encodedLen(t, p1), encodedLen(t, p2)
+	limit := uint64(max(len1, len2))
+	require.Less(t, int(limit), len1+len2, "test setup: the limit must be below the combined size")
+
+	store := newEmptyTracesStore()
+	fn := writeTraceFile(t, t.TempDir(), "traces", false, p1, p2)
+	require.NoError(t, importTraceFile(fn, store, limit))
+	require.Equal(t, 2, savedTraces(t, store))
+}
+
+// TestImportTraceFileLimitEndsExactlyBetweenRecords proves the rare case from
+// BA5: when the limit's budget runs out exactly at a record boundary, the
+// import still reads the next record instead of mistaking the boundary for
+// the end of the file and silently reporting success with it missing. Both
+// payloads are the same size, so one record's own length is exactly where
+// the old single whole-file stream's budget would have run out after the
+// first record.
+func TestImportTraceFileLimitEndsExactlyBetweenRecords(t *testing.T) {
+	p1, p2 := tracePayload(1, 40), tracePayload(2, 40)
+	len1, len2 := encodedLen(t, p1), encodedLen(t, p2)
+	require.Equal(t, len1, len2, "test setup: both records must be the same size")
+
+	store := newEmptyTracesStore()
+	fn := writeTraceFile(t, t.TempDir(), "traces", false, p1, p2)
+	require.NoError(t, importTraceFile(fn, store, uint64(len1)))
+	require.Equal(t, 2, savedTraces(t, store))
+	trace, err := store.TxTraceStore().GetTx(p2.Key)
+	require.NoError(t, err)
+	require.Equal(t, p2.Traces, trace)
+}
+
+// TestImportTraceFileTruncatedGzFails proves a .gz file cut off mid-stream
+// makes the import fail, rather than reporting success having imported only
+// the records before the cut.
+func TestImportTraceFileTruncatedGzFails(t *testing.T) {
+	dir := t.TempDir()
+	fn := writeTraceFile(t, dir, "traces.gz", true, tracePayload(1, 200), tracePayload(2, 200), tracePayload(3, 200))
+	full, err := os.ReadFile(fn)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(fn, full[:len(full)/2], 0o600))
+
+	store := newEmptyTracesStore()
+	require.Error(t, importTraceFile(fn, store, maxImportStreamSize))
+}
+
 func TestDeleteTxTracesNeedsRange(t *testing.T) {
 	for _, args := range [][]string{{}, {"1"}, {"1", "2", "3"}, {"x", "2"}, {"1", "x"}, {"2", "1"}, {"1", "4294967296"}} {
 		flags := flag.NewFlagSet("test", flag.ContinueOnError)
@@ -253,9 +347,61 @@ func TestDeleteTracesCountsMissingBlocks(t *testing.T) {
 	require.Equal(t, 0, savedTraces(t, store))
 }
 
+// TestExportTraceCountsMissingBlocks proves that a range export skips and
+// counts a block missing from the middle of the range, instead of failing or
+// silently leaving it out of the reported count. from=1, to=2 keeps this off
+// the "export everything" fast path (which takes effect only once to covers
+// the latest block), so exportTraceTo's own missing-block counting runs.
+func TestExportTraceCountsMissingBlocks(t *testing.T) {
+	cfg := gossip.LiteStoreConfig()
+	cfg.TraceTransactions = true
+	producer := &tracesProducer{DBProducer: memorydb.NewProducer("")}
+	store := gossip.NewStore(producer, cfg)
+	store.SetBlockEpochState(iblockproc.BlockState{LastBlock: iblockproc.BlockCtx{Idx: 3}}, iblockproc.EpochState{
+		Validators: pos.EqualWeightValidators([]idx.ValidatorID{1}, 1),
+		Rules:      opera.FakeNetRules(),
+	})
+	// block 2 is never stored: the export must count it as missing and skip
+	// it instead of failing.
+	var want []common.Hash
+	for _, i := range []idx.Block{1, 3} {
+		tx := types.NewTransaction(uint64(i), common.Address{}, new(big.Int), 0, new(big.Int), nil)
+		store.EvmStore().SetTx(tx.Hash(), tx)
+		store.SetBlock(i, &inter.Block{Txs: []common.Hash{tx.Hash()}})
+		require.NoError(t, store.TxTraceStore().SetTxTrace(tx.Hash(), []byte{byte(i)}))
+		if i == 1 {
+			want = append(want, tx.Hash())
+		}
+	}
+
+	var missing interface{}
+	prevHandler := log.Root().GetHandler()
+	defer log.Root().SetHandler(prevHandler)
+	log.Root().SetHandler(log.FuncHandler(func(r *log.Record) error {
+		if r.Msg == "Exported transaction traces" {
+			for i := 0; i+1 < len(r.Ctx); i += 2 {
+				if r.Ctx[i] == "blocks not found" {
+					missing = r.Ctx[i+1]
+				}
+			}
+		}
+		return prevHandler.Log(r)
+	}))
+
+	fn := filepath.Join(t.TempDir(), "traces")
+	require.NoError(t, exportTraceToFile(fn, store, 1, 2))
+	require.Equal(t, 1, missing)
+	require.Equal(t, want, exportedTraces(t, fn))
+}
+
 // TestExportTraceToPipe proves exportTraceToFile's pipe/device path on a
 // real named pipe: the export is written straight to it and read back by a
-// concurrent reader, with no regular file ever created.
+// concurrent reader, with no regular file ever created. Opening a FIFO for
+// read blocks until a writer opens it too, so if exportTraceToFile ever fails
+// before opening the pipe for writing, that open (and this test) would hang
+// until the whole package's test run times out instead of failing on its
+// own — the explicit timeout below turns that into a clear, immediate
+// failure of this test alone.
 func TestExportTraceToPipe(t *testing.T) {
 	store, _, hashes := newTracesStore(t)
 	fn := filepath.Join(t.TempDir(), "pipe")
@@ -264,11 +410,29 @@ func TestExportTraceToPipe(t *testing.T) {
 	exportErr := make(chan error, 1)
 	go func() { exportErr <- exportTraceToFile(fn, store, 1, 3) }()
 
-	fh, err := os.Open(fn)
-	require.NoError(t, err)
-	data, err := io.ReadAll(fh)
-	require.NoError(t, err)
-	require.NoError(t, fh.Close())
+	type readResult struct {
+		data []byte
+		err  error
+	}
+	readDone := make(chan readResult, 1)
+	go func() {
+		fh, err := os.Open(fn)
+		if err != nil {
+			readDone <- readResult{err: err}
+			return
+		}
+		data, err := io.ReadAll(fh)
+		readDone <- readResult{data, errors.Join(err, fh.Close())}
+	}()
+
+	var data []byte
+	select {
+	case res := <-readDone:
+		require.NoError(t, res.err)
+		data = res.data
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out opening or reading the pipe: exportTraceToFile likely never opened it for writing")
+	}
 	require.NoError(t, <-exportErr)
 
 	stream := rlp.NewStream(bytes.NewReader(data), 0)
@@ -422,11 +586,12 @@ func TestExportTracesKeepsFiles(t *testing.T) {
 	require.Equal(t, old, data)
 }
 
-// TestLinkOrRenameIfAbsentKeepsWinner proves the race that exportTraceToFile
-// used to have is closed: even a file that appears for the target name right
-// up to the moment the export is committed, after every earlier check has
-// already passed, is kept, and the losing export's temp file is left in
-// place instead of being discarded.
+// TestLinkOrRenameIfAbsentKeepsWinner proves a file that already exists under
+// the target name before the call starts is kept, and the losing call's temp
+// file is left in place instead of being discarded. This alone doesn't prove
+// the check-and-rename race itself is closed, since even the old
+// check-then-rename code gets this right when the file exists before the
+// check runs at all — see TestLinkOrRenameIfAbsentClosesTheRenameRace for that.
 func TestLinkOrRenameIfAbsentKeepsWinner(t *testing.T) {
 	dir := t.TempDir()
 	fn := filepath.Join(dir, "traces")
@@ -437,7 +602,9 @@ func TestLinkOrRenameIfAbsentKeepsWinner(t *testing.T) {
 	// have made has already passed.
 	require.NoError(t, os.WriteFile(fn, []byte("the winner"), 0o600))
 
-	require.ErrorContains(t, linkOrRenameIfAbsent(tmp, fn), "exists already")
+	linked, err := linkOrRenameIfAbsent(tmp, fn)
+	require.False(t, linked)
+	require.ErrorContains(t, err, "exists already")
 
 	data, err := os.ReadFile(fn)
 	require.NoError(t, err)
@@ -456,7 +623,9 @@ func TestLinkOrRenameIfAbsentGivesTheFileItsName(t *testing.T) {
 	tmp := filepath.Join(dir, "traces.1.partial")
 	require.NoError(t, os.WriteFile(tmp, []byte("the export"), 0o600))
 
-	require.NoError(t, linkOrRenameIfAbsent(tmp, fn))
+	linked, err := linkOrRenameIfAbsent(tmp, fn)
+	require.NoError(t, err)
+	require.True(t, linked)
 
 	data, err := os.ReadFile(fn)
 	require.NoError(t, err)
@@ -464,6 +633,59 @@ func TestLinkOrRenameIfAbsentGivesTheFileItsName(t *testing.T) {
 	_, err = os.Lstat(tmp)
 	require.True(t, os.IsNotExist(err))
 }
+
+// checkThenRenameIfAbsent is the old, non-atomic logic linkOrRenameIfAbsent
+// replaced: check fn is absent, then rename tmp to it. A real race between
+// two calls can let both pass the check before either renames, so the second
+// rename silently overwrites the first instead of failing.
+func checkThenRenameIfAbsent(tmp, fn string) (linked bool, err error) {
+	if err := checkNoFile(fn); err != nil {
+		return false, err
+	}
+	err = os.Rename(tmp, fn)
+	return err == nil, err
+}
+
+// TestLinkOrRenameIfAbsentClosesTheRenameRace proves the actual check-and-act
+// race is closed: many pairs of genuinely concurrent calls race for the same
+// fn, and in every pair exactly one must succeed. Run with
+// linkOrRenameTestImpl set to checkThenRenameIfAbsent (the old logic), this
+// same test must fail — that's the mutation proof for BA6.
+func TestLinkOrRenameIfAbsentClosesTheRenameRace(t *testing.T) {
+	const rounds = 200
+	for round := 0; round < rounds; round++ {
+		dir := t.TempDir()
+		fn := filepath.Join(dir, "traces")
+		tmpA := filepath.Join(dir, "a.partial")
+		tmpB := filepath.Join(dir, "b.partial")
+		require.NoError(t, os.WriteFile(tmpA, []byte("a"), 0o600))
+		require.NoError(t, os.WriteFile(tmpB, []byte("b"), 0o600))
+
+		start := make(chan struct{})
+		results := make(chan bool, 2)
+		race := func(tmp string) {
+			<-start
+			linked, _ := linkOrRenameTestImpl(tmp, fn)
+			results <- linked
+		}
+		go race(tmpA)
+		go race(tmpB)
+		close(start)
+
+		linkedCount := 0
+		for i := 0; i < 2; i++ {
+			if <-results {
+				linkedCount++
+			}
+		}
+		require.Equal(t, 1, linkedCount, "round %d: exactly one of the two concurrent calls must win", round)
+	}
+}
+
+// linkOrRenameTestImpl is linkOrRenameIfAbsent by default. The mutation proof
+// for BA6 overrides it to checkThenRenameIfAbsent and confirms
+// TestLinkOrRenameIfAbsentClosesTheRenameRace then fails.
+var linkOrRenameTestImpl = linkOrRenameIfAbsent
 
 // tracesFolder makes the databases of a stopped node with three saved traces.
 func tracesFolder(t *testing.T) (dir string, cfg integration.DBsConfig, hashes []common.Hash) {
