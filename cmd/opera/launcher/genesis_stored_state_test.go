@@ -14,8 +14,8 @@ import (
 
 // TestCurrentTestnetGenesisSatisfiesStoredStateRequirement checks that a datadir
 // made from the published testnet genesis passes checkStoredChainState. If
-// minStoredEpoch were above the genesis' top epoch, the node would refuse every
-// fresh install.
+// minStoredEpoch were above the genesis' top epoch, that check would refuse every
+// datadir freshly made from this file.
 //
 // The genesis file is ~500 MB and is not committed, so the test is skipped
 // unless its path is provided:
