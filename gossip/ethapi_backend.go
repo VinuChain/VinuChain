@@ -540,11 +540,6 @@ func (b *EthAPIBackend) SealedEpochTiming(ctx context.Context) (start inter.Time
 	return es.PrevEpochStart, es.EpochStart
 }
 
-// GetBlockContext returns the EVM block context for the given header.
-func (b *EthAPIBackend) GetBlockContext(header *evmcore.EvmHeader) vm.BlockContext {
-	return evmcore.NewEVMBlockContext(header, b.state, nil)
-}
-
 // GetPaybackBalance returns the available payback (fee-refund quota) for the
 // given address at the requested block. The call runs four SFC / payback-proxy
 // StaticCalls against a freshly constructed EVM primed at the target block.
@@ -585,29 +580,35 @@ func (b *EthAPIBackend) GetPaybackBalance(ctx context.Context, addr common.Addre
 	return available, err
 }
 
-// TxTraceByHash returns stored transaction traces for the given tx hash.
+// TxTraceByHash returns stored transaction traces for the given tx hash, or nil
+// if there are none.
 func (b *EthAPIBackend) TxTraceByHash(ctx context.Context, h common.Hash) (*[]txtrace.ActionTrace, error) {
 	if b.svc.store.TxTraceStore() == nil {
-		return nil, fmt.Errorf("transaction trace store is not initialized")
+		return nil, nil
 	}
 	data, err := b.svc.store.TxTraceStore().GetTx(h)
 	if err != nil {
 		return nil, fmt.Errorf("trace store read error for tx %s: %w", h.Hex(), err)
 	}
 	if data == nil {
-		return nil, fmt.Errorf("trace not found for tx %s", h.Hex())
+		return nil, nil
 	}
 	var traces []txtrace.ActionTrace
 	if err := json.Unmarshal(data, &traces); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("cannot decode the saved trace of tx %s: %w", h.Hex(), err)
 	}
 	return &traces, nil
 }
 
-// TxTraceSave saves transaction traces for the given tx hash.
+// TxTraceSave saves transaction traces for the given tx hash. It does nothing
+// once the request's own time limit has passed, so a reply that already missed
+// its deadline doesn't still write what it computed.
 func (b *EthAPIBackend) TxTraceSave(ctx context.Context, h common.Hash, traceBytes []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if b.svc.store.TxTraceStore() != nil {
 		return b.svc.store.TxTraceStore().SetTxTrace(h, traceBytes)
 	}
-	return fmt.Errorf("transaction trace store is not initialized")
+	return ethapi.ErrNoTraceStore
 }
