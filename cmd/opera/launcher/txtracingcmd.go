@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"os"
 	"os/signal"
@@ -215,10 +216,7 @@ func exportTraceToFile(fn string, gdb *gossip.Store, from, to idx.Block) (err er
 	if err := errors.Join(write(fh), fh.Sync(), fh.Close()); err != nil {
 		return errors.Join(fmt.Errorf("the export is not complete, so there is no file %s: %w", fn, err), os.Remove(fh.Name()))
 	}
-	if err := checkNoFile(fn); err != nil {
-		return fmt.Errorf("the export is in %s: %w", fh.Name(), err)
-	}
-	if err := os.Rename(fh.Name(), fn); err != nil {
+	if err := linkOrRenameIfAbsent(fh.Name(), fn); err != nil {
 		return fmt.Errorf("the export is in %s: %w", fh.Name(), err)
 	}
 	if d, err := os.Open(dir); err == nil {
@@ -235,6 +233,29 @@ func checkNoFile(fn string) error {
 		return err
 	}
 	return nil
+}
+
+// linkOrRenameIfAbsent gives tmp the name fn, but only if fn still doesn't
+// exist, and never replaces an existing fn. It links tmp to fn and then
+// removes tmp, which is atomic: fn either does not exist yet, or already has
+// its finished content, never a half-written one, and a second call racing
+// to the same fn fails instead of silently overwriting the first. Where the
+// filesystem doesn't support hard links, it falls back to checking fn is
+// still absent and then renaming tmp to it; that leaves a short window,
+// between the check and the rename, where a second export to the same name
+// can still overwrite this one.
+func linkOrRenameIfAbsent(tmp, fn string) error {
+	err := os.Link(tmp, fn)
+	if err == nil {
+		return os.Remove(tmp)
+	}
+	if errors.Is(err, fs.ErrExist) {
+		return fmt.Errorf("%s exists already. Choose another name", fn)
+	}
+	if err := checkNoFile(fn); err != nil {
+		return err
+	}
+	return os.Rename(tmp, fn)
 }
 
 func exportTraceGz(w io.Writer, gdb *gossip.Store, from, to idx.Block) error {

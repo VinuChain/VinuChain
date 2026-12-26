@@ -173,8 +173,7 @@ file is not complete.
 
 Requires the first and the last block to delete transaction traces from. Both are
 included, and the range ends at the latest block.
-A node can only make them again if it still has the state of these blocks, and it
-doesn't make full traces of transactions to the SFC contract again. Use
+A node can only make them again if it still has the state of these blocks. Use
 'opera export txtraces' first to keep a copy.
 `,
 			},
