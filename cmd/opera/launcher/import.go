@@ -1,6 +1,7 @@
 package launcher
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"errors"
@@ -169,12 +170,20 @@ func importEventsFile(srv *gossip.Service, fn string) error {
 		defer func() { _ = reader.(*gzip.Reader).Close() }()
 	}
 
+	buffered := bufio.NewReader(reader)
+
 	// Check file version and header
-	if err := checkEventsFileHeader(reader); err != nil {
+	if err := checkEventsFileHeader(buffered); err != nil {
 		return err
 	}
 
-	stream := rlp.NewStream(reader, maxImportStreamSize)
+	// maxImportStreamSize bounds a single record, not the whole file: the
+	// stream is reset before every record, so an arbitrarily large file can
+	// still be imported as long as no one record exceeds the limit. See
+	// importTraceFile in txtracingcmd.go for the same pattern and why Peek,
+	// not stream.Decode, is what tells apart the real end of the file from
+	// the limit running out exactly between two records.
+	stream := rlp.NewStream(nil, 0)
 
 	start := time.Now()
 	last := hash.Event{}
@@ -210,17 +219,19 @@ func importEventsFile(srv *gossip.Service, fn string) error {
 			return fmt.Errorf("interrupted")
 		default:
 		}
-		e := new(inter.EventPayload)
-		err = stream.Decode(e)
-		if err == io.EOF {
-			err = processBatch()
-			if err != nil {
+		if _, err := buffered.Peek(1); err != nil {
+			if err != io.EOF {
+				return fmt.Errorf("after importing %d event(s): %w", events, err)
+			}
+			if err := processBatch(); err != nil {
 				return err
 			}
 			break
 		}
-		if err != nil {
-			return err
+		stream.Reset(buffered, maxImportStreamSize)
+		e := new(inter.EventPayload)
+		if err := stream.Decode(e); err != nil {
+			return fmt.Errorf("after importing %d event(s): %w", events, err)
 		}
 		if e.Epoch() != epoch || batchSize >= maxBatchSize {
 			err = processBatch()
