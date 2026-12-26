@@ -41,7 +41,7 @@ Hard forks are gated by boolean flags in `opera.Upgrades`. Each flag enables con
 | `Berlin` | EIP-2565, EIP-2929, EIP-2718, EIP-2930 |
 | `London` | EIP-1559 base fee, EIP-3529 |
 | `Shanghai` | Warm coinbase, `PUSH0`, initcode size limit and gas cost |
-| `Cancun` | Transient storage (`TLOAD`/`TSTORE`) and `MCOPY`, without blob transactions |
+| `Cancun` | Transient storage (`TLOAD`/`TSTORE`), `MCOPY` and the EIP-6780 `SELFDESTRUCT` limits, without blob transactions |
 | `Prague` | EIP-7702 set-code transactions |
 | `VinuBLS12381` | EIP-2537 BLS12-381 precompiles |
 | `VinuLatestEVM` | `P256VERIFY`, `CLZ`, new `MODEXP` limits and prices, EIP-7825 gas cap per transaction |
@@ -68,7 +68,7 @@ The build output is `build/opera`.
 
 ### Launching a network
 
-To join mainnet or testnet, restore a chain data snapshot first: see [Bootstrap the Chain Data](https://vinu.gitbook.io/vinuchain/technical-docs/nodes-and-validators/read-only-node#bootstrap-the-chain-data). Don't use the old genesis files. They are from before the network upgrades, and `opera` refuses to start a new node from them.
+To join mainnet or testnet, restore a chain data snapshot first: see [Bootstrap the Chain Data](https://vinu.gitbook.io/vinuchain/technical-docs/nodes-and-validators/read-only-node#bootstrap-the-chain-data). Don't use a genesis file from before the network upgrades: a node started from one can't follow the network.
 
 Then launch a read-only (non-validator) node on the restored data:
 
@@ -175,4 +175,4 @@ cd demo/
 
 ## License
 
-GNU Lesser General Public License v3.0 — see [COPYING.LESSER](COPYING.LESSER). It adds to the [GNU General Public License v3.0](https://www.gnu.org/licenses/gpl-3.0.html).
+GNU Lesser General Public License v3.0 — see [COPYING.LESSER](COPYING.LESSER) and [COPYING](COPYING).

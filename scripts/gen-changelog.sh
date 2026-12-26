@@ -9,8 +9,10 @@
 # entries are never modified.
 #
 # An entry lists every commit subject except those that start with docs, test(s),
-# ci, lint, chore or refactor. Edit the result by hand before tagging: keep what
-# matters to users and node operators.
+# ci, lint, style, chore or refactor. chore(release), chore(deps) and breaking
+# changes ("docs!:") are kept. The script only sees tags that exist, so tag
+# locally, run it, edit the entry by hand (keep what matters to users and node
+# operators), commit it, and move the tag to that commit before you push it.
 #
 #   scripts/gen-changelog.sh           update CHANGELOG.md in place
 #   scripts/gen-changelog.sh --check    exit 1 if any tag lacks an entry (CI/dev)
@@ -55,7 +57,7 @@ for t in "${desc[@]}"; do                 # newest-first so inserted block is or
   date="$(git log -1 --format=%as "$t")"
   prev="$(prev_of "$t")"
   if [[ -n "$prev" ]]; then
-    subs="$(git log --no-merges --pretty='- %s' "${prev}..${t}" | grep -vE '^- (docs|tests?|ci|lint|chore|refactor)(\(.*\))?:' || true)"
+    subs="$(git log --no-merges --pretty='- %s' "${prev}..${t}" | awk '/^- chore\((release|deps)\):/ || !/^- (docs|tests?|ci|lint|style|chore|refactor)(\([^)]*\))?:/')"
   else
     subs="- Initial elemont release."
   fi
