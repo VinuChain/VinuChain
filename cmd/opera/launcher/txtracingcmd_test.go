@@ -187,13 +187,19 @@ func newEmptyTracesStore() *gossip.Store {
 
 // TestImportTraceFileRecordsTogetherExceedLimit proves the per-record limit
 // lets two records import successfully even though their combined size is
-// over the limit, as long as neither record alone is. With the old,
-// single-stream-for-the-whole-file code this would fail partway with "rlp:
-// value size exceeds available input length" instead.
+// over the limit, as long as neither record alone is. The limit is
+// len1+len2-1, not max(len1,len2): with the limit equal to one record's own
+// length, the remaining budget would hit exactly zero after the first
+// record — that's TestImportTraceFileLimitEndsExactlyBetweenRecords's case,
+// where the old, single-stream-for-the-whole-file code doesn't fail at all;
+// it silently stops after one record and reports success. len1+len2-1
+// leaves a nonzero but insufficient remainder instead, so the old code
+// would fail loudly, with "rlp: value size exceeds available input length".
 func TestImportTraceFileRecordsTogetherExceedLimit(t *testing.T) {
 	p1, p2 := tracePayload(1, 40), tracePayload(2, 40)
 	len1, len2 := encodedLen(t, p1), encodedLen(t, p2)
-	limit := uint64(max(len1, len2))
+	limit := uint64(len1 + len2 - 1)
+	require.Greater(t, int(limit), max(len1, len2), "test setup: the limit must exceed either record alone")
 	require.Less(t, int(limit), len1+len2, "test setup: the limit must be below the combined size")
 
 	store := newEmptyTracesStore()
@@ -202,8 +208,8 @@ func TestImportTraceFileRecordsTogetherExceedLimit(t *testing.T) {
 	require.Equal(t, 2, savedTraces(t, store))
 }
 
-// TestImportTraceFileLimitEndsExactlyBetweenRecords proves the rare case from
-// BA5: when the limit's budget runs out exactly at a record boundary, the
+// TestImportTraceFileLimitEndsExactlyBetweenRecords proves the rare case
+// where the limit's budget runs out exactly at a record boundary: the
 // import still reads the next record instead of mistaking the boundary for
 // the end of the file and silently reporting success with it missing. Both
 // payloads are the same size, so one record's own length is exactly where
@@ -223,18 +229,31 @@ func TestImportTraceFileLimitEndsExactlyBetweenRecords(t *testing.T) {
 	require.Equal(t, p2.Traces, trace)
 }
 
-// TestImportTraceFileTruncatedGzFails proves a .gz file cut off mid-stream
-// makes the import fail, rather than reporting success having imported only
-// the records before the cut.
+// TestImportTraceFileTruncatedGzFails proves a .gz file cut off exactly
+// between two records makes the import fail, rather than reporting success
+// having imported only the one record before the cut, and that the record
+// successfully imported before the cut stays imported. gzw.Flush ends the
+// first record's compressed data at a deflate block boundary, so truncating
+// there (not at an arbitrary byte) cuts exactly between records 1 and 2.
 func TestImportTraceFileTruncatedGzFails(t *testing.T) {
 	dir := t.TempDir()
-	fn := writeTraceFile(t, dir, "traces.gz", true, tracePayload(1, 200), tracePayload(2, 200), tracePayload(3, 200))
-	full, err := os.ReadFile(fn)
+	fn := filepath.Join(dir, "traces.gz")
+	fh, err := os.Create(fn)
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(fn, full[:len(full)/2], 0o600))
+	gzw := gzip.NewWriter(fh)
+	require.NoError(t, rlp.Encode(gzw, tracePayload(1, 200)))
+	require.NoError(t, gzw.Flush())
+	cut, err := fh.Seek(0, io.SeekCurrent)
+	require.NoError(t, err)
+	require.NoError(t, rlp.Encode(gzw, tracePayload(2, 200)))
+	require.NoError(t, rlp.Encode(gzw, tracePayload(3, 200)))
+	require.NoError(t, gzw.Close())
+	require.NoError(t, fh.Close())
+	require.NoError(t, os.Truncate(fn, cut))
 
 	store := newEmptyTracesStore()
 	require.Error(t, importTraceFile(fn, store, maxImportStreamSize))
+	require.Equal(t, 1, savedTraces(t, store))
 }
 
 func TestDeleteTxTracesNeedsRange(t *testing.T) {
@@ -643,7 +662,7 @@ func withFailingRemoveAfterLink(t *testing.T, injected error, fn func()) {
 	fn()
 }
 
-// TestLinkOrRenameIfAbsentReportsLinkedEvenIfRemoveFails proves BA8: a
+// TestLinkOrRenameIfAbsentReportsLinkedEvenIfRemoveFails proves that a
 // successful link already gives fn its complete, final content, so a
 // failure to remove the now-harmless tmp afterwards must still be reported
 // as linked, not as the export having failed.
@@ -698,6 +717,25 @@ func TestExportTraceToFileSucceedsWhenRemovingPartialFails(t *testing.T) {
 	require.Len(t, fileNames(t, dir), 2, "fn and the leftover .partial should both be on disk")
 }
 
+// TestExportTraceToFileAlwaysErrorsWhenNotLinked proves exportTraceToFile
+// never reports success when linkOrRenameIfAbsent reports !linked, even on
+// the otherwise-impossible case where it does so without an error: nothing in
+// the real implementation returns (false, nil) today, but exportTraceToFile
+// must not silently treat that combination as success if it ever did.
+func TestExportTraceToFileAlwaysErrorsWhenNotLinked(t *testing.T) {
+	store, _, _ := newTracesStore(t)
+	dir := t.TempDir()
+	fn := filepath.Join(dir, "traces")
+
+	prev := linkOrRenameForExport
+	linkOrRenameForExport = func(string, string) (bool, error) { return false, nil }
+	defer func() { linkOrRenameForExport = prev }()
+
+	err := exportTraceToFile(fn, store, 1, 3)
+	require.Error(t, err)
+	require.NoFileExists(t, fn)
+}
+
 // checkThenRenameIfAbsent is the old, non-atomic logic linkOrRenameIfAbsent
 // replaced: check fn is absent, then rename tmp to it. A real race between
 // two calls can let both pass the check before either renames, so the second
@@ -737,7 +775,7 @@ func TestCheckThenRenameIfAbsentRenames(t *testing.T) {
 // race is closed: many pairs of genuinely concurrent calls race for the same
 // fn, and in every pair exactly one must succeed. Run with
 // linkOrRenameTestImpl set to checkThenRenameIfAbsent (the old logic), this
-// same test must fail — that's the mutation proof for BA6.
+// same test must fail — that is the mutation proof that the race is real.
 func TestLinkOrRenameIfAbsentClosesTheRenameRace(t *testing.T) {
 	const rounds = 200
 	for round := 0; round < rounds; round++ {
@@ -770,7 +808,7 @@ func TestLinkOrRenameIfAbsentClosesTheRenameRace(t *testing.T) {
 }
 
 // linkOrRenameTestImpl is linkOrRenameIfAbsent by default. The mutation proof
-// for BA6 overrides it to checkThenRenameIfAbsent and confirms
+// for the rename race overrides it to checkThenRenameIfAbsent and confirms
 // TestLinkOrRenameIfAbsentClosesTheRenameRace then fails.
 var linkOrRenameTestImpl = linkOrRenameIfAbsent
 
