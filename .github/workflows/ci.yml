@@ -177,6 +177,75 @@ jobs:
             ${{ steps.gocache.outputs.build }}
           key: ${{ steps.gocache.outputs.key }}
 
+  launcher-windows:
+    name: test (cmd/opera/launcher, windows)
+    runs-on: windows-latest
+    # Confirms cmd/opera/launcher builds and its own tests pass on Windows (see
+    # #154): nothing else in CI runs there. Not yet raced here: #111's
+    # console-startup data race has no go-vinu-side fix pulled into this repo
+    # yet, and parallelizing/race-checking this package's other child-process
+    # tests on Windows is tracked separately by #111's own plan.
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      # Same cache policy as the Linux jobs (see the file header), adapted for
+      # Windows: pwsh is this runner's default shell, but the rest of the repo's
+      # CI steps are written in bash, so every step below says `shell: bash`
+      # explicitly (GitHub's windows-latest image ships Git's bash for this).
+      - name: Locate Go caches
+        id: gocache
+        shell: bash
+        env:
+          JOB: ${{ github.job }}
+          GOSUM_HASH: ${{ hashFiles('go.sum') }}
+        run: |
+          base="go-${RUNNER_OS}-${RUNNER_ARCH}-${ImageOS}-$(go env GOVERSION)-${JOB}"
+          {
+            echo "mod=$(go env GOMODCACHE)"
+            echo "build=$(go env GOCACHE)"
+            echo "base=${base}"
+            echo "prefix=${base}-${GOSUM_HASH}"
+            echo "key=${base}-${GOSUM_HASH}-${GITHUB_SHA}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Restore Go caches (never on release tags)
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ${{ steps.gocache.outputs.mod }}
+            ${{ steps.gocache.outputs.build }}
+          key: ${{ steps.gocache.outputs.key }}
+          restore-keys: |
+            ${{ steps.gocache.outputs.prefix }}-
+            ${{ steps.gocache.outputs.base }}-
+
+      - name: go build ./cmd/opera/launcher/...
+        shell: bash
+        run: go build ./cmd/opera/launcher/...
+
+      # No separate opera binary to build first: these tests re-exec the test
+      # binary itself (internal/reexec), not a built opera.exe.
+      - name: go test ./cmd/opera/launcher/...
+        shell: bash
+        run: go test -count=1 -v ./cmd/opera/launcher/...
+
+      - name: Save Go caches (elemont pushes only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/elemont'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ${{ steps.gocache.outputs.mod }}
+            ${{ steps.gocache.outputs.build }}
+          key: ${{ steps.gocache.outputs.key }}
+
   vulncheck:
     name: govulncheck
     runs-on: ubuntu-latest
