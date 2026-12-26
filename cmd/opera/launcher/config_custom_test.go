@@ -100,6 +100,7 @@ func TestTraceNodeFlag(t *testing.T) {
 		{flag: "", inConfig: false, want: false},
 		{flag: "", inConfig: true, want: true},
 		{flag: "true", inConfig: false, want: true},
+		{flag: "true", inConfig: true, want: true},
 		{flag: "false", inConfig: false, want: false},
 		{flag: "false", inConfig: true, want: false},
 	} {
