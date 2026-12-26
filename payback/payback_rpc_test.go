@@ -20,8 +20,8 @@ type rpcStubStore struct {
 	rules opera.Rules
 }
 
-func (s *rpcStubStore) GetRules() opera.Rules      { return s.rules }
-func (s *rpcStubStore) GetCurrentEpoch() idx.Epoch { return s.epoch }
+func (s *rpcStubStore) GetRules() opera.Rules { return s.rules }
+func (s *rpcStubStore) GetEpoch() idx.Epoch   { return s.epoch }
 
 // TestGetAvailablePaybackByAddressRPC_ZeroAddress ensures the RPC entrypoint
 // returns zero for the zero address without touching the EVM, mirroring the

@@ -82,7 +82,7 @@ func (pc *PaybackCache) GetAvailablePaybackByAddressRPC(
 	// Read epoch-derived inputs under RLock without touching blkCtx or
 	// mutating StakesMap.
 	pc.mu.RLock()
-	currentEpoch := pc.store.GetCurrentEpoch()
+	currentEpoch := pc.store.GetEpoch()
 	if currentEpoch < 1 {
 		pc.mu.RUnlock()
 		return big.NewInt(0), nil
@@ -151,7 +151,7 @@ func (pc *PaybackCache) readStakesForEpochNoCreateLocked(epoch idx.Epoch, addres
 // latestSealedBlockTimeRPC returns the block time of the latest sealed block.
 // It never consults blkCtx so that block-processing state remains untouched.
 func (pc *PaybackCache) latestSealedBlockTimeRPC() time.Time {
-	block := pc.store.GetBlock(idx.Block(pc.store.GetLatestBlockIndex()))
+	block := pc.store.GetBlock(pc.store.GetLatestBlockIndex())
 	if block == nil {
 		return time.Time{}
 	}

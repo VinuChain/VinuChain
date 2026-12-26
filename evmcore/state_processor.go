@@ -27,7 +27,6 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
-	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/params"
 
 	"github.com/Fantom-foundation/go-opera/utils/signers/gsignercache"
@@ -104,8 +103,7 @@ func (p *StateProcessor) Process(
 		allLogs = append(allLogs, receipt.Logs...)
 
 		if err = paybackCache.AddTransaction(tx, receipt); err != nil {
-			log.Error("Failed to add transaction to payback cache", "hash", tx.Hash(), "index", i, "err", err)
-			return nil, nil, nil, fmt.Errorf("could not add transaction to quota cache: %w", err)
+			return nil, nil, nil, fmt.Errorf("could not add tx %d [%v] to quota cache: %w", i, tx.Hash().Hex(), err)
 		}
 	}
 	return
@@ -133,10 +131,8 @@ func applyTransaction(
 	txContext := NewEVMTxContext(msg)
 	evm.Reset(txContext, statedb)
 
-	var traceLogger *txtrace.TraceStructLogger
-	switch evm.Config.Tracer.(type) {
-	case *txtrace.TraceStructLogger:
-		traceLogger = evm.Config.Tracer.(*txtrace.TraceStructLogger)
+	traceLogger, _ := evm.Config.Tracer.(*txtrace.TraceStructLogger)
+	if traceLogger != nil {
 		traceLogger.SetTx(tx.Hash())
 		traceLogger.SetFrom(msg.From())
 		traceLogger.SetTo(msg.To())

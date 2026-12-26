@@ -210,11 +210,11 @@ func cryptoRandIntn(n int) int {
 	return int(binary.BigEndian.Uint64(b[:])>>1) % n
 }
 
-func stageHardcodedUpgrades(store *Store) bool {
+func stageHardcodedUpgrades(store *Store) {
 	net := store.GetRules()
 	hardcoded := opera.MainNetRulesForNetwork(net.NetworkID)
 	if hardcoded == nil {
-		return false
+		return
 	}
 	es := store.GetEpochState()
 	bs := store.GetBlockState()
@@ -369,7 +369,6 @@ func stageHardcodedUpgrades(store *Store) bool {
 		store.SetBlockEpochState(bs, es)
 		store.FlushBlockEpochState()
 	}
-	return changed
 }
 
 func newService(config Config, store *Store, blockProc BlockProc, engine lachesis.Consensus, dagIndexer *vecmt.Index, newTxPool func(evmcore.StateReader) TxPool) (*Service, error) {
@@ -502,8 +501,7 @@ func newService(config Config, store *Store, blockProc BlockProc, engine lachesi
 	svc.tflusher = svc.makePeriodicFlusher()
 
 	// create quota cache
-	paybackStore := NewPaybackStore(svc.store)
-	svc.paybackCache, err = payback.NewPaybackCache(paybackStore, svc.store.GetRules().Economy.QuotaCacheMaxAddresses)
+	svc.paybackCache, err = payback.NewPaybackCache(svc.store, svc.store.GetRules().Economy.QuotaCacheMaxAddresses)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create payback cache: %w", err)
 	}

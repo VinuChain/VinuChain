@@ -42,8 +42,8 @@ type latePublishStore struct {
 	pc *PaybackCache
 }
 
-// GetCurrentEpoch is called under the read lock while there is no block context.
-func (s *latePublishStore) GetCurrentEpoch() idx.Epoch {
+// GetEpoch is called under the read lock while there is no block context.
+func (s *latePublishStore) GetEpoch() idx.Epoch {
 	ctx := &blockContext{epoch: 5}
 	s.pc.blkCtx = ctx
 	go func() {
