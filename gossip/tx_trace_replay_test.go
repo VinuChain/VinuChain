@@ -585,7 +585,8 @@ func TestTraceReplayBeforeElemont(t *testing.T) {
 		n, recorded := idx.Block(block.NumberU64()), env.store.GetUpgradeHeights()
 		defer setUpgrades(env.testEnv, recorded...)
 		setUpgrades(env.testEnv, opera.UpgradeHeight{Upgrades: before}, opera.UpgradeHeight{Upgrades: after, Height: n + upgradeDistance - 1})
-		requireSameTracesAfter(t, 2, env.testEnv, block, processed)
+		// the old combination, the new one, and v2.0.2-elemont's
+		requireSameTracesAfter(t, 3, env.testEnv, block, processed)
 
 		// other blocks return the error at once
 		for _, heights := range [][]opera.UpgradeHeight{
