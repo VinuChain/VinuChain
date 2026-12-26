@@ -10,6 +10,7 @@ import (
 
 	"github.com/Fantom-foundation/lachesis-base/hash"
 	"github.com/Fantom-foundation/lachesis-base/inter/idx"
+	"github.com/Fantom-foundation/lachesis-base/kvdb"
 	"github.com/Fantom-foundation/lachesis-base/kvdb/batched"
 	"github.com/Fantom-foundation/lachesis-base/kvdb/pebble"
 	"github.com/ethereum/go-ethereum/cmd/utils"
@@ -52,19 +53,12 @@ func exportEvents(ctx *cli.Context) (err error) {
 
 	fn := ctx.Args().First()
 
-	// Open the file handle and potentially wrap with a gzip stream
+	// Open the file
 	fh, err := os.OpenFile(fn, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
 		return err
 	}
 	defer closeAndKeepErr(fh, &err)
-
-	var writer io.Writer = fh
-	if strings.HasSuffix(fn, ".gz") {
-		gz := gzip.NewWriter(writer)
-		defer closeAndKeepErr(gz, &err) // writes the last data
-		writer = gz
-	}
 
 	from := idx.Epoch(1)
 	if len(ctx.Args()) > 1 {
@@ -84,17 +78,21 @@ func exportEvents(ctx *cli.Context) (err error) {
 	}
 
 	log.Info("Exporting events to file", "file", fn)
+	return writeEvents(fh, strings.HasSuffix(fn, ".gz"), gdb, from, to)
+}
+
+// writeEvents writes the events file to w.
+func writeEvents(w io.Writer, gzipped bool, gdb *gossip.Store, from, to idx.Epoch) (err error) {
+	if gzipped {
+		gz := gzip.NewWriter(w)
+		defer closeAndKeepErr(gz, &err) // writes the last data
+		w = gz
+	}
 	// Write header and version
-	_, err = writer.Write(append(eventsFileHeader, eventsFileVersion...))
-	if err != nil {
+	if _, err := w.Write(append(eventsFileHeader, eventsFileVersion...)); err != nil {
 		return err
 	}
-	err = exportTo(writer, gdb, from, to)
-	if err != nil {
-		utils.Fatalf("Export error: %v\n", err)
-	}
-
-	return nil
+	return exportTo(w, gdb, from, to)
 }
 
 // exportTo writer the active chain.
@@ -126,7 +124,7 @@ func exportTo(w io.Writer, gdb *gossip.Store, from, to idx.Epoch) (err error) {
 	return
 }
 
-func exportEvmKeys(ctx *cli.Context) (err error) {
+func exportEvmKeys(ctx *cli.Context) error {
 	if len(ctx.Args()) < 1 {
 		utils.Fatalf("This command requires an argument.")
 	}
@@ -143,23 +141,26 @@ func exportEvmKeys(ctx *cli.Context) (err error) {
 	if err != nil {
 		return err
 	}
-	keysDB := batched.Wrap(keysDB_)
-	defer closeAndKeepErr(keysDB, &err) // writes the last keys
+	log.Info("Exporting EVM keys", "dir", fn)
+	if err := copyEvmKeys(keysDB_, gdb.EvmStore().EvmDb.NewIterator(nil, nil)); err != nil {
+		return err
+	}
+	log.Info("Exported EVM keys", "dir", fn)
+	return nil
+}
 
-	it := gdb.EvmStore().EvmDb.NewIterator(nil, nil)
-	// iterate only over MPT data
-	it = mptAndPreimageIterator{it}
+// copyEvmKeys writes the MPT and preimage keys of it to db, and closes both.
+func copyEvmKeys(db kvdb.Store, it kvdb.Iterator) (err error) {
+	keysDB := batched.Wrap(db)
+	defer closeAndKeepErr(keysDB, &err) // writes the last keys
 	defer it.Release()
 
-	log.Info("Exporting EVM keys", "dir", fn)
+	// iterate only over MPT data
+	it = mptAndPreimageIterator{it}
 	for it.Next() {
 		if err := keysDB.Put(it.Key(), []byte{0}); err != nil {
 			return err
 		}
 	}
-	if err := it.Error(); err != nil {
-		return err
-	}
-	log.Info("Exported EVM keys", "dir", fn)
-	return nil
+	return it.Error()
 }
