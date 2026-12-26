@@ -238,8 +238,8 @@ var (
 	// activated flags at a local seal the live chain never performed — this
 	// is how testnet validators 17 and 18 forked on 2026-06-21 — and a
 	// datadir stopped below epoch 6118 would activate several at once at its
-	// next seal and fork the same way. Both must restore a snapshot or
-	// bootstrap from the current genesis.
+	// next seal and fork the same way. Both must restore a post-Patch10
+	// snapshot.
 	//
 	// NOTE (SfcV2Patch10 rollout window): a node stopped inside epoch 6118
 	// was resumable on the v2.0.44-46 binaries (only Patch9 remained). On

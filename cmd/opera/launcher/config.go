@@ -166,7 +166,7 @@ type GenesisTemplate struct {
 	Name   string
 	Header genesis.Header
 	Hashes genesis.Hashes
-	// SupersededBy, when non-empty, names the replacement genesis (URL or
+	// SupersededBy, when non-empty, names the replacement snapshot or genesis (URL or
 	// file) for a preset that pre-dates staged upgrade activations. Such a
 	// preset is refused for fresh installs: a replay from it re-stages the
 	// missing upgrades at a different seal than the live chain's historical
@@ -242,7 +242,7 @@ type StoredStateRequirement struct {
 	// Activations is the lineage's historical activation record for every
 	// upgrade this binary hardcodes as active.
 	Activations []UpgradeActivation
-	// Bootstrap names the current genesis (URL) a refused operator should
+	// Bootstrap names the snapshot or genesis (URL) a refused operator should
 	// bootstrap a fresh datadir from.
 	Bootstrap string
 
