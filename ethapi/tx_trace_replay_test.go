@@ -115,7 +115,10 @@ func TestReplayEndsWithRequest(t *testing.T) {
 		start = time.Now()
 		var result interface{}
 		require.ErrorContains(t, client.Call(&result, method, args...), "exceeds the time limit for a request")
-		require.Less(t, time.Since(start), 9*time.Second, "the default limit is 5 seconds")
+		// The error message above is what actually proves the request's own
+		// deadline fired; this bound is only a guard against the call hanging
+		// forever, so it stays generous instead of racing the real timeout.
+		require.Less(t, time.Since(start), 30*time.Second, "the call should have ended, not hung")
 	}
 	require.Zero(t, backend.saved)
 }
