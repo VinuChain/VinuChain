@@ -250,8 +250,8 @@ func TestRuntimeActivationIdempotentAcrossRestart(t *testing.T) {
 }
 
 // TestSfcV2PatchesActivateOnTestnet turns off one patch in the stored testnet
-// rules and leaves every other upgrade on. Startup must stage that patch, and
-// the next epoch seal must install its SFC bytecode.
+// rules (for patch 10, also patch 9) and leaves every other upgrade on. Startup
+// must stage that patch, and the next epoch seal must install its SFC bytecode.
 func TestSfcV2PatchesActivateOnTestnet(t *testing.T) {
 	for _, tc := range []struct {
 		name string

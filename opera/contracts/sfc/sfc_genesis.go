@@ -6,8 +6,9 @@ import (
 
 // GetGenesisContractBin returns the V1 SFC bytecode, which runs the genesis
 // transactions. If SfcV2 is on, ExecuteGenesisTxs then installs GetLatestContractBin().
-// The latest bytecode can't run them all: genesis seals an epoch before any validators
-// are set, and its sealEpoch reverts with "validators not sealed yet".
+// The latest bytecode can't run them all: genesis seals an epoch before
+// sealEpochValidators has ever run, and the latest sealEpoch then reverts with
+// "validators not sealed yet".
 //
 // Built from opera-sfc c1d33c81f74abf82c0e22807f16e609578e10ad8,
 // solc 0.5.17+commit.d19bba13.Emscripten.clang, optimize-runs 200
