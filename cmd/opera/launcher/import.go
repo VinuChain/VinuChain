@@ -32,19 +32,10 @@ import (
 
 const maxImportStreamSize = 600 * 1024 * 1024
 
-// nextRLPRecord decodes the next RLP record from buffered into target, if
-// there is one. stream.Reset(buffered, recordLimit) is called before every
-// record, giving it a fresh recordLimit-byte budget each time; recordLimit
-// bounds that one record, not the whole file. ok is false only when buffered
-// is genuinely exhausted right before a new record would start: without the
-// per-record Reset, a single stream's budget running out exactly between two
-// records reads back as the same io.EOF as a genuine end of file, so this
-// still can't tell a limit cut off from a file actually truncated there by
-// something else (an interrupted write, for instance) — see the import
-// commands' help text for that case. Any other error, decoding included, is
-// returned. Shared by importTraceFile (txtracingcmd.go) and
-// importEventRecords below, so the same tests cover both commands' use of
-// it.
+// ok is false only at a clean end of input, checked with Peek before each
+// record. The limit can't look like the end of the file, because every
+// record gets a new one. A file cut exactly between two records can't be
+// told apart from a complete one: see the import commands' help.
 func nextRLPRecord(buffered *bufio.Reader, stream *rlp.Stream, recordLimit uint64, target interface{}) (ok bool, err error) {
 	if _, err := buffered.Peek(1); err != nil {
 		if err == io.EOF {
