@@ -164,7 +164,7 @@ func TestStoredStateRequirementsTestnet(t *testing.T) {
 	}
 
 	// Every superseded preset must point fresh installs at the same
-	// replacement genesis its OWN lineage's stored-state requirement names.
+	// bootstrap source named by its own lineage's stored-state requirement.
 	// Matching on GenesisID matters now that both mainnet and testnet have
 	// superseded presets with different bootstrap pointers — comparing every
 	// preset against the testnet requirement would demand mainnet operators
@@ -184,7 +184,7 @@ func TestStoredStateRequirementsTestnet(t *testing.T) {
 		require.NotNil(req,
 			"superseded preset %q has no stored-state requirement for its lineage", preset.Name)
 		require.Equal(req.Bootstrap, preset.SupersededBy,
-			"superseded preset %q must name its own requirement's bootstrap genesis", preset.Name)
+			"superseded preset %q must name its own requirement's bootstrap source", preset.Name)
 	}
 }
 
