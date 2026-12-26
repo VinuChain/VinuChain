@@ -3,6 +3,7 @@ package launcher
 import (
 	"bytes"
 	"flag"
+	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -116,6 +117,21 @@ func TestTraceNodeFlag(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, tc.want, got.TraceTransactions, "flag %q, config %v", tc.flag, tc.inConfig)
 	}
+}
+
+// The command line wins over a config file that turns tracing on.
+func TestTraceNodeFlagOverridesConfigFile(t *testing.T) {
+	dir := t.TempDir()
+	in, out := filepath.Join(dir, "in.toml"), filepath.Join(dir, "out.toml")
+	require.NoError(t, os.WriteFile(in, []byte("[OperaStore]\nTraceTransactions = true\n"), 0600))
+
+	dump := exec(t, "--config", in, "--tracenode=false", "dumpconfig", out)
+	dump.ExpectExit()
+	require.Zero(t, dump.ExitStatus(), dump.StderrText())
+
+	var got config
+	require.NoError(t, loadAllConfigs(out, &got))
+	require.False(t, got.OperaStore.TraceTransactions)
 }
 
 // dumpconfig must write a file that the node can read, and report a failed write.
