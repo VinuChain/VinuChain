@@ -170,6 +170,7 @@ func TestPruneAfterInterruption(t *testing.T) {
 	before := stale()
 	require.ErrorIs(t, prune(&failingIterDB{Database: db, left: &left, err: readErr}), readErr)
 	require.Equal(t, keys, stateKeys(t, db, root), "the head state")
+	require.NotZero(t, stale())
 	require.Less(t, stale(), before)
 
 	require.NoError(t, prune(db))
