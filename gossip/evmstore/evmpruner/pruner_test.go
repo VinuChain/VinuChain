@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/rawdb"
@@ -137,37 +137,66 @@ func TestPruneAfterInterruption(t *testing.T) {
 		require.NotZero(t, stale())
 		require.Equal(t, batches == 0, stale() == all)
 	}
+
+	// a read error partway through the deletes, after some are already gone,
+	// must not be reported as a successful prune
+	total := func() (n int) {
+		it := db.NewIterator(nil, nil)
+		defer it.Release()
+		for it.Next() {
+			n++
+		}
+		require.NoError(t, it.Error())
+		return n
+	}()
+	left := &atomic.Int64{}
+	left.Store(int64(total / 2))
+	readErr := errors.New("the disk failed")
+	require.ErrorIs(t, prune(&failingIterDB{Database: db, left: left, err: readErr}), readErr)
+	require.Equal(t, keys, stateKeys(t, db, root), "the head state")
+	require.NotZero(t, stale())
+	require.Less(t, stale(), all)
+
 	require.NoError(t, prune(db))
 	require.Equal(t, keys, stateKeys(t, db, root), "the head state")
 	require.Zero(t, stale())
 }
 
-// failingIterDB's iterator ends right away and reports a fixed error.
+// failingIterDB's iterator does real work, deleting data like an ordinary
+// prune, then fails with a fixed error once its budget of reads runs out,
+// like a disk that stops answering partway through. go-ethereum's trie
+// generation iterates storage tries from several goroutines at once, each
+// with its own real iterator but sharing this budget, so it's kept atomic.
 type failingIterDB struct {
 	ethdb.Database
-	err error
+	left *atomic.Int64
+	err  error
 }
 
 func (db *failingIterDB) NewIterator(prefix, start []byte) ethdb.Iterator {
-	return &failingIterator{err: db.err}
+	return &failingIterator{Iterator: db.Database.NewIterator(prefix, start), left: db.left, err: db.err}
 }
 
 type failingIterator struct {
 	ethdb.Iterator
-	err error
+	left   *atomic.Int64
+	err    error
+	failed atomic.Bool
 }
 
-func (it *failingIterator) Next() bool   { return false }
-func (it *failingIterator) Error() error { return it.err }
-func (it *failingIterator) Release()     {}
+func (it *failingIterator) Next() bool {
+	if it.left.Add(-1) < 0 {
+		it.failed.Store(true)
+		return false
+	}
+	return it.Iterator.Next()
+}
 
-// A read error during the deletes must not be reported as a successful prune.
-func TestPruneReportsIteratorError(t *testing.T) {
-	want := errors.New("the disk failed")
-	db := &failingIterDB{Database: rawdb.NewMemoryDatabase(), err: want}
-	bloom, err := NewProbabilisticSet(256)
-	require.NoError(t, err)
-	require.ErrorIs(t, prune(nil, common.Hash{}, db, bloom, nil, time.Now()), want)
+func (it *failingIterator) Error() error {
+	if it.failed.Load() {
+		return it.err
+	}
+	return it.Iterator.Error()
 }
 
 // stateKeys returns the hashes of all trie nodes and codes of a state, and fails
@@ -184,6 +213,43 @@ func stateKeys(t *testing.T, db ethdb.Database, root common.Hash) map[common.Has
 	}
 	require.NoError(t, it.Error)
 	return keys
+}
+
+// A prune asked to keep the genesis state must keep every one of its keys,
+// not just the head state's.
+func TestPruneKeepsGenesisState(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	sdb := state.NewDatabase(db)
+	commit := func(root common.Hash, change func(*state.StateDB)) common.Hash {
+		st, err := state.New(root, sdb, nil)
+		require.NoError(t, err)
+		change(st)
+		root, err = st.Commit(false)
+		require.NoError(t, err)
+		require.NoError(t, sdb.TrieDB().Commit(root, false, nil))
+		return root
+	}
+	old := commit(common.Hash{}, func(st *state.StateDB) {
+		st.SetBalance(common.BigToAddress(big.NewInt(1)), big.NewInt(1))
+	})
+	oldKeys := stateKeys(t, db, old)
+	root := commit(old, func(st *state.StateDB) {
+		st.SetBalance(common.BigToAddress(big.NewInt(2)), big.NewInt(2))
+	})
+	headKeys := stateKeys(t, db, root)
+	snaps, err := snapshot.New(db, sdb.TrieDB(), 16, root, false, true, false)
+	require.NoError(t, err)
+	_, err = snaps.Journal(root)
+	require.NoError(t, err)
+
+	bloom, err := NewProbabilisticSet(256)
+	require.NoError(t, err)
+	p, err := NewPruner(db, old, root, bloom)
+	require.NoError(t, err)
+	require.NoError(t, p.Prune(common.Hash{}))
+
+	require.Equal(t, headKeys, stateKeys(t, db, root), "the head state")
+	require.Equal(t, oldKeys, stateKeys(t, db, old), "the kept genesis state")
 }
 
 func TestRemoveUnfinished(t *testing.T) {

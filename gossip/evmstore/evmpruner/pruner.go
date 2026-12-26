@@ -155,22 +155,28 @@ func NewPruner(db ethdb.Database, genesisRoot, root common.Hash, stateBloom Stat
 	}, nil
 }
 
-func prune(snaptree *snapshot.Tree, root common.Hash, maindb ethdb.Database, stateBloom StateBloom, middleStateRoots map[common.Hash]struct{}, start time.Time) error {
-	// Delete all stale trie nodes in the disk. With the help of state bloom
-	// the trie nodes(and codes) belong to the active state will be filtered
-	// out. A very small part of stale tries will also be filtered because of
-	// the false-positive rate of bloom filter. But the assumption is held here
-	// that the false-positive is low enough(~0.05%). The probablity of the
-	// dangling node is the state root is super low. So the dangling nodes in
-	// theory will never ever be visited again.
+// deleteStaleTrieNodes deletes all stale trie nodes in the disk. With the
+// help of state bloom the trie nodes(and codes) belong to the active state
+// will be filtered out. A very small part of stale tries will also be
+// filtered because of the false-positive rate of bloom filter. But the
+// assumption is held here that the false-positive is low enough(~0.05%). The
+// probablity of the dangling node is the state root is super low. So the
+// dangling nodes in theory will never ever be visited again.
+//
+// The iterator is released exactly once, on every return path, by the single
+// deferred call below: it always closes over whatever iterator the local
+// variable currently names, including the one created mid-loop to let the
+// compactor reclaim a written batch. Release it again here and the table
+// iterator panics on the double release.
+func deleteStaleTrieNodes(maindb ethdb.Database, stateBloom StateBloom, middleStateRoots map[common.Hash]struct{}, pstart time.Time) (int, common.StorageSize, error) {
 	var (
 		count  int
 		size   common.StorageSize
-		pstart = time.Now()
 		logged = time.Now()
 		batch  = maindb.NewBatch()
 		iter   = maindb.NewIterator(nil, nil)
 	)
+	defer func() { iter.Release() }()
 	for iter.Next() {
 		key := iter.Key()
 
@@ -188,7 +194,7 @@ func prune(snaptree *snapshot.Tree, root common.Hash, maindb ethdb.Database, sta
 				log.Debug("Forcibly delete the middle state roots", "hash", common.BytesToHash(checkKey))
 			} else {
 				if ok, err := stateBloom.Contain(checkKey); err != nil {
-					return err
+					return count, size, err
 				} else if ok {
 					continue
 				}
@@ -214,7 +220,7 @@ func prune(snaptree *snapshot.Tree, root common.Hash, maindb ethdb.Database, sta
 			// to allow the underlying compactor to delete the entries.
 			if batch.ValueSize() >= ethdb.IdealBatchSize {
 				if err := batch.Write(); err != nil {
-					return err
+					return count, size, err
 				}
 				batch.Reset()
 
@@ -225,15 +231,22 @@ func prune(snaptree *snapshot.Tree, root common.Hash, maindb ethdb.Database, sta
 	}
 	if batch.ValueSize() > 0 {
 		if err := batch.Write(); err != nil {
-			return err
+			return count, size, err
 		}
 		batch.Reset()
 	}
 	if err := iter.Error(); err != nil {
-		iter.Release()
+		return count, size, err
+	}
+	return count, size, nil
+}
+
+func prune(snaptree *snapshot.Tree, root common.Hash, maindb ethdb.Database, stateBloom StateBloom, middleStateRoots map[common.Hash]struct{}, start time.Time) error {
+	pstart := time.Now()
+	count, size, err := deleteStaleTrieNodes(maindb, stateBloom, middleStateRoots, pstart)
+	if err != nil {
 		return err
 	}
-	iter.Release()
 	log.Info("Pruned state data", "nodes", count, "size", size, "elapsed", common.PrettyDuration(time.Since(pstart)))
 
 	// Secondly, flushing the snapshot journal into the disk. All diff

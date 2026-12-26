@@ -60,6 +60,39 @@ func TestPruneStateKeepsOtherFiles(t *testing.T) {
 	require.NoDirExists(t, tmp)
 }
 
+// --prune.genesis logs that it is excluding the genesis state only when
+// asked to keep it (false); the true default must not log it. If the `!`
+// before ctx.BoolT at the call site were lost, both sides of this would flip.
+func TestPruneStateLogsGenesisKeepOnlyWhenAsked(t *testing.T) {
+	const excluding = "Excluding genesis state from pruning"
+	for _, tt := range []struct {
+		args     []string
+		logsKeep bool
+	}{
+		{[]string{"snapshot", "prune-state", "--prune.genesis=false"}, true},
+		{[]string{"snapshot", "prune-state"}, false},
+	} {
+		datadir := t.TempDir()
+		opera := func(args ...string) (string, error) {
+			cmd := osexec.Command(reexec.Self())
+			cmd.Args = append([]string{"opera-test", "--datadir", datadir, "--fakenet", "0/1"}, args...)
+			cmd.Stdin = strings.NewReader("exit\n")
+			out, err := cmd.CombinedOutput()
+			return string(out), err
+		}
+		out, err := opera("--port", "0", "--maxpeers", "0", "--nodiscover", "--nat", "none", "console")
+		require.NoError(t, err, out)
+
+		out, err = opera(tt.args...)
+		require.NoError(t, err, out)
+		if tt.logsKeep {
+			require.Contains(t, out, excluding)
+		} else {
+			require.NotContains(t, out, excluding)
+		}
+	}
+}
+
 // --prune.genesis=false must not silently keep pruning when the genesis
 // state it was asked to keep can no longer be found.
 func TestGenesisKeepRootRequiresTheState(t *testing.T) {

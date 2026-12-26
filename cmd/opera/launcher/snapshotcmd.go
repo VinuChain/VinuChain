@@ -223,11 +223,12 @@ func genesisKeepRoot(keepGenesis bool, genesisBlock *inter.Block, hasStateDB fun
 }
 
 // removeTmpDirIfEmptyAndReal removes tmpDir, but only when it is a real,
-// empty directory. os.Remove on a symbolic link just unlinks the link, even
-// when its target still holds files, which would silently leave those files
-// behind without removing anything.
+// empty directory. os.Remove on a symbolic link removes only the link
+// itself; its target's files stay right where they are, untouched. Checking
+// !info.IsDir() catches that case along with anything else that isn't a
+// real directory, not just symlinks.
 func removeTmpDirIfEmptyAndReal(tmpDir string) {
-	if info, err := os.Lstat(tmpDir); err != nil || info.Mode()&os.ModeSymlink != 0 {
+	if info, err := os.Lstat(tmpDir); err != nil || !info.IsDir() {
 		return
 	}
 	_ = os.Remove(tmpDir) // works only if it's empty
