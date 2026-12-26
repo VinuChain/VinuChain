@@ -78,6 +78,12 @@ $ opera --datadir /path/to/datadir
 
 If a mainnet node missed the August 2026 upgrade, follow the [snapshot recovery guide](https://vinu.gitbook.io/vinuchain/technical-docs/vinuchain-mainnet/snapshot-recovery).
 
+### Pruning state
+
+Stop the node before running `opera snapshot prune-state`. To preserve genesis, include
+`--prune.genesis=false`. If interrupted, rerun the command with the same options before starting
+the node.
+
 ### Configuration
 
 ```shell
