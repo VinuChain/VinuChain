@@ -10,7 +10,13 @@ import (
 // TestPatchDigests checks that the startup check accepts the bytecode of every patch,
 // and rejects it if one byte is different.
 func TestPatchDigests(t *testing.T) {
-	for _, p := range patchDigests {
+	require.Len(t, patchDigests, 8)
+	seen := make(map[string]bool)
+	for i, p := range patchDigests {
+		require.Equal(t, i+3, p.patch)
+		require.False(t, seen[p.sha256], "duplicate bytecode for patch %d", p.patch)
+		seen[p.sha256] = true
+
 		code := bytes.Clone(p.code())
 		require.NoError(t, checkDigest(code, p.sha256), "patch %d", p.patch)
 
