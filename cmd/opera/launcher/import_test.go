@@ -70,8 +70,9 @@ func TestImportEventRecordsCountsOnlyProcessedBatches(t *testing.T) {
 }
 
 // TestImportEventRecordsCountsAllOnSuccess is a sanity check that when every
-// batch succeeds, every event ends up counted, so the fix for undercounting
-// a failed batch didn't just make importEventRecords undercount everything.
+// batch succeeds, every event ends up counted, so the fix for overcounting
+// a failed batch's events didn't just make importEventRecords undercount
+// everything instead.
 func TestImportEventRecordsCountsAllOnSuccess(t *testing.T) {
 	e1 := fakeEventPayload(1)
 	e2 := fakeEventPayload(2)
@@ -85,4 +86,32 @@ func TestImportEventRecordsCountsAllOnSuccess(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Equal(t, 2, events)
+}
+
+// TestImportEventRecordsFailsOnTruncatedRecord proves a good record followed
+// by one cut off mid-way fails the import, instead of silently stopping as
+// if the good record were the last one in the file: cutting mid-record
+// leaves a byte for buffered.Peek to see, so nextRLPRecord's decode attempt
+// hits a real error, not the io.EOF a genuine end of file would give it.
+func TestImportEventRecordsFailsOnTruncatedRecord(t *testing.T) {
+	e1 := fakeEventPayload(1)
+	e2 := fakeEventPayload(1)
+
+	var buf bytes.Buffer
+	require.NoError(t, rlp.Encode(&buf, e1))
+	var e2buf bytes.Buffer
+	require.NoError(t, rlp.Encode(&e2buf, e2))
+	require.Greater(t, e2buf.Len(), 4, "test setup: e2 must have enough bytes to cut in half")
+	buf.Write(e2buf.Bytes()[:e2buf.Len()/2])
+	buffered := bufio.NewReader(&buf)
+
+	processBatch := func(batch inter.EventPayloads) (hash.Event, error) {
+		t.Fatal("processBatch must not be called: the truncated record should fail before the good one's batch is ever flushed")
+		return hash.Event{}, nil
+	}
+
+	events, _, _, err := importEventRecords(buffered, maxImportStreamSize, nil, 8*1024*1024, processBatch)
+
+	require.Error(t, err)
+	require.Equal(t, 0, events, "the good record before the cut must not be reported as imported")
 }

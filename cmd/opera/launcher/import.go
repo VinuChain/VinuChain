@@ -33,15 +33,18 @@ import (
 const maxImportStreamSize = 600 * 1024 * 1024
 
 // nextRLPRecord decodes the next RLP record from buffered into target, if
-// there is one. recordLimit bounds this one record, not the whole file: ok
-// is false only when buffered is genuinely exhausted right before a new
-// record would start; stream.Decode alone can't tell that apart from the
-// limit running out exactly between two records (which also reads back as
-// io.EOF when one rlp.Stream covers the whole file), so it is stream.Reset,
-// not stream, that gets a fresh budget for every record. Any other error,
-// decoding included, is returned. Shared by importTraceFile
-// (txtracingcmd.go) and importEventRecords below, so the same tests cover
-// both commands' use of it.
+// there is one. stream.Reset(buffered, recordLimit) is called before every
+// record, giving it a fresh recordLimit-byte budget each time; recordLimit
+// bounds that one record, not the whole file. ok is false only when buffered
+// is genuinely exhausted right before a new record would start: without the
+// per-record Reset, a single stream's budget running out exactly between two
+// records reads back as the same io.EOF as a genuine end of file, so this
+// still can't tell a limit cut off from a file actually truncated there by
+// something else (an interrupted write, for instance) — see the import
+// commands' help text for that case. Any other error, decoding included, is
+// returned. Shared by importTraceFile (txtracingcmd.go) and
+// importEventRecords below, so the same tests cover both commands' use of
+// it.
 func nextRLPRecord(buffered *bufio.Reader, stream *rlp.Stream, recordLimit uint64, target interface{}) (ok bool, err error) {
 	if _, err := buffered.Peek(1); err != nil {
 		if err == io.EOF {
@@ -224,9 +227,9 @@ func importEventsFile(srv *gossip.Service, fn string) error {
 	return nil
 }
 
-// importEventRecords reads RLP-encoded event payloads from buffered, batches
-// them by epoch and size the same way the node does when it isn't importing,
-// and calls processBatch for each complete batch. events and txs only count
+// importEventRecords reads RLP-encoded event payloads from buffered, groups
+// them into batches by epoch and a size budget, and calls processBatch for
+// each complete batch. events and txs only count
 // a batch once processBatch has actually returned success for it: a
 // failure while decoding the next record, or while processing a batch,
 // never reports an event as imported that was only ever appended to the

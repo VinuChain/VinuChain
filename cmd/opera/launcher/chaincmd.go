@@ -42,7 +42,12 @@ Events are fully verified by default, unless overridden by check=false flag.`,
 				},
 				Description: `
 The import command imports events from RLP-encoded files.
-Events are fully verified by default, unless overridden by --check=false flag.`,
+Events are fully verified by default, unless overridden by --check=false flag.
+Any error, such as a cut-off file, stops the import and reports how many events
+it had already imported. A file cut off exactly on an event boundary looks the
+same as a complete file and is not detected: compare the count this command
+reports against the count logged when the file was exported, or export as a
+.gz file, which fails loudly on a cut-off instead.`,
 			},
 			{
 				Action:    utils.MigrateFlags(importEvm),
@@ -68,7 +73,12 @@ The import command imports EVM storage (trie nodes, code, preimages) from files.
 				Description: `
     opera import txtraces
 
-The import command imports transaction traces and replaces the old ones with traces from a file.`,
+The import command imports transaction traces and replaces the old ones with traces from a file.
+Any error, such as a cut-off file, stops the import and reports how many traces
+it had already imported. A file cut off exactly on a trace boundary looks the
+same as a complete file and is not detected: compare the count this command
+reports against the count logged when the file was exported, or export as a
+.gz file, which fails loudly on a cut-off instead.`,
 			},
 		},
 	}
