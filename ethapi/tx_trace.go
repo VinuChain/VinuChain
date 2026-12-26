@@ -36,6 +36,11 @@ import (
 	"github.com/Fantom-foundation/go-opera/txtrace"
 )
 
+// ErrNoTraceStore means a node has no transaction trace store configured, so a
+// replayed trace can't be saved. It is expected on such a node, unlike a real
+// save failure.
+var ErrNoTraceStore = errors.New("transaction trace store is not initialized")
+
 // PublicTxTraceAPI provides an API to access transaction tracing.
 type PublicTxTraceAPI struct {
 	b Backend
@@ -90,8 +95,10 @@ func (s *PublicTxTraceAPI) traceBlock(ctx context.Context, block *evmcore.EvmBlo
 			traces[i] = replayed[i]
 			if data, err := json.Marshal(replayed[i]); err != nil {
 				log.Error("Cannot marshal tx traces for storage", "txHash", tx.Hash(), "err", err)
-			} else if err := s.b.TxTraceSave(ctx, tx.Hash(), data); err != nil {
-				log.Debug("Cannot save tx trace to store", "txHash", tx.Hash(), "err", err)
+			} else if err := s.b.TxTraceSave(ctx, tx.Hash(), data); errors.Is(err, ErrNoTraceStore) {
+				log.Debug("Cannot save tx trace: no trace store", "txHash", tx.Hash())
+			} else if err != nil {
+				log.Error("Cannot save tx trace to store", "txHash", tx.Hash(), "err", err)
 			}
 		}
 	}

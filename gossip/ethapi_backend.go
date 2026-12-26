@@ -605,5 +605,5 @@ func (b *EthAPIBackend) TxTraceSave(ctx context.Context, h common.Hash, traceByt
 	if b.svc.store.TxTraceStore() != nil {
 		return b.svc.store.TxTraceStore().SetTxTrace(h, traceBytes)
 	}
-	return fmt.Errorf("transaction trace store is not initialized")
+	return ethapi.ErrNoTraceStore
 }
