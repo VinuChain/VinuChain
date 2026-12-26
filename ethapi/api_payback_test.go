@@ -121,19 +121,17 @@ func TestPublicPaybackAPI_ConcurrentLimit(t *testing.T) {
 	// Launch paybackConcurrentCap in-flight calls that stall inside the
 	// backend, each holding one permit.
 	var wg sync.WaitGroup
-	wg.Add(paybackConcurrentCap)
-	for i := 0; i < paybackConcurrentCap; i++ {
-		go func() {
-			defer wg.Done()
+	for range paybackConcurrentCap {
+		wg.Go(func() {
 			_, err := api.GetPaybackBalance(context.Background(), addr, nil)
 			if err != nil {
 				t.Errorf("in-flight call got error: %v", err)
 			}
-		}()
+		})
 	}
 
 	// Wait for all permits to be taken.
-	for i := 0; i < paybackConcurrentCap; i++ {
+	for i := range paybackConcurrentCap {
 		select {
 		case <-b.enterCh:
 		case <-time.After(2 * time.Second):
@@ -141,9 +139,8 @@ func TestPublicPaybackAPI_ConcurrentLimit(t *testing.T) {
 		}
 	}
 
-	// The (cap+1)th call must be rejected with -32005 after the acquire
-	// timeout elapses. Use a tight ctx so the test does not rely on the
-	// full 2s default timeout.
+	// The (cap+1)th call must be rejected with -32005 once the acquire timeout
+	// has passed. The context outlives that timeout, so it can't end the call.
 	ctx, cancel := context.WithTimeout(context.Background(), paybackAcquireTimeout+500*time.Millisecond)
 	defer cancel()
 
@@ -171,7 +168,7 @@ func TestPublicPaybackAPI_ReleasesPermitOnReturn(t *testing.T) {
 	b := newPaybackStubBackend()
 	api := NewPublicPaybackAPI(b)
 	addr := common.HexToAddress("0xC0DE")
-	for i := 0; i < paybackConcurrentCap*3; i++ {
+	for i := range paybackConcurrentCap * 3 {
 		_, err := api.GetPaybackBalance(context.Background(), addr, nil)
 		if err != nil {
 			t.Fatalf("call %d failed: %v", i, err)

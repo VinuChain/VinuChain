@@ -319,7 +319,7 @@ func (env *testEnv) EmitUntil(stop func() bool) error {
 		}
 		env.t = env.t.Add(time.Second)
 		if time.Since(t) > 30*time.Second {
-			return fmt.Errorf("block doesn't get processed within 30s timeout")
+			return errors.New("block doesn't get processed within 30s timeout")
 		}
 	}
 	return nil

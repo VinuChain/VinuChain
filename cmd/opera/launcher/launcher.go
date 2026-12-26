@@ -378,7 +378,7 @@ func makeNodeFromGenesis(ctx *cli.Context, cfg *config, genesisStore *genesissto
 	valPubkey := cfg.Emitter.Validator.PubKey
 	if key := getFakeValidatorKey(ctx); key != nil && cfg.Emitter.Validator.ID != 0 {
 		addFakeValidatorKey(ctx, key, valPubkey, valKeystore)
-		coinbase := integration.SetAccountKey(stack.AccountManager(), key, "fakepassword")
+		coinbase := integration.SetAccountKey(stack.AccountManager(), key, fakePassword)
 		log.Info("Unlocked fake validator account", "address", coinbase.Address.Hex())
 	}
 
