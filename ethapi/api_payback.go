@@ -2,7 +2,6 @@ package ethapi
 
 import (
 	"context"
-	"math/big"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -79,9 +78,6 @@ func (s *PublicPaybackAPI) GetPaybackBalance(ctx context.Context, addr common.Ad
 	v, err := s.b.GetPaybackBalance(ctx, addr, blockNrOrHash)
 	if err != nil {
 		return nil, err
-	}
-	if v == nil {
-		return (*hexutil.Big)(new(big.Int)), nil
 	}
 	return (*hexutil.Big)(v), nil
 }

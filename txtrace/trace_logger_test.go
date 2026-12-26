@@ -176,8 +176,8 @@ func TestSimpleCreateTrace(t *testing.T) {
 	}
 }
 
-// TestRevertTrace verifies that CaptureEnd with vm.ErrExecutionReverted sets a
-// non-nil Error on the ActionTrace and does not nil-panic.
+// TestRevertTrace checks that CaptureEnd leaves the root trace alone after a revert:
+// the REVERT opcode, not CaptureEnd, sets the trace's error.
 func TestRevertTrace(t *testing.T) {
 	tr, _ := makeTestLogger()
 
@@ -190,7 +190,6 @@ func TestRevertTrace(t *testing.T) {
 	tr.SetTo(&to)
 
 	tr.CaptureStart(nil, from, to, false, []byte{}, 21000, big.NewInt(0))
-	// ErrExecutionReverted is the sentinel for REVERT opcode.
 	tr.CaptureEnd(nil, 0, time.Millisecond, vm.ErrExecutionReverted)
 	tr.ProcessTx()
 
@@ -199,12 +198,10 @@ func TestRevertTrace(t *testing.T) {
 		t.Fatal("expected at least one ActionTrace after revert")
 	}
 
-	// CaptureEnd with ErrExecutionReverted does NOT set an error string on the
-	// root trace; the REVERT opcode itself (handled in CaptureState) does.
-	// After CaptureEnd the result should still be present (non-nil) from
-	// CaptureStart, and no panic must have occurred.
 	at := (*actions)[0]
-	_ = at // reachable means no panic occurred
+	if at.Error != "" || at.Result == nil {
+		t.Errorf("expected a result and no error, got result %v and error %q", at.Result, at.Error)
+	}
 }
 
 // TestCaptureEnd_NilResultGuard verifies that CaptureEnd does not panic when

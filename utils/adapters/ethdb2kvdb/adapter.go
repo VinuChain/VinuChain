@@ -3,7 +3,6 @@ package ethdb2kvdb
 import (
 	"github.com/Fantom-foundation/lachesis-base/kvdb"
 	"github.com/ethereum/go-ethereum/ethdb"
-	"github.com/ethereum/go-ethereum/log"
 )
 
 type Adapter struct {
@@ -17,7 +16,7 @@ func Wrap(v ethdb.KeyValueStore) *Adapter {
 }
 
 func (db *Adapter) Drop() {
-	log.Error("Drop is unsupported on ethdb adapter")
+	panic("called Drop on ethdb")
 }
 
 // batch is a write-only memory batch that commits changes to its host

@@ -35,9 +35,7 @@ func TestDefaultBootnodesUseNetworkNames(t *testing.T) {
 
 // TestAllowedOperaGenesisTestnet20260711Preset pins the post-SfcV2Patch9
 // regenerated testnet genesis (history through epoch 6119 / block 1,529,442)
-// as a trusted preset, so fresh installs under v2.0.44+ rules can bootstrap
-// without --genesis.allowExperimental and without re-staging Patch7/8/9 at a
-// wrong replay seal.
+// as a known preset that this binary refuses for fresh installs.
 func TestAllowedOperaGenesisTestnet20260711Preset(t *testing.T) {
 	require := require.New(t)
 
@@ -149,9 +147,6 @@ func TestStoredStateRequirementsTestnet(t *testing.T) {
 		"SfcV2Patch9": 1529443,
 	}, blocks)
 
-	// Only the newest activation may be pending, so a node inside epoch 6118
-	// (SfcV2Patch9 staged, activating at the canonical 6118→6119 seal) is
-	// still resumable.
 	// 6119, not 6118: this binary stages SfcV2Patch10, whose live activation
 	// is not pinned yet (StagesUnpinned), so the floor is the newest pin
 	// itself — a datadir inside epoch 6118 would co-stage Patch9+Patch10 at

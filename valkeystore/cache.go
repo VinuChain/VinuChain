@@ -61,9 +61,6 @@ func (c *CachedKeystore) GetUnlocked(pubkey validatorpk.PubKey) (*encryption.Pri
 // or retain a reference to the cached original. This also prevents a
 // TOCTOU race where Lock() zeroes the cached key while Sign() uses it.
 func copyPrivateKey(src *encryption.PrivateKey) *encryption.PrivateKey {
-	if src == nil {
-		return nil
-	}
 	dst := &encryption.PrivateKey{
 		Type: src.Type,
 	}
@@ -97,9 +94,7 @@ func (c *CachedKeystore) Get(pubkey validatorpk.PubKey, auth string) (*encryptio
 func (c *CachedKeystore) Lock(pubkey validatorpk.PubKey) {
 	idx := c.idxOf(pubkey)
 	if key, ok := c.cache[idx]; ok {
-		if key != nil {
-			key.Zero()
-		}
+		key.Zero()
 		delete(c.cache, idx)
 	}
 }
