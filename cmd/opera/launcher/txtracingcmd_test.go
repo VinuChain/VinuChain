@@ -1,9 +1,38 @@
 package launcher
 
 import (
+	"bytes"
+	"compress/gzip"
+	"errors"
+	"flag"
+	"io"
+	"math"
+	"math/big"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/Fantom-foundation/lachesis-base/inter/idx"
+	"github.com/Fantom-foundation/lachesis-base/inter/pos"
+	"github.com/Fantom-foundation/lachesis-base/kvdb"
+	"github.com/Fantom-foundation/lachesis-base/kvdb/memorydb"
+	"github.com/Fantom-foundation/lachesis-base/kvdb/multidb"
+	"github.com/ethereum/go-ethereum/cmd/utils"
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/log"
+	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/urfave/cli.v1"
+
+	"github.com/Fantom-foundation/go-opera/cmd/cmdtest"
+	"github.com/Fantom-foundation/go-opera/gossip"
+	"github.com/Fantom-foundation/go-opera/integration"
+	"github.com/Fantom-foundation/go-opera/inter"
+	"github.com/Fantom-foundation/go-opera/inter/iblockproc"
+	"github.com/Fantom-foundation/go-opera/opera"
 )
 
 // TestBlockNumberOverflowIsDetected verifies that block numbers exceeding
@@ -19,4 +48,865 @@ func TestBlockNumberOverflowIsDetected(t *testing.T) {
 	n, err = parseBlockNumber("0")
 	require.NoError(t, err)
 	require.Equal(t, uint32(0), n)
+}
+
+// tracesDB is the database of the saved traces. Its calls fail with err.
+// deletesLeft, when deleteErr is also set, lets that many Delete calls
+// succeed before deleteErr starts firing.
+type tracesDB struct {
+	kvdb.Store
+	getErr, deleteErr, iterErr error
+	onGet                      func()
+	deletesLeft                int
+}
+
+func (db *tracesDB) Get(key []byte) ([]byte, error) {
+	if db.onGet != nil {
+		db.onGet()
+	}
+	if db.getErr != nil {
+		return nil, db.getErr
+	}
+	return db.Store.Get(key)
+}
+
+func (db *tracesDB) Delete(key []byte) error {
+	if db.deleteErr != nil {
+		if db.deletesLeft > 0 {
+			db.deletesLeft--
+			return db.Store.Delete(key)
+		}
+		return db.deleteErr
+	}
+	return db.Store.Delete(key)
+}
+
+func (db *tracesDB) NewIterator(prefix, start []byte) kvdb.Iterator {
+	return &tracesIterator{db.Store.NewIterator(prefix, start), db.iterErr}
+}
+
+type tracesIterator struct {
+	kvdb.Iterator
+	err error
+}
+
+func (it *tracesIterator) Next() bool   { return it.err == nil && it.Iterator.Next() }
+func (it *tracesIterator) Error() error { return it.err }
+
+type tracesProducer struct {
+	kvdb.DBProducer
+	traces *tracesDB
+}
+
+func (p *tracesProducer) NotFlushedSizeEst() int { return 0 }
+func (p *tracesProducer) Flush([]byte) error     { return nil }
+func (p *tracesProducer) OpenDB(name string) (kvdb.Store, error) {
+	db, err := p.DBProducer.OpenDB(name)
+	if name == "gossip/t" {
+		p.traces = &tracesDB{Store: db}
+		return p.traces, err
+	}
+	return db, err
+}
+
+// newTracesStore returns a store with one saved trace in each of three blocks.
+func newTracesStore(t *testing.T) (*gossip.Store, *tracesDB, []common.Hash) {
+	cfg := gossip.LiteStoreConfig()
+	cfg.TraceTransactions = true
+	producer := &tracesProducer{DBProducer: memorydb.NewProducer("")}
+	store := gossip.NewStore(producer, cfg)
+	return store, producer.traces, saveTraces(t, store)
+}
+
+// saveTraces adds three blocks with one saved trace each.
+func saveTraces(t *testing.T, store *gossip.Store) []common.Hash {
+	store.SetBlockEpochState(iblockproc.BlockState{LastBlock: iblockproc.BlockCtx{Idx: 3}}, iblockproc.EpochState{
+		Validators: pos.EqualWeightValidators([]idx.ValidatorID{1}, 1),
+		Rules:      opera.FakeNetRules(),
+	})
+	hashes := make([]common.Hash, 3)
+	for i := range hashes {
+		tx := types.NewTransaction(uint64(i), common.Address{}, new(big.Int), 0, new(big.Int), nil)
+		hashes[i] = tx.Hash()
+		store.EvmStore().SetTx(tx.Hash(), tx)
+		store.SetBlock(idx.Block(i+1), &inter.Block{Txs: []common.Hash{tx.Hash()}})
+		require.NoError(t, store.TxTraceStore().SetTxTrace(tx.Hash(), []byte{byte(i + 1)}))
+	}
+	return hashes
+}
+
+func savedTraces(t *testing.T, store *gossip.Store) int {
+	count := 0
+	require.NoError(t, store.TxTraceStore().ForEachTxtrace(func(common.Hash, []byte) bool {
+		count++
+		return true
+	}))
+	return count
+}
+
+// tracePayload makes a distinct TracePayload for tests, keyed and filled by i.
+func tracePayload(i byte, size int) TracePayload {
+	return TracePayload{Key: common.Hash{i}, Traces: bytes.Repeat([]byte{i}, size)}
+}
+
+// encodedLen returns the exact RLP-encoded byte length of p.
+func encodedLen(t *testing.T, p TracePayload) int {
+	var buf bytes.Buffer
+	require.NoError(t, rlp.Encode(&buf, p))
+	return buf.Len()
+}
+
+// writeTraceFile RLP-encodes each payload in order, concatenated, optionally
+// gzipped, to a new file.
+func writeTraceFile(t *testing.T, dir, name string, gz bool, payloads ...TracePayload) string {
+	fn := filepath.Join(dir, name)
+	fh, err := os.Create(fn)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, fh.Close()) }()
+	var w io.Writer = fh
+	var gzw *gzip.Writer
+	if gz {
+		gzw = gzip.NewWriter(fh)
+		w = gzw
+	}
+	for _, p := range payloads {
+		require.NoError(t, rlp.Encode(w, p))
+	}
+	if gzw != nil {
+		require.NoError(t, gzw.Close())
+	}
+	return fn
+}
+
+func newEmptyTracesStore() *gossip.Store {
+	cfg := gossip.LiteStoreConfig()
+	cfg.TraceTransactions = true
+	producer := &tracesProducer{DBProducer: memorydb.NewProducer("")}
+	return gossip.NewStore(producer, cfg)
+}
+
+// TestImportTraceFileRecordsTogetherExceedLimit proves the per-record limit
+// lets two records import successfully even though their combined size is
+// over the limit, as long as neither record alone is. The limit is
+// len1+len2-1, not max(len1,len2): with the limit equal to one record's own
+// length, the remaining budget would hit exactly zero after the first
+// record — that's TestImportTraceFileLimitEndsExactlyBetweenRecords's case,
+// where the old, single-stream-for-the-whole-file code doesn't fail at all;
+// it silently stops after one record and reports success. len1+len2-1
+// leaves a nonzero but insufficient remainder instead, so the old code
+// would fail loudly, with "rlp: value size exceeds available input length".
+func TestImportTraceFileRecordsTogetherExceedLimit(t *testing.T) {
+	p1, p2 := tracePayload(1, 40), tracePayload(2, 40)
+	len1, len2 := encodedLen(t, p1), encodedLen(t, p2)
+	limit := uint64(len1 + len2 - 1)
+	require.Greater(t, int(limit), max(len1, len2), "test setup: the limit must exceed either record alone")
+	require.Less(t, int(limit), len1+len2, "test setup: the limit must be below the combined size")
+
+	store := newEmptyTracesStore()
+	fn := writeTraceFile(t, t.TempDir(), "traces", false, p1, p2)
+	require.NoError(t, importTraceFile(fn, store, limit))
+	require.Equal(t, 2, savedTraces(t, store))
+}
+
+// TestImportTraceFileLimitEndsExactlyBetweenRecords proves the rare case
+// where the limit's budget runs out exactly at a record boundary: the
+// import still reads the next record instead of mistaking the boundary for
+// the end of the file and silently reporting success with it missing. Both
+// payloads are the same size, so one record's own length is exactly where
+// the old single whole-file stream's budget would have run out after the
+// first record.
+func TestImportTraceFileLimitEndsExactlyBetweenRecords(t *testing.T) {
+	p1, p2 := tracePayload(1, 40), tracePayload(2, 40)
+	len1, len2 := encodedLen(t, p1), encodedLen(t, p2)
+	require.Equal(t, len1, len2, "test setup: both records must be the same size")
+
+	store := newEmptyTracesStore()
+	fn := writeTraceFile(t, t.TempDir(), "traces", false, p1, p2)
+	require.NoError(t, importTraceFile(fn, store, uint64(len1)))
+	require.Equal(t, 2, savedTraces(t, store))
+	trace, err := store.TxTraceStore().GetTx(p2.Key)
+	require.NoError(t, err)
+	require.Equal(t, p2.Traces, trace)
+}
+
+// TestImportTraceFileTruncatedGzFails proves a .gz file cut off exactly
+// between two records makes the import fail, rather than reporting success
+// having imported only the one record before the cut, and that the record
+// successfully imported before the cut stays imported. gzw.Flush ends the
+// first record's compressed data at a deflate block boundary, so truncating
+// there (not at an arbitrary byte) cuts exactly between records 1 and 2.
+func TestImportTraceFileTruncatedGzFails(t *testing.T) {
+	dir := t.TempDir()
+	fn := filepath.Join(dir, "traces.gz")
+	fh, err := os.Create(fn)
+	require.NoError(t, err)
+	gzw := gzip.NewWriter(fh)
+	require.NoError(t, rlp.Encode(gzw, tracePayload(1, 200)))
+	require.NoError(t, gzw.Flush())
+	cut, err := fh.Seek(0, io.SeekCurrent)
+	require.NoError(t, err)
+	require.NoError(t, rlp.Encode(gzw, tracePayload(2, 200)))
+	require.NoError(t, rlp.Encode(gzw, tracePayload(3, 200)))
+	require.NoError(t, gzw.Close())
+	require.NoError(t, fh.Close())
+	require.NoError(t, os.Truncate(fn, cut))
+
+	store := newEmptyTracesStore()
+	require.Error(t, importTraceFile(fn, store, maxImportStreamSize))
+	require.Equal(t, 1, savedTraces(t, store))
+}
+
+func TestDeleteTxTracesNeedsRange(t *testing.T) {
+	for _, args := range [][]string{{}, {"1"}, {"1", "2", "3"}, {"x", "2"}, {"1", "x"}, {"2", "1"}, {"1", "4294967296"}} {
+		flags := flag.NewFlagSet("test", flag.ContinueOnError)
+		flags.String(utils.DataDirFlag.Name, t.TempDir(), "")
+		require.NoError(t, flags.Parse(args))
+		// it returns before it reads the config or opens a database
+		require.Error(t, deleteTxTraces(cli.NewContext(app, flags, nil)), args)
+	}
+	from, to, err := parseBlockRange([]string{"5", "5"})
+	require.NoError(t, err)
+	require.Equal(t, []idx.Block{5, 5}, []idx.Block{from, to})
+	from, to, err = parseBlockRange([]string{"5", "7"})
+	require.NoError(t, err)
+	require.Equal(t, []idx.Block{5, 7}, []idx.Block{from, to})
+}
+
+func TestExportTxTracesArgs(t *testing.T) {
+	for _, args := range [][]string{{}, {"file", "1", "2", "3"}, {"file", "x"}, {"file", "1", "x"}, {"file", "200", "100"}, {"file", "4294967296"}} {
+		_, _, _, err := parseExportArgs(args)
+		require.Error(t, err, args)
+	}
+	for _, c := range []struct {
+		args     []string
+		from, to idx.Block
+	}{
+		{[]string{"file"}, 1, math.MaxUint32},
+		{[]string{"file", "5"}, 5, math.MaxUint32},
+		{[]string{"file", "5", "7"}, 5, 7},
+	} {
+		fn, from, to, err := parseExportArgs(c.args)
+		require.NoError(t, err, c.args)
+		require.Equal(t, "file", fn)
+		require.Equal(t, []idx.Block{c.from, c.to}, []idx.Block{from, to}, c.args)
+	}
+}
+
+func TestDeleteTraces(t *testing.T) {
+	store, db, hashes := newTracesStore(t)
+	db.getErr = errors.New("read failed")
+	require.ErrorIs(t, deleteTraces(store, 1, 3), db.getErr)
+	db.getErr, db.deleteErr = nil, errors.New("delete failed")
+	require.ErrorIs(t, deleteTraces(store, 2, 3), db.deleteErr)
+	require.ErrorContains(t, deleteTraces(store, 2, 3), "block 2,")
+	db.deleteErr = nil
+	require.ErrorContains(t, deleteTraces(store, 4, 5), "after the latest block 3")
+	require.Equal(t, 3, savedTraces(t, store))
+
+	require.NoError(t, deleteTraces(store, 2, 2))
+	require.Equal(t, 2, savedTraces(t, store))
+	trace, err := store.TxTraceStore().GetTx(hashes[1])
+	require.NoError(t, err)
+	require.Nil(t, trace)
+	// a last block after the latest one
+	require.NoError(t, deleteTraces(store, 2, math.MaxUint32))
+	require.Equal(t, 1, savedTraces(t, store))
+}
+
+// TestDeleteTracesFailsPartway proves that a failure partway through a range
+// reports how many traces it managed to delete before it stopped, so the
+// caller knows the command does not have to redo that part when it runs
+// again.
+func TestDeleteTracesFailsPartway(t *testing.T) {
+	store, db, _ := newTracesStore(t)
+	db.deleteErr, db.deletesLeft = errors.New("delete failed"), 1
+
+	err := deleteTraces(store, 1, 3)
+	require.ErrorIs(t, err, db.deleteErr)
+	require.ErrorContains(t, err, "after 1 traces")
+	require.Equal(t, 2, savedTraces(t, store))
+}
+
+// TestDeleteTracesCountsMissingBlocks proves that a block missing from the
+// middle of the range is skipped and counted, not treated as a failure.
+func TestDeleteTracesCountsMissingBlocks(t *testing.T) {
+	cfg := gossip.LiteStoreConfig()
+	cfg.TraceTransactions = true
+	producer := &tracesProducer{DBProducer: memorydb.NewProducer("")}
+	store := gossip.NewStore(producer, cfg)
+	store.SetBlockEpochState(iblockproc.BlockState{LastBlock: iblockproc.BlockCtx{Idx: 3}}, iblockproc.EpochState{
+		Validators: pos.EqualWeightValidators([]idx.ValidatorID{1}, 1),
+		Rules:      opera.FakeNetRules(),
+	})
+	// block 2 is never stored: deleteTraces must count it as missing and
+	// skip it instead of failing.
+	for _, i := range []idx.Block{1, 3} {
+		tx := types.NewTransaction(uint64(i), common.Address{}, new(big.Int), 0, new(big.Int), nil)
+		store.EvmStore().SetTx(tx.Hash(), tx)
+		store.SetBlock(i, &inter.Block{Txs: []common.Hash{tx.Hash()}})
+		require.NoError(t, store.TxTraceStore().SetTxTrace(tx.Hash(), []byte{byte(i)}))
+	}
+
+	var missing interface{}
+	prevHandler := log.Root().GetHandler()
+	defer log.Root().SetHandler(prevHandler)
+	log.Root().SetHandler(log.FuncHandler(func(r *log.Record) error {
+		if r.Msg == "Deleting transaction traces done" {
+			for i := 0; i+1 < len(r.Ctx); i += 2 {
+				if r.Ctx[i] == "blocks not found" {
+					missing = r.Ctx[i+1]
+				}
+			}
+		}
+		return prevHandler.Log(r)
+	}))
+
+	require.NoError(t, deleteTraces(store, 1, 3))
+	require.Equal(t, 1, missing)
+	require.Equal(t, 0, savedTraces(t, store))
+}
+
+// TestExportTraceCountsMissingBlocks proves that a range export skips and
+// counts a block missing from the middle of the range, instead of failing or
+// silently leaving it out of the reported count. from=1, to=2 keeps this off
+// the "export everything" fast path (which takes effect only once to covers
+// the latest block), so exportTraceTo's own missing-block counting runs.
+func TestExportTraceCountsMissingBlocks(t *testing.T) {
+	cfg := gossip.LiteStoreConfig()
+	cfg.TraceTransactions = true
+	producer := &tracesProducer{DBProducer: memorydb.NewProducer("")}
+	store := gossip.NewStore(producer, cfg)
+	store.SetBlockEpochState(iblockproc.BlockState{LastBlock: iblockproc.BlockCtx{Idx: 3}}, iblockproc.EpochState{
+		Validators: pos.EqualWeightValidators([]idx.ValidatorID{1}, 1),
+		Rules:      opera.FakeNetRules(),
+	})
+	// block 2 is never stored: the export must count it as missing and skip
+	// it instead of failing.
+	var want []common.Hash
+	for _, i := range []idx.Block{1, 3} {
+		tx := types.NewTransaction(uint64(i), common.Address{}, new(big.Int), 0, new(big.Int), nil)
+		store.EvmStore().SetTx(tx.Hash(), tx)
+		store.SetBlock(i, &inter.Block{Txs: []common.Hash{tx.Hash()}})
+		require.NoError(t, store.TxTraceStore().SetTxTrace(tx.Hash(), []byte{byte(i)}))
+		if i == 1 {
+			want = append(want, tx.Hash())
+		}
+	}
+
+	var missing interface{}
+	prevHandler := log.Root().GetHandler()
+	defer log.Root().SetHandler(prevHandler)
+	log.Root().SetHandler(log.FuncHandler(func(r *log.Record) error {
+		if r.Msg == "Exported transaction traces" {
+			for i := 0; i+1 < len(r.Ctx); i += 2 {
+				if r.Ctx[i] == "blocks not found" {
+					missing = r.Ctx[i+1]
+				}
+			}
+		}
+		return prevHandler.Log(r)
+	}))
+
+	fn := filepath.Join(t.TempDir(), "traces")
+	require.NoError(t, exportTraceToFile(fn, store, 1, 2))
+	require.Equal(t, 1, missing)
+	require.Equal(t, want, exportedTraces(t, fn))
+}
+
+// TestExportTraceToPipe proves exportTraceToFile's pipe/device path on a
+// real named pipe: the export is written straight to it and read back by a
+// concurrent reader, with no regular file ever created. Opening a FIFO for
+// read blocks until a writer opens it too, so if exportTraceToFile ever fails
+// before opening the pipe for writing, that open (and this test) would hang
+// until the whole package's test run times out instead of failing on its
+// own — the explicit timeout below turns that into a clear, immediate
+// failure of this test alone.
+func TestExportTraceToPipe(t *testing.T) {
+	store, _, hashes := newTracesStore(t)
+	fn := filepath.Join(t.TempDir(), "pipe")
+	mkfifoForTest(t, fn)
+
+	exportErr := make(chan error, 1)
+	go func() { exportErr <- exportTraceToFile(fn, store, 1, 3) }()
+
+	type readResult struct {
+		data []byte
+		err  error
+	}
+	readDone := make(chan readResult, 1)
+	go func() {
+		fh, err := os.Open(fn)
+		if err != nil {
+			readDone <- readResult{err: err}
+			return
+		}
+		data, err := io.ReadAll(fh)
+		readDone <- readResult{data, errors.Join(err, fh.Close())}
+	}()
+
+	var data []byte
+	select {
+	case res := <-readDone:
+		require.NoError(t, res.err)
+		data = res.data
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out opening or reading the pipe: exportTraceToFile likely never opened it for writing")
+	}
+	require.NoError(t, <-exportErr)
+
+	stream := rlp.NewStream(bytes.NewReader(data), 0)
+	var got []common.Hash
+	for {
+		var trace TracePayload
+		err := stream.Decode(&trace)
+		if err == io.EOF {
+			break
+		}
+		require.NoError(t, err)
+		require.NotEmpty(t, trace.Traces)
+		got = append(got, trace.Key)
+	}
+	// from block 1 to the latest one takes the "export everything" path,
+	// which doesn't read in block order.
+	require.ElementsMatch(t, hashes, got)
+}
+
+// fullWriter only has space for the first writes.
+type fullWriter struct{ writes int }
+
+var errFull = errors.New("no space")
+
+func (w *fullWriter) Write(data []byte) (int, error) {
+	if w.writes == 0 {
+		return 0, errFull
+	}
+	w.writes--
+	return len(data), nil
+}
+
+// exportedTraces returns the transactions in a file.
+func exportedTraces(t *testing.T, fn string) (res []common.Hash) {
+	fh, err := os.Open(fn)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, fh.Close()) }()
+	var r io.Reader = fh
+	if strings.HasSuffix(fn, ".gz") {
+		r, err = gzip.NewReader(fh)
+		require.NoError(t, err)
+	}
+	stream := rlp.NewStream(r, 0)
+	for {
+		var trace TracePayload
+		err := stream.Decode(&trace)
+		if err == io.EOF {
+			return res
+		}
+		require.NoError(t, err)
+		require.NotEmpty(t, trace.Traces)
+		res = append(res, trace.Key)
+	}
+}
+
+func fileNames(t *testing.T, dir string) (res []string) {
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	for _, entry := range entries {
+		res = append(res, entry.Name())
+	}
+	return res
+}
+
+func TestExportTraces(t *testing.T) {
+	store, db, hashes := newTracesStore(t)
+	export := func(from, to idx.Block) []common.Hash {
+		fn := filepath.Join(t.TempDir(), "traces")
+		require.NoError(t, exportTraceToFile(fn, store, from, to))
+		require.NoError(t, exportTraceToFile(fn+".gz", store, from, to))
+		require.Len(t, fileNames(t, filepath.Dir(fn)), 2)
+		res := exportedTraces(t, fn)
+		require.Equal(t, res, exportedTraces(t, fn+".gz"))
+		return res
+	}
+	require.ElementsMatch(t, hashes, export(1, 3))
+	require.ElementsMatch(t, hashes, export(0, math.MaxUint32))
+	require.Equal(t, hashes[1:], export(2, math.MaxUint32))
+	require.Equal(t, hashes[1:2], export(2, 2))
+	require.Equal(t, hashes[:2], export(1, 2))
+
+	// gzip writes its header at once, and the rest when it is closed
+	require.ErrorIs(t, exportTraceGz(&fullWriter{0}, store, 1, 3), errFull)
+	require.ErrorIs(t, exportTraceGz(&fullWriter{1}, store, 1, 3), errFull)
+	require.ErrorIs(t, exportTraceTo(&fullWriter{0}, store, 1, 3), errFull)
+	require.ErrorIs(t, exportTraceTo(&fullWriter{0}, store, 2, 3), errFull)
+	dir := t.TempDir()
+	if _, err := os.Stat("/dev/full"); err == nil {
+		require.NoError(t, os.Symlink("/dev/full", filepath.Join(dir, "full.gz")))
+		require.ErrorContains(t, exportTraceToFile(filepath.Join(dir, "full.gz"), store, 1, 3), "no space left")
+	}
+
+	// a failed export leaves no file
+	dir = t.TempDir()
+	db.getErr = errors.New("read failed")
+	db.iterErr = db.getErr
+	for _, name := range []string{"traces", "traces.gz"} {
+		for from := idx.Block(1); from <= 2; from++ {
+			err := exportTraceToFile(filepath.Join(dir, name), store, from, 3)
+			require.ErrorIs(t, err, db.getErr)
+			require.ErrorContains(t, err, "is not complete")
+		}
+	}
+	require.Empty(t, fileNames(t, dir))
+}
+
+// TestExportTraceToFileCreateTempFails proves the export fails cleanly when
+// its own temp file can't be created, such as when the destination
+// directory doesn't exist.
+func TestExportTraceToFileCreateTempFails(t *testing.T) {
+	store, _, _ := newTracesStore(t)
+	fn := filepath.Join(t.TempDir(), "missing-dir", "traces")
+	require.Error(t, exportTraceToFile(fn, store, 1, 3))
+}
+
+// TestExportTracesKeepsFiles checks that an export never changes a file that
+// was there before.
+func TestExportTracesKeepsFiles(t *testing.T) {
+	store, db, _ := newTracesStore(t)
+	dir := t.TempDir()
+	fn := filepath.Join(dir, "traces")
+	old := []byte("an older export")
+	require.NoError(t, os.WriteFile(fn, old, 0o600))
+	check := func() {
+		data, err := os.ReadFile(fn)
+		require.NoError(t, err)
+		require.Equal(t, old, data)
+	}
+	require.ErrorContains(t, exportTraceToFile(fn, store, 1, 3), "exists already")
+	check()
+	require.ErrorContains(t, exportTraceToFile(fn, store, 4, 5), "after the latest block 3")
+	check()
+	db.getErr, db.iterErr = errors.New("read failed"), errors.New("read failed")
+	require.Error(t, exportTraceToFile(fn, store, 1, 3))
+	require.Error(t, exportTraceToFile(fn, store, 2, 3))
+	check()
+	db.getErr, db.iterErr = nil, nil
+
+	require.ErrorContains(t, exportTraceToFile(dir, store, 1, 3), "exists already")
+	if err := os.Symlink(filepath.Join(dir, "missing"), filepath.Join(dir, "link")); err == nil {
+		require.ErrorContains(t, exportTraceToFile(filepath.Join(dir, "link"), store, 1, 3), "exists already")
+		require.NoError(t, os.Remove(filepath.Join(dir, "link")))
+	}
+	require.Equal(t, []string{"traces"}, fileNames(t, dir))
+
+	// a file that appears during the export
+	db.onGet = func() { require.NoError(t, os.WriteFile(fn+"2", old, 0o600)) }
+	require.ErrorContains(t, exportTraceToFile(fn+"2", store, 2, 3), "exists already")
+	data, err := os.ReadFile(fn + "2")
+	require.NoError(t, err)
+	require.Equal(t, old, data)
+}
+
+// TestLinkOrRenameIfAbsentKeepsWinner proves a file that already exists under
+// the target name before the call starts is kept, and the losing call's temp
+// file is left in place instead of being discarded. This alone doesn't prove
+// the check-and-rename race itself is closed, since even the old
+// check-then-rename code gets this right when the file exists before the
+// check runs at all — see TestLinkOrRenameIfAbsentClosesTheRenameRace for that.
+func TestLinkOrRenameIfAbsentKeepsWinner(t *testing.T) {
+	dir := t.TempDir()
+	fn := filepath.Join(dir, "traces")
+	tmp := filepath.Join(dir, "traces.1.partial")
+	require.NoError(t, os.WriteFile(tmp, []byte("the loser"), 0o600))
+
+	// the race: fn is claimed only now, after every check this call could
+	// have made has already passed.
+	require.NoError(t, os.WriteFile(fn, []byte("the winner"), 0o600))
+
+	linked, err := linkOrRenameIfAbsent(tmp, fn)
+	require.False(t, linked)
+	require.ErrorContains(t, err, "exists already")
+
+	data, err := os.ReadFile(fn)
+	require.NoError(t, err)
+	require.Equal(t, []byte("the winner"), data)
+	data, err = os.ReadFile(tmp)
+	require.NoError(t, err)
+	require.Equal(t, []byte("the loser"), data)
+}
+
+// TestLinkOrRenameIfAbsentGivesTheFileItsName proves the ordinary case: when
+// nothing else has claimed fn, the temp file is given that name and the temp
+// name itself stops existing.
+func TestLinkOrRenameIfAbsentGivesTheFileItsName(t *testing.T) {
+	dir := t.TempDir()
+	fn := filepath.Join(dir, "traces")
+	tmp := filepath.Join(dir, "traces.1.partial")
+	require.NoError(t, os.WriteFile(tmp, []byte("the export"), 0o600))
+
+	linked, err := linkOrRenameIfAbsent(tmp, fn)
+	require.NoError(t, err)
+	require.True(t, linked)
+
+	data, err := os.ReadFile(fn)
+	require.NoError(t, err)
+	require.Equal(t, []byte("the export"), data)
+	_, err = os.Lstat(tmp)
+	require.True(t, os.IsNotExist(err))
+}
+
+// withFailingRemoveAfterLink makes removeAfterLink fail for the duration of
+// fn, without needing a real permissions or filesystem trick.
+func withFailingRemoveAfterLink(t *testing.T, injected error, fn func()) {
+	prev := removeAfterLink
+	removeAfterLink = func(string) error { return injected }
+	defer func() { removeAfterLink = prev }()
+	fn()
+}
+
+// TestLinkOrRenameIfAbsentReportsLinkedEvenIfRemoveFails proves that a
+// successful link already gives fn its complete, final content, so a
+// failure to remove the now-harmless tmp afterwards must still be reported
+// as linked, not as the export having failed.
+func TestLinkOrRenameIfAbsentReportsLinkedEvenIfRemoveFails(t *testing.T) {
+	dir := t.TempDir()
+	fn := filepath.Join(dir, "traces")
+	tmp := filepath.Join(dir, "traces.1.partial")
+	require.NoError(t, os.WriteFile(tmp, []byte("the export"), 0o600))
+
+	injected := errors.New("remove failed")
+	var linked bool
+	var err error
+	withFailingRemoveAfterLink(t, injected, func() {
+		linked, err = linkOrRenameIfAbsent(tmp, fn)
+	})
+	require.True(t, linked)
+	require.ErrorIs(t, err, injected)
+
+	data, err := os.ReadFile(fn)
+	require.NoError(t, err)
+	require.Equal(t, []byte("the export"), data)
+	// tmp is still there: the injected failure means it was never removed.
+	data, err = os.ReadFile(tmp)
+	require.NoError(t, err)
+	require.Equal(t, []byte("the export"), data)
+}
+
+// TestExportTraceToFileSucceedsWhenRemovingPartialFails proves exportTraceToFile
+// itself treats that case as a complete export, not a failure: no error, the
+// exported content is correct and complete under fn, the leftover .partial
+// stays on disk, and a warning is logged instead of the export failing.
+func TestExportTraceToFileSucceedsWhenRemovingPartialFails(t *testing.T) {
+	store, _, hashes := newTracesStore(t)
+	dir := t.TempDir()
+	fn := filepath.Join(dir, "traces")
+
+	var warned bool
+	prevHandler := log.Root().GetHandler()
+	defer log.Root().SetHandler(prevHandler)
+	log.Root().SetHandler(log.FuncHandler(func(r *log.Record) error {
+		if r.Msg == "Export finished, but removing its temporary file failed" {
+			warned = true
+		}
+		return prevHandler.Log(r)
+	}))
+
+	withFailingRemoveAfterLink(t, errors.New("remove failed"), func() {
+		require.NoError(t, exportTraceToFile(fn, store, 1, 3))
+	})
+	require.True(t, warned, "the leftover .partial should be logged as a warning, not fail the export")
+	require.ElementsMatch(t, hashes, exportedTraces(t, fn))
+	require.Len(t, fileNames(t, dir), 2, "fn and the leftover .partial should both be on disk")
+}
+
+// TestExportTraceToFileAlwaysErrorsWhenNotLinked proves exportTraceToFile
+// never reports success when linkOrRenameIfAbsent reports !linked, even on
+// the otherwise-impossible case where it does so without an error: nothing in
+// the real implementation returns (false, nil) today, but exportTraceToFile
+// must not silently treat that combination as success if it ever did.
+func TestExportTraceToFileAlwaysErrorsWhenNotLinked(t *testing.T) {
+	store, _, _ := newTracesStore(t)
+	dir := t.TempDir()
+	fn := filepath.Join(dir, "traces")
+
+	prev := linkOrRenameForExport
+	linkOrRenameForExport = func(string, string) (bool, error) { return false, nil }
+	defer func() { linkOrRenameForExport = prev }()
+
+	err := exportTraceToFile(fn, store, 1, 3)
+	require.Error(t, err)
+	require.NoFileExists(t, fn)
+}
+
+// checkThenRenameIfAbsent is the old, non-atomic logic linkOrRenameIfAbsent
+// replaced: check fn is absent, then rename tmp to it. A real race between
+// two calls can let both pass the check before either renames, so the second
+// rename silently overwrites the first instead of failing.
+func checkThenRenameIfAbsent(tmp, fn string) (linked bool, err error) {
+	if err := checkNoFile(fn); err != nil {
+		return false, err
+	}
+	err = os.Rename(tmp, fn)
+	return err == nil, err
+}
+
+// TestCheckThenRenameIfAbsentRenames proves the old logic's ordinary,
+// non-concurrent behavior matches linkOrRenameIfAbsent's: it is only the
+// window between its check and its rename that the fix closes, not its
+// single-threaded correctness, which TestLinkOrRenameIfAbsentClosesTheRenameRace
+// relies on when it swaps the two implementations in.
+func TestCheckThenRenameIfAbsentRenames(t *testing.T) {
+	dir := t.TempDir()
+	fn := filepath.Join(dir, "traces")
+	tmp := filepath.Join(dir, "traces.1.partial")
+	require.NoError(t, os.WriteFile(tmp, []byte("the export"), 0o600))
+
+	linked, err := checkThenRenameIfAbsent(tmp, fn)
+	require.NoError(t, err)
+	require.True(t, linked)
+	data, err := os.ReadFile(fn)
+	require.NoError(t, err)
+	require.Equal(t, []byte("the export"), data)
+
+	linked, err = checkThenRenameIfAbsent(tmp, fn)
+	require.False(t, linked)
+	require.ErrorContains(t, err, "exists already")
+}
+
+// TestLinkOrRenameIfAbsentClosesTheRenameRace proves the actual check-and-act
+// race is closed: many pairs of genuinely concurrent calls race for the same
+// fn, and in every pair exactly one must succeed. Run with
+// linkOrRenameTestImpl set to checkThenRenameIfAbsent (the old logic), this
+// same test must fail — that is the mutation proof that the race is real.
+func TestLinkOrRenameIfAbsentClosesTheRenameRace(t *testing.T) {
+	const rounds = 200
+	for round := 0; round < rounds; round++ {
+		dir := t.TempDir()
+		fn := filepath.Join(dir, "traces")
+		tmpA := filepath.Join(dir, "a.partial")
+		tmpB := filepath.Join(dir, "b.partial")
+		require.NoError(t, os.WriteFile(tmpA, []byte("a"), 0o600))
+		require.NoError(t, os.WriteFile(tmpB, []byte("b"), 0o600))
+
+		start := make(chan struct{})
+		results := make(chan bool, 2)
+		race := func(tmp string) {
+			<-start
+			linked, _ := linkOrRenameTestImpl(tmp, fn)
+			results <- linked
+		}
+		go race(tmpA)
+		go race(tmpB)
+		close(start)
+
+		linkedCount := 0
+		for i := 0; i < 2; i++ {
+			if <-results {
+				linkedCount++
+			}
+		}
+		require.Equal(t, 1, linkedCount, "round %d: exactly one of the two concurrent calls must win", round)
+	}
+}
+
+// linkOrRenameTestImpl is linkOrRenameIfAbsent by default. The mutation proof
+// for the rename race overrides it to checkThenRenameIfAbsent and confirms
+// TestLinkOrRenameIfAbsentClosesTheRenameRace then fails.
+var linkOrRenameTestImpl = linkOrRenameIfAbsent
+
+// tracesFolder makes the databases of a stopped node with three saved traces.
+func tracesFolder(t *testing.T) (dir string, cfg integration.DBsConfig, hashes []common.Hash) {
+	dir = t.TempDir()
+	chaindata := filepath.Join(dir, "chaindata")
+	integration.MakeDBDirs(chaindata)
+	cfg = integration.DefaultDBsConfig(func(v uint64) uint64 { return v }, 64)
+	producers, _ := integration.SupportedDBs(chaindata, cfg.RuntimeCache)
+	producer, err := integration.MakeDirectMultiProducer(producers, cfg.Routing)
+	require.NoError(t, err)
+	storeCfg := gossip.LiteStoreConfig()
+	storeCfg.TraceTransactions = true
+	store := gossip.NewStore(producer, storeCfg)
+	hashes = saveTraces(t, store)
+	store.FlushBlockEpochState()
+	store.Close()
+	for _, producer := range producers {
+		require.NoError(t, clearDirtyFlags([]byte("stopped"), producer))
+	}
+	return dir, cfg, hashes
+}
+
+func TestTracesCommands(t *testing.T) {
+	dir, _, hashes := tracesFolder(t)
+	run := func(args ...string) (int, string) {
+		cli := &testcli{Datadir: dir}
+		cli.TestCmd = cmdtest.NewTestCmd(t, cli)
+		cli.Run("opera-test", append([]string{"--datadir", dir}, args...)...)
+		cli.WaitExit()
+		return cli.ExitStatus(), cli.StderrText()
+	}
+	ok := func(args ...string) {
+		code, out := run(args...)
+		require.Zero(t, code, out)
+	}
+	fails := func(text string, args ...string) {
+		code, out := run(args...)
+		require.NotZero(t, code, out)
+		require.Contains(t, out, text)
+	}
+	out := t.TempDir()
+	file := func(name string) string { return filepath.Join(out, name) }
+
+	ok("export", "txtraces", file("two.gz"), "1", "2")
+	require.Equal(t, hashes[:2], exportedTraces(t, file("two.gz")))
+	fails("exists already", "export", "txtraces", file("two.gz"), "2")
+	fails("after the last block", "export", "txtraces", file("two.gz"), "200", "100")
+	fails("after the latest block 3", "export", "txtraces", file("late"), "4")
+	require.Equal(t, hashes[:2], exportedTraces(t, file("two.gz")))
+
+	fails("are required", "delete", "txtraces")
+	fails("after the latest block 3", "delete", "txtraces", "4", "5")
+	ok("export", "txtraces", file("all"))
+	require.ElementsMatch(t, hashes, exportedTraces(t, file("all")))
+	ok("delete", "txtraces", "2", "2")
+	ok("export", "txtraces", file("rest"), "1")
+	require.ElementsMatch(t, []common.Hash{hashes[0], hashes[2]}, exportedTraces(t, file("rest")))
+	require.ElementsMatch(t, []string{"two.gz", "all", "rest"}, fileNames(t, out))
+}
+
+// closeFails returns databases that can't be closed without an error.
+type closeFails struct{ kvdb.IterableDBProducer }
+
+type closeFailsDB struct{ kvdb.Store }
+
+var errClose = errors.New("close failed")
+
+func (p closeFails) OpenDB(name string) (kvdb.Store, error) {
+	db, err := p.IterableDBProducer.OpenDB(name)
+	return closeFailsDB{db}, err
+}
+
+func (db closeFailsDB) Close() error { return errors.Join(db.Store.Close(), errClose) }
+
+func TestTracesCommandsReturnCloseErrors(t *testing.T) {
+	dir, dbsCfg, hashes := tracesFolder(t)
+	cfg := &config{DBs: dbsCfg, OperaStore: gossip.LiteStoreConfig()}
+	producers := func() map[multidb.TypeName]kvdb.IterableDBProducer {
+		res, _ := integration.SupportedDBs(filepath.Join(dir, "chaindata"), dbsCfg.RuntimeCache)
+		return res
+	}
+	remove := func(store *gossip.Store) error { return deleteTraces(store, 1, 1) }
+	failing := producers()
+	for typ, producer := range failing {
+		failing[typ] = closeFails{producer}
+	}
+	require.ErrorIs(t, withTracesFrom(failing, cfg, remove), errClose)
+
+	// every database was closed, so they can be opened again
+	require.NoError(t, withTracesFrom(producers(), cfg, func(store *gossip.Store) error {
+		trace, err := store.TxTraceStore().GetTx(hashes[0])
+		require.NoError(t, err)
+		require.Nil(t, trace)
+		require.Equal(t, 2, savedTraces(t, store))
+		return nil
+	}))
+	errRun := errors.New("run failed")
+	require.ErrorIs(t, withTracesFrom(producers(), cfg, func(*gossip.Store) error { return errRun }), errRun)
 }

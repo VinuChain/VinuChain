@@ -42,7 +42,12 @@ Events are fully verified by default, unless overridden by check=false flag.`,
 				},
 				Description: `
 The import command imports events from RLP-encoded files.
-Events are fully verified by default, unless overridden by --check=false flag.`,
+Events are fully verified by default, unless overridden by --check=false flag.
+Any error, such as a cut-off file, stops the import and reports how many events
+it had already imported. A file cut off exactly on an event boundary looks the
+same as a complete file and is not detected: compare the count this command
+reports against the count logged when the file was exported, or export as a
+.gz file, which fails loudly on a cut-off instead.`,
 			},
 			{
 				Action:    utils.MigrateFlags(importEvm),
@@ -68,7 +73,12 @@ The import command imports EVM storage (trie nodes, code, preimages) from files.
 				Description: `
     opera import txtraces
 
-The import command imports transaction traces and replaces the old ones with traces from a file.`,
+The import command imports transaction traces and replaces the old ones with traces from a file.
+Any error, such as a cut-off file, stops the import and reports how many traces
+it had already imported. A file cut off exactly on a trace boundary looks the
+same as a complete file and is not detected: compare the count this command
+reports against the count logged when the file was exported, or export as a
+.gz file, which fails loudly on a cut-off instead.`,
 			},
 		},
 	}
@@ -140,12 +150,21 @@ Requires a first argument of the DB directory to write to.
 					DataDirFlag,
 				},
 				Description: `
-    opera export txtraces
+    opera export txtraces traces.gz 100 200
 
-Requires a first argument of the file to write to.
-Optional second and third arguments control the first and
-last block to export transaction traces from. If the file ends with .gz, the output will
-be gzipped.
+Requires a first argument of the file to write to. The file must not exist yet.
+Optional second and third arguments control the first and last block to export
+transaction traces from. Both are included. With only the first one, the export
+ends at the latest block, as it does for a last block after it. If the file ends
+with .gz, the output will be gzipped.
+If the export is interrupted, it can leave a file that ends with .partial, which
+is then incomplete. A .partial file can also be left behind complete: either the
+export finished but couldn't be given its final name (the error names the
+.partial file in that case), or it already has its final name too, and the
+.partial copy is a harmless leftover from failing to remove it. In that second
+case the .partial file is a hard link: a second name for the exact same
+content as the final file, not a separate copy. Deleting it is always safe,
+but editing it changes the export too, since they are the same file.
 `,
 			},
 		},
@@ -160,16 +179,18 @@ be gzipped.
 			{
 				Name:      "txtraces",
 				Usage:     "Delete transaction traces",
-				ArgsUsage: "[<blockFrom> <blockTo>]",
+				ArgsUsage: "<blockFrom> <blockTo>",
 				Action:    utils.MigrateFlags(deleteTxTraces),
 				Flags: []cli.Flag{
 					DataDirFlag,
 				},
 				Description: `
-    opera delete txtraces
+    opera delete txtraces 100 200
 
-Optional first and second arguments control the first and
-last block to delete transaction traces from.
+Requires the first and the last block to delete transaction traces from. Both are
+included, and the range ends at the latest block.
+A node can only make them again if it still has the state of these blocks. Use
+'opera export txtraces' first to keep a copy.
 `,
 			},
 		},
