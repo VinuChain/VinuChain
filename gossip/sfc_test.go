@@ -50,6 +50,24 @@ import (
 	"github.com/Fantom-foundation/go-opera/utils"
 )
 
+// TestFirstEpochCommission checks that validators earn commission for the first epoch.
+// For that, the latest SFC itself must record the epoch at genesis.
+func TestFirstEpochCommission(t *testing.T) {
+	logger.SetTestMode(t)
+
+	env := newTestEnv(2, 3)
+	defer env.Close()
+
+	env.t = env.t.Add(nextEpoch)
+	require.NoError(t, env.EmitUntil(func() bool { return env.store.GetEpoch() == 3 }))
+
+	contract, err := sfc100.NewContract(sfc.ContractAddress, env)
+	require.NoError(t, err)
+	stash, err := contract.RewardsStash(env.ReadOnly(), env.Address(1), big.NewInt(1))
+	require.NoError(t, err)
+	require.NotZero(t, stash.Sign(), "validator 1 must get commission for the first epoch")
+}
+
 func TestSFC(t *testing.T) {
 	logger.SetTestMode(t)
 	logger.SetLevel("debug")
