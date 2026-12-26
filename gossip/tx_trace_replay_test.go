@@ -789,6 +789,80 @@ func testTraceReplayOfOldRelease(t *testing.T, elemont bool, wantReplays int) {
 	}
 }
 
+// v2.0.2-elemont also ran before the chain's rules recorded the Elemont
+// upgrade: the new stake reads, but still the flat base fee. Close to the
+// recorded upgrade, the replay must try that combination too, not only the
+// one release before it used.
+func TestTraceReplayOfElemontTransition(t *testing.T) {
+	env := newReplayEnv(t)
+	env.changeRules(func(rules *opera.Rules) {
+		rules.Upgrades.Elemont = false
+		rules.Blocks.MaxBlockGas = 8000000
+	})
+	block, _ := env.processEvents(t, time.Second,
+		types.Transactions{callTxWithGas(t, env.testEnv, env.looper, maxGasLimit)},
+		types.Transactions{callTx(t, env.testEnv, env.stakeReader), callTx(t, env.testEnv, env.stakeReader), dynamicFeeCallTx(t, env.testEnv, env.blockReader)})
+	require.Len(t, block.Transactions, 3)
+	number, rules := idx.Block(block.NumberU64()), env.store.GetRules()
+	readStakes := env.paybackCache.BlockStakeReads(rules) // v2.0.2-elemont's reads, the current ones
+
+	// process the block again as v2.0.2-elemont did: the current reads, flat fee
+	statedb, err := env.store.evm.StateDB(env.store.GetBlock(number - 1).Root)
+	require.NoError(t, err)
+	header := block.Header()
+	header.GasLimit, header.BaseFee = math.MaxUint64, rules.Economy.MinGasPrice
+	config := env.store.GetEvmChainConfig()
+	signer := gsignercache.Wrap(types.MakeSigner(config, header.Number))
+	receipts, gasUsed := make(types.Receipts, len(block.Transactions)), uint64(0)
+	for i, tx := range block.Transactions {
+		msg, err := evmcore.TxAsMessage(tx, signer, header.BaseFee)
+		require.NoError(t, err)
+		statedb.Prepare(tx.Hash(), i)
+		evm := vm.NewEVM(evmcore.NewEVMBlockContext(header, env.EthAPI.state, nil), evmcore.NewEVMTxContext(msg), statedb, config, opera.DefaultVMConfig)
+		readStakes(msg.From(), evm)
+		result, err := evmcore.ApplyMessage(evm, msg, new(evmcore.GasPool).AddGas(math.MaxUint64), big.NewInt(1000))
+		require.NoError(t, err)
+		require.NoError(t, result.Err)
+		statedb.Finalise(true)
+		gasUsed += result.UsedGas
+		receipts[i] = &types.Receipt{
+			Type: tx.Type(), Status: types.ReceiptStatusSuccessful, CumulativeGasUsed: gasUsed, GasUsed: result.UsedGas,
+			FeeRefund: result.FeeRefund, TxHash: tx.Hash(), BlockHash: block.Hash, BlockNumber: block.Number, TransactionIndex: uint(i),
+		}
+	}
+	require.NotEqual(t, receipts[0].GasUsed, receipts[1].GasUsed) // the current reads make only the first call read the stake
+
+	after := rules.Upgrades
+	after.Elemont = true // the chain's rules record this upgrade next
+	upgrade := opera.UpgradeHeight{Upgrades: after, Height: number}
+	setUpgrades(env.testEnv, opera.UpgradeHeight{Upgrades: rules.Upgrades}, upgrade)
+	requireNoTraces(t, env.testEnv, &replayBackend{
+		EthAPIBackend:  env.EthAPI,
+		changeReceipts: func(stored types.Receipts) { copy(stored, receipts) },
+	}, block, "state mismatch") // the state root is still that of the real release
+
+	stored := env.store.GetBlock(number)
+	stored.Root, stored.GasUsed = hash.Hash(statedb.IntermediateRoot(true)), gasUsed
+	env.store.SetBlock(number, stored)
+	env.store.evm.SetReceipts(number, receipts)
+	env.forgetBlock(block)
+
+	env.store.txtraceStore = newTraceStore()
+	backend, replays := countReplays(env.testEnv)
+	api := ethapi.NewPublicTxTraceAPI(backend)
+	_, err = api.Block(context.Background(), numberOf(block))
+	require.NoError(t, err)
+	require.Equal(t, 3, *replays) // the old combination, the new one, and v2.0.2-elemont's
+
+	// far from the recorded upgrade, there is only one replay, and it mismatches
+	upgrade.Height = number + upgradeDistance
+	setUpgrades(env.testEnv, opera.UpgradeHeight{Upgrades: rules.Upgrades}, upgrade)
+	env.store.txtraceStore, *replays = newTraceStore(), 0
+	_, err = api.Block(context.Background(), numberOf(block))
+	require.ErrorContains(t, err, "state mismatch")
+	require.Equal(t, 1, *replays)
+}
+
 // A replay whose results differ from the block returns an error, and no trace of
 // the block is saved.
 func TestTraceReplayChecksBlock(t *testing.T) {
