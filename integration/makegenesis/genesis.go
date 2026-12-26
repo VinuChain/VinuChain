@@ -30,6 +30,7 @@ import (
 	"github.com/Fantom-foundation/go-opera/inter/ibr"
 	"github.com/Fantom-foundation/go-opera/inter/ier"
 	"github.com/Fantom-foundation/go-opera/opera"
+	"github.com/Fantom-foundation/go-opera/opera/contracts/sfc"
 	"github.com/Fantom-foundation/go-opera/opera/genesis"
 	"github.com/Fantom-foundation/go-opera/opera/genesisstore"
 	"github.com/Fantom-foundation/go-opera/payback"
@@ -67,13 +68,6 @@ func DefaultBlockProc() BlockProc {
 		EventsModule:     eventmodule.New(),
 		EVMModule:        evmmodule.New(),
 	}
-}
-
-func (b *GenesisBuilder) GetStateDB() *state.StateDB {
-	if b.tmpStateDB == nil {
-		panic("GetStateDB called before NewGenesisBuilder initialized tmpStateDB")
-	}
-	return b.tmpStateDB
 }
 
 func (b *GenesisBuilder) AddBalance(acc common.Address, balance *big.Int) {
@@ -192,6 +186,13 @@ func (b *GenesisBuilder) ExecuteGenesisTxs(blockProc BlockProc, genesisTxs types
 	// Execute post-internal transactions
 	internalTxs := blockProc.PostTxTransactor.PopInternalTxs(blockCtx, bs, es, sealing, b.tmpStateDB)
 	evmProcessor.Execute(internalTxs)
+
+	// The genesis transactions need the V1 staking contract. A network that starts
+	// with SfcV2 on never reaches the epoch seal that installs V2, so install it
+	// here, before Finalize saves the state.
+	if es.Rules.Upgrades.SfcV2 {
+		b.tmpStateDB.SetCode(sfc.ContractAddress, sfc.GetLatestContractBin())
+	}
 
 	evmBlock, skippedTxs, receipts := evmProcessor.Finalize()
 	for i, r := range receipts {
