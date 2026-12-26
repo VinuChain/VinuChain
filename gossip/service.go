@@ -1,10 +1,11 @@
 package gossip
 
 import (
+	crand "crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/big"
-	"math/rand"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -196,6 +197,19 @@ func NewService(stack *node.Node, config Config, store *Store, blockProc BlockPr
 	return svc, nil
 }
 
+// cryptoRandIntn returns an int in [0, n) that peers can't predict. It picks the peers
+// to send transactions to, and the node name. Nothing in consensus uses it.
+func cryptoRandIntn(n int) int {
+	if n <= 0 {
+		return 0
+	}
+	var b [8]byte
+	if _, err := crand.Read(b[:]); err != nil {
+		log.Crit("crypto/rand unavailable", "err", err)
+	}
+	return int(binary.BigEndian.Uint64(b[:])>>1) % n
+}
+
 func stageHardcodedUpgrades(store *Store) bool {
 	net := store.GetRules()
 	hardcoded := opera.MainNetRulesForNetwork(net.NetworkID)
@@ -362,7 +376,7 @@ func newService(config Config, store *Store, blockProc BlockProc, engine lachesi
 	svc := &Service{
 		config:             config,
 		blockProcTasksDone: make(chan struct{}),
-		Name:               fmt.Sprintf("Node-%d", rand.Int()),
+		Name:               fmt.Sprintf("Node-%d", cryptoRandIntn(1<<31)),
 		store:              store,
 		engine:             engine,
 		blockProcModules:   blockProc,

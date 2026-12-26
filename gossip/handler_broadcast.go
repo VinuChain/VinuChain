@@ -2,7 +2,6 @@ package gossip
 
 import (
 	"math"
-	"math/rand"
 	"time"
 
 	"github.com/Fantom-foundation/lachesis-base/hash"
@@ -196,7 +195,7 @@ func (h *handler) txBroadcastLoop() {
 			if len(peers) == 0 {
 				continue
 			}
-			randPeer := peers[rand.Intn(len(peers))]
+			randPeer := peers[cryptoRandIntn(len(peers))]
 			h.syncTransactions(randPeer, h.txpool.SampleHashes(h.config.Protocol.MaxRandomTxHashesSend))
 		}
 	}
