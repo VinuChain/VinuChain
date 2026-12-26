@@ -116,14 +116,18 @@ func (b *EthAPIBackend) replayTxs(evmBlock *evmcore.EvmBlock, block *inter.Block
 	return res, nil
 }
 
-// replayConditions returns how the release that most likely processed the block
-// did it, and close to a recorded upgrade how another release did, if that
-// differs. So only few blocks can need a second replay.
+// replayConditions returns the distinct ways a release could have processed the
+// block: the one the current rules suggest, and, close to a recorded upgrade,
+// every other one a release near that upgrade could have used instead, because
+// the block doesn't say which release ran it. Away from an upgrade there is
+// only one, so only there can a block need more than one replay.
 //
 // v2.0.0-rc.1 used the minimum gas price as the base fee and other stake reads.
 // Releases with the Elemont upgrade have the current stake reads, and since
-// v2.0.3-elemont the base fee depends on the block before. Nodes ran them before
-// the upgrade became active.
+// v2.0.3-elemont the base fee depends on the block before; v2.0.2-elemont, the
+// first with the current stake reads, still used the minimum gas price. Nodes
+// ran a newer release's stake reads before the upgrade became active, and some
+// ran v2.0.2-elemont's combination on either side of the boundary.
 func (b *EthAPIBackend) replayConditions(evmBlock *evmcore.EvmBlock, rules opera.Rules) []ethapi.ReplayConditions {
 	conditions := func(baseFee *big.Int, reads func(opera.Rules) func(common.Address, *vm.EVM)) ethapi.ReplayConditions {
 		header := evmBlock.Header()
@@ -141,6 +145,7 @@ func (b *EthAPIBackend) replayConditions(evmBlock *evmcore.EvmBlock, rules opera
 	if rules.Upgrades.Elemont {
 		res := []ethapi.ReplayConditions{conditions(computed, b.svc.paybackCache.BlockStakeReads)}
 		if otherFee && b.closeToUpgrade(n, func(_, _ opera.Upgrades) bool { return true }) {
+			// v2.0.2-elemont: the new stake reads, still with the flat fee.
 			res = append(res, conditions(minFee, b.svc.paybackCache.BlockStakeReads))
 		}
 		return res
@@ -148,7 +153,13 @@ func (b *EthAPIBackend) replayConditions(evmBlock *evmcore.EvmBlock, rules opera
 	res := []ethapi.ReplayConditions{conditions(minFee, b.svc.paybackCache.OldBlockStakeReads)}
 	if (otherFee || rules.Upgrades.Podgorica) &&
 		b.closeToUpgrade(n, func(before, after opera.Upgrades) bool { return !before.Elemont && after.Elemont }) {
+		// a release with the current stake reads, already deployed before the
+		// chain's own rules record the upgrade.
 		res = append(res, conditions(computed, b.svc.paybackCache.BlockStakeReads))
+		// v2.0.2-elemont again, this time on the other side of the boundary: the
+		// chain's rules don't yet say Elemont, but the node already made the new
+		// stake reads and still used the flat fee.
+		res = append(res, conditions(minFee, b.svc.paybackCache.BlockStakeReads))
 	}
 	return res
 }
@@ -175,7 +186,10 @@ func (b *EthAPIBackend) processingBaseFee(evmBlock *evmcore.EvmBlock, rules oper
 	minFee := new(big.Int).Set(rules.Economy.MinGasPrice)
 	parent := b.state.GetHeader(evmBlock.ParentHash, evmBlock.NumberU64()-1)
 	if parent == nil || parent.BaseFee == nil {
-		return minFee // a replay mismatch will tell whether that was right
+		// this also makes otherFee false in replayConditions, so no second fee
+		// candidate is added even inside the window; a mismatch still tells
+		// whether minFee was the wrong guess, just without another one to try.
+		return minFee
 	}
 	header := parent.EthHeader()
 	header.GasLimit = rules.Blocks.MaxBlockGas

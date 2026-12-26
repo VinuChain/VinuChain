@@ -3,6 +3,7 @@ package ethapi
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
@@ -28,9 +29,9 @@ var errReplayMismatch = errors.New("state mismatch")
 type BlockReplay struct {
 	Txs      []ReplayTx
 	VMConfig vm.Config
-	// Conditions are the ways in which releases processed such a block, the most
-	// likely one first. Close to an upgrade there may be a second one, because the
-	// block doesn't tell which release processed it.
+	// Conditions are the distinct ways in which a release could have processed
+	// this block. Away from a recorded upgrade there is only one. Close to one,
+	// the block doesn't say which release ran it, so every one of them is tried.
 	Conditions []ReplayConditions
 }
 
@@ -54,12 +55,22 @@ type ReplayConditions struct {
 // whole block had the same results as when it was processed. It stops when ctx
 // ends: the RPC server gives each request one time limit (--rpc.timeout), and
 // cancels it if the client leaves.
+//
+// Close to an upgrade there is more than one way the block could have been
+// processed, and the block itself doesn't say which one. There, every one of
+// them is run, even after one already matches: a candidate can match the
+// receipts, the logs and the state root and still have run an inner call
+// differently, for example when a contract passes BASEFEE to another one that
+// doesn't log or return it. If more than one candidate matches and their traces
+// differ, the request is ambiguous and returns an error instead of one of them
+// at random. Everywhere else only one candidate exists, and this can't happen.
 func (s *PublicTxTraceAPI) replayBlock(ctx context.Context, block *evmcore.EvmBlock, receipts types.Receipts, trace []bool) ([]*[]txtrace.ActionTrace, error) {
 	replay, err := s.b.BlockReplay(block)
 	if err != nil {
 		return nil, fmt.Errorf("cannot replay block %v: %w", block.Number, err)
 	}
 	var mismatch error
+	var matched [][]*[]txtrace.ActionTrace
 	for _, conditions := range replay.Conditions {
 		r := blockReplayer{
 			api: s, block: block, replay: replay, context: conditions.Context, readStakes: conditions.NewStakeReads(),
@@ -67,7 +78,8 @@ func (s *PublicTxTraceAPI) replayBlock(ctx context.Context, block *evmcore.EvmBl
 		}
 		traces, err := r.run(ctx, receipts, trace)
 		if err == nil {
-			return traces, nil
+			matched = append(matched, traces)
+			continue
 		}
 		if errors.Is(err, context.DeadlineExceeded) {
 			return nil, fmt.Errorf("the replay of block %v exceeds the time limit for a request: %w", block.Number, err)
@@ -79,8 +91,30 @@ func (s *PublicTxTraceAPI) replayBlock(ctx context.Context, block *evmcore.EvmBl
 			mismatch = err
 		}
 	}
-	log.Error("Replay of a block has other results than the block", "block", block.Number, "err", mismatch)
-	return nil, mismatch
+	if len(matched) == 0 {
+		log.Error("Replay of a block has other results than the block", "block", block.Number, "err", mismatch)
+		return nil, mismatch
+	}
+	for _, other := range matched[1:] {
+		if !sameTraces(matched[0], other) {
+			err := fmt.Errorf("%w: block %v matches more than one way to run it, with different results", errReplayMismatch, block.Number)
+			log.Error("Replay of a block matches more than one candidate with different results", "block", block.Number)
+			return nil, err
+		}
+	}
+	return matched[0], nil
+}
+
+// sameTraces returns whether two replays of the same block returned the same
+// traces, comparing their full JSON the same way saved and replayed traces are
+// compared elsewhere.
+func sameTraces(a, b []*[]txtrace.ActionTrace) bool {
+	aj, aerr := json.Marshal(a)
+	bj, berr := json.Marshal(b)
+	if aerr != nil || berr != nil {
+		return false // can't prove they're the same
+	}
+	return bytes.Equal(aj, bj)
 }
 
 type blockReplayer struct {
@@ -226,8 +260,11 @@ func (r *blockReplayer) runTx(ctx context.Context, tx *types.Transaction, index 
 
 // matchLogs compares a replayed transaction's logs with its receipt's. A log
 // isn't part of the state root, so a value a contract only logs or returns,
-// such as BASEFEE under a flat fee, doesn't show up in the state-root check
-// at the end of the block: this is the only way to catch it.
+// such as BASEFEE under a flat fee, doesn't show up in the state-root check at
+// the end of the block. Close to an upgrade, replayBlock's own comparison of
+// every matching candidate's traces can also catch such a value, but only when
+// the candidates disagree and the contract passes it on to an inner call; a
+// value a contract logs is caught here even with only one candidate.
 func matchLogs(got []*types.Log, want []*types.Log) error {
 	if len(got) != len(want) {
 		return fmt.Errorf("%w: %d logs, the receipt has %d", errReplayMismatch, len(got), len(want))
