@@ -646,6 +646,29 @@ func checkThenRenameIfAbsent(tmp, fn string) (linked bool, err error) {
 	return err == nil, err
 }
 
+// TestCheckThenRenameIfAbsentRenames proves the old logic's ordinary,
+// non-concurrent behavior matches linkOrRenameIfAbsent's: it is only the
+// window between its check and its rename that the fix closes, not its
+// single-threaded correctness, which TestLinkOrRenameIfAbsentClosesTheRenameRace
+// relies on when it swaps the two implementations in.
+func TestCheckThenRenameIfAbsentRenames(t *testing.T) {
+	dir := t.TempDir()
+	fn := filepath.Join(dir, "traces")
+	tmp := filepath.Join(dir, "traces.1.partial")
+	require.NoError(t, os.WriteFile(tmp, []byte("the export"), 0o600))
+
+	linked, err := checkThenRenameIfAbsent(tmp, fn)
+	require.NoError(t, err)
+	require.True(t, linked)
+	data, err := os.ReadFile(fn)
+	require.NoError(t, err)
+	require.Equal(t, []byte("the export"), data)
+
+	linked, err = checkThenRenameIfAbsent(tmp, fn)
+	require.False(t, linked)
+	require.ErrorContains(t, err, "exists already")
+}
+
 // TestLinkOrRenameIfAbsentClosesTheRenameRace proves the actual check-and-act
 // race is closed: many pairs of genuinely concurrent calls race for the same
 // fn, and in every pair exactly one must succeed. Run with
