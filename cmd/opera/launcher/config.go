@@ -158,7 +158,7 @@ var (
 	}
 	TraceNodeFlag = cli.BoolFlag{
 		Name:  "tracenode",
-		Usage: "If present, this node records inner transaction traces",
+		Usage: "Record inner transaction traces",
 	}
 )
 
