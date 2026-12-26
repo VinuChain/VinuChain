@@ -3,7 +3,7 @@
 # Fail if total statement coverage drops below the regression floor.
 #
 # The floor is about one point below the coverage in CI when it was last raised
-# (37.5 to 37.6%, measured by `go tool cover` over `make coverage`). Raise COVERAGE_FLOOR
+# (42.0%, measured by `go tool cover` over `make coverage`). Raise COVERAGE_FLOOR
 # (or this default) deliberately as coverage climbs -- never lower it just to
 # make a red build pass.
 #
@@ -11,7 +11,7 @@
 set -euo pipefail
 
 PROF="${1:-cover.prof}"
-FLOOR="${COVERAGE_FLOOR:-36.5}"
+FLOOR="${COVERAGE_FLOOR:-41.0}"
 
 if [[ ! "$FLOOR" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
   echo "check-coverage: COVERAGE_FLOOR '$FLOOR' is not a number" >&2
