@@ -147,8 +147,11 @@ Optional second and third arguments control the first and last block to export
 transaction traces from. Both are included. With only the first one, the export
 ends at the latest block, as it does for a last block after it. If the file ends
 with .gz, the output will be gzipped.
-If the export is interrupted, it can leave a file that ends with .partial. Such a
-file is not complete.
+If the export is interrupted, it can leave a file that ends with .partial, which
+is then incomplete. A .partial file can also be left behind complete: either the
+export finished but couldn't be given its final name (the error names the
+.partial file in that case), or it already has its final name too, and the
+.partial copy is a harmless leftover from failing to remove it.
 `,
 			},
 		},

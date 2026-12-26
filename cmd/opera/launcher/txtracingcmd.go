@@ -1,6 +1,7 @@
 package launcher
 
 import (
+	"bufio"
 	"compress/gzip"
 	"errors"
 	"fmt"
@@ -51,21 +52,23 @@ func importTxTraces(ctx *cli.Context) error {
 	if len(ctx.Args()) < 1 {
 		utils.Fatalf("This command requires an argument.")
 	}
+	fn := ctx.Args().First()
+	return withTraces(ctx, func(gdb *gossip.Store) error { return importTraceFile(fn, gdb, maxImportStreamSize) })
+}
 
+// importTraceFile imports transaction traces from fn into gdb. recordLimit
+// bounds a single record, not the whole file: the rlp.Stream is reset before
+// every record, so an arbitrarily large file can still be imported as long as
+// no one record exceeds the limit. Peeking on the buffered reader, not
+// stream.Decode, tells apart "no more records" (a real io.EOF right before a
+// new record would start) from a record that happens to end exactly at a
+// stream boundary, which stream.Decode alone can't: with a single stream
+// sized to the whole file, running out of budget between two records also
+// reads back as io.EOF.
+func importTraceFile(fn string, gdb *gossip.Store, recordLimit uint64) error {
 	interrupt := make(chan os.Signal, 1)
 	signal.Notify(interrupt, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(interrupt)
-
-	cfg := makeAllConfigs(ctx)
-
-	rawDbs := makeDirectDBsProducer(cfg)
-	gdb, err := makeGossipStoreTrace(rawDbs, cfg)
-	if err != nil {
-		log.Crit("DB opening error", "datadir", cfg.Node.DataDir, "err", err)
-	}
-	defer gdb.Close()
-
-	fn := ctx.Args().First()
 
 	fh, err := os.Open(fn)
 	if err != nil {
@@ -73,10 +76,7 @@ func importTxTraces(ctx *cli.Context) error {
 	}
 	defer func() { _ = fh.Close() }()
 
-	var (
-		reader  io.Reader = fh
-		counter int
-	)
+	var reader io.Reader = fh
 	if strings.HasSuffix(fn, ".gz") {
 		if reader, err = gzip.NewReader(reader); err != nil {
 			return err
@@ -87,23 +87,28 @@ func importTxTraces(ctx *cli.Context) error {
 	log.Info("Importing transaction traces from file", "file", fn)
 	start, reported := time.Now(), time.Now()
 
-	stream := rlp.NewStream(reader, maxImportStreamSize)
+	counter := 0
+	buffered := bufio.NewReader(reader)
+	stream := rlp.NewStream(nil, 0)
 	for {
 		select {
 		case <-interrupt:
-			return fmt.Errorf("interrupted")
+			return fmt.Errorf("interrupted after importing %d trace(s)", counter)
 		default:
 		}
-		e := new(TracePayload)
-		err = stream.Decode(e)
-		if err == io.EOF {
-			break
+		if _, err := buffered.Peek(1); err != nil {
+			if err == io.EOF {
+				break
+			}
+			return fmt.Errorf("after importing %d trace(s): %w", counter, err)
 		}
-		if err != nil {
-			return err
+		stream.Reset(buffered, recordLimit)
+		e := new(TracePayload)
+		if err := stream.Decode(e); err != nil {
+			return fmt.Errorf("after importing %d trace(s): %w", counter, err)
 		}
 		if err := gdb.TxTraceStore().SetTxTrace(e.Key, e.Traces); err != nil {
-			return fmt.Errorf("failed to store trace for tx %s: %w", e.Key.Hex(), err)
+			return fmt.Errorf("failed to store trace for tx %s after importing %d trace(s): %w", e.Key.Hex(), counter, err)
 		}
 		counter++
 		if time.Since(reported) >= statsReportLimit {
@@ -216,12 +221,23 @@ func exportTraceToFile(fn string, gdb *gossip.Store, from, to idx.Block) (err er
 	if err := errors.Join(write(fh), fh.Sync(), fh.Close()); err != nil {
 		return errors.Join(fmt.Errorf("the export is not complete, so there is no file %s: %w", fn, err), os.Remove(fh.Name()))
 	}
-	if err := linkOrRenameIfAbsent(fh.Name(), fn); err != nil {
-		return fmt.Errorf("the export is in %s: %w", fh.Name(), err)
+	linked, err := linkOrRenameIfAbsent(fh.Name(), fn)
+	if !linked {
+		if err != nil {
+			return fmt.Errorf("the export is in %s: %w", fh.Name(), err)
+		}
+		return nil
 	}
-	if d, err := os.Open(dir); err == nil {
+	// fn already has the complete, final content under its own name here, even
+	// if err below is a failed removal of the now-harmless tmp file: the
+	// directory sync must still happen, and callers must not read this as the
+	// export having failed.
+	if d, derr := os.Open(dir); derr == nil {
 		_ = d.Sync() // the new name, which Windows can't sync
 		_ = d.Close()
+	}
+	if err != nil {
+		log.Warn("Export finished, but removing its temporary file failed", "file", fn, "tmp", fh.Name(), "err", err)
 	}
 	return nil
 }
@@ -236,26 +252,29 @@ func checkNoFile(fn string) error {
 }
 
 // linkOrRenameIfAbsent gives tmp the name fn, but only if fn still doesn't
-// exist, and never replaces an existing fn. It links tmp to fn and then
-// removes tmp, which is atomic: fn either does not exist yet, or already has
-// its finished content, never a half-written one, and a second call racing
-// to the same fn fails instead of silently overwriting the first. Where the
-// filesystem doesn't support hard links, it falls back to checking fn is
-// still absent and then renaming tmp to it; that leaves a short window,
-// between the check and the rename, where a second export to the same name
-// can still overwrite this one.
-func linkOrRenameIfAbsent(tmp, fn string) error {
-	err := os.Link(tmp, fn)
+// exist. Where the filesystem supports hard links, it never replaces an
+// existing fn: it links tmp to fn and then removes tmp, which is atomic — fn
+// either does not exist yet, or already has its finished content, never a
+// half-written one, and a second call racing to the same fn fails instead of
+// silently overwriting the first. Where hard links aren't supported, it falls
+// back to checking fn is still absent and then renaming tmp to it; that
+// leaves a short window, between the check and the rename, where a second
+// export to the same name can still overwrite this one. The returned linked
+// is true once fn has the complete content under its final name, even if the
+// error is a failure to remove the now-harmless tmp afterwards.
+func linkOrRenameIfAbsent(tmp, fn string) (linked bool, err error) {
+	err = os.Link(tmp, fn)
 	if err == nil {
-		return os.Remove(tmp)
+		return true, os.Remove(tmp)
 	}
 	if errors.Is(err, fs.ErrExist) {
-		return fmt.Errorf("%s exists already. Choose another name", fn)
+		return false, fmt.Errorf("%s exists already. Choose another name", fn)
 	}
 	if err := checkNoFile(fn); err != nil {
-		return err
+		return false, err
 	}
-	return os.Rename(tmp, fn)
+	err = os.Rename(tmp, fn)
+	return err == nil, err
 }
 
 func exportTraceGz(w io.Writer, gdb *gossip.Store, from, to idx.Block) error {
