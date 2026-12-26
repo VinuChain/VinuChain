@@ -178,7 +178,7 @@ var (
 		// SfcV2Patch7/8/9 activations (epochs 6016/6117/6118), so a replay
 		// re-stages them at the wrong seal and diverges. SupersededBy keeps
 		// it trusted for already-initialized datadirs while refusing fresh
-		// installs; use the 2026-07-11 genesis below for new installs.
+		// installs, which must start from a post-Patch10 snapshot.
 		{
 			Name:   "VinuChain testnet with history (2026-04-19)",
 			Header: vinuChainTestnetHeader,
@@ -194,9 +194,7 @@ var (
 		// Regenerated post-SfcV2Patch9 (v2.0.44-elemont) from the published
 		// testnet-chaindata-v2.0.44-elemont-20260708T163957Z-clean snapshot;
 		// covers the SfcV2Patch7 (epoch 6016 seal), SfcV2Patch8 (6117), and
-		// SfcV2Patch9 (6118) activations, so fresh installs under v2.0.44+
-		// rules stage nothing during replay and stay on the live chain's
-		// epoch-state hashes. Replaces the 2026-04-19 genesis, which forked
+		// SfcV2Patch9 (6118) activations. Replaces the 2026-04-19 genesis, which forked
 		// two community validators (17/18) crossing the Patch7 seal.
 		// Distributed at:
 		//   https://vinu-blockchain-genesis.s3.amazonaws.com/vitainu-genesis-testnet-20260711.g
@@ -240,8 +238,8 @@ var (
 	// activated flags at a local seal the live chain never performed — this
 	// is how testnet validators 17 and 18 forked on 2026-06-21 — and a
 	// datadir stopped below epoch 6118 would activate several at once at its
-	// next seal and fork the same way. Both must restore a snapshot or
-	// bootstrap from the current genesis.
+	// next seal and fork the same way. Both must restore a post-Patch10
+	// snapshot.
 	//
 	// NOTE (SfcV2Patch10 rollout window): a node stopped inside epoch 6118
 	// was resumable on the v2.0.44-46 binaries (only Patch9 remained). On

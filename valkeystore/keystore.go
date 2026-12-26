@@ -8,6 +8,8 @@ import (
 type RawKeystoreI interface {
 	Has(pubkey validatorpk.PubKey) bool
 	Add(pubkey validatorpk.PubKey, key []byte, auth string) error
+	// Get returns a non-nil private key on success. The caller owns the returned key
+	// and may clear it with Zero.
 	Get(pubkey validatorpk.PubKey, auth string) (*encryption.PrivateKey, error)
 }
 

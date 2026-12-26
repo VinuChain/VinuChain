@@ -32,15 +32,6 @@ import (
 	"gopkg.in/urfave/cli.v1"
 )
 
-type memsizeStub struct{}
-
-func (memsizeStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	_, _ = fmt.Fprintln(w, "memsize profiling unavailable (removed for Go 1.24 compatibility)")
-}
-func (memsizeStub) Add(name string, v interface{}) {}
-
-var Memsize memsizeStub
-
 var (
 	verbosityFlag = cli.IntFlag{
 		Name:  "verbosity",
@@ -266,7 +257,6 @@ func StartPProf(address string, withMetrics bool) {
 	if withMetrics {
 		exp.Exp(metrics.DefaultRegistry)
 	}
-	http.Handle("/memsize/", http.StripPrefix("/memsize", &Memsize))
 	log.Info("Starting pprof server", "addr", fmt.Sprintf("http://%s/debug/pprof", address))
 	go func() {
 		if err := http.ListenAndServe(address, nil); err != nil {
