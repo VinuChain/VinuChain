@@ -325,18 +325,25 @@ func TestOracle_SuggestTip(t *testing.T) {
 	gpo := NewOracle(Config{})
 	gpo.backend = backend
 
-	tip1 := gpo.SuggestTip(AsDefaultCertainty)
-	require.NotNil(t, tip1)
+	// No free gas power: 25 times the 1 GWei minimum price, less that minimum.
+	start := time.Now()
+	require.Equal(t, "24000000000", gpo.SuggestTip(AsDefaultCertainty).String())
 
-	tip2 := gpo.SuggestTip(AsDefaultCertainty)
-	require.NotNil(t, tip2)
-	require.Equal(t, tip1.String(), tip2.String())
+	// The tip is cached with the time of the call.
+	require.Equal(t, 1, gpo.tCache.Len())
+	key := gpo.tCache.Keys()[0]
+	entry, _ := gpo.tCache.Peek(key)
+	cached := entry.(tipCache)
+	require.WithinRange(t, cached.upd, start, time.Now())
 
-	// Advancing the block index alone does not invalidate the tip cache (tip cache is time-based,
-	// not block-based). Calling SuggestTip again must not panic regardless.
+	// Twice the maximum gas power is free now, so a newly calculated tip is 0.
+	// The cached one is returned until it is too old, even in a later block.
 	backend.block++
-	tip3 := gpo.SuggestTip(AsDefaultCertainty)
-	require.NotNil(t, tip3)
+	backend.totalGasPowerLeft = 2 * gpo.maxTotalGasPower().Uint64()
+	gpo.tCache.Add(key, tipCache{upd: time.Now().Add(time.Hour), tip: cached.tip})
+	require.Equal(t, "24000000000", gpo.SuggestTip(AsDefaultCertainty).String())
+	gpo.tCache.Add(key, tipCache{upd: time.Now().Add(-statUpdatePeriod), tip: cached.tip})
+	require.Equal(t, "0", gpo.SuggestTip(AsDefaultCertainty).String())
 
 	// With no backend the oracle must return zero without panicking.
 	gpo2 := NewOracle(Config{})
@@ -361,10 +368,8 @@ func TestSuggestTip_NilMinGasPrice(t *testing.T) {
 	gpo := NewOracle(Config{})
 	gpo.backend = backend
 
-	// Must not panic; result must be a non-negative tip.
-	result := gpo.SuggestTip(AsDefaultCertainty)
-	require.NotNil(t, result)
-	require.True(t, result.Sign() >= 0, "SuggestTip must return non-negative tip even with nil MinGasPrice")
+	// The pending minimum price is used, and a nil minimum counts as 0.
+	require.Equal(t, "25000000000", gpo.SuggestTip(AsDefaultCertainty).String())
 }
 
 // TestConstructiveGasPrice_ZeroMaxTotalGasPower verifies that constructiveGasPrice does not
@@ -386,10 +391,8 @@ func TestConstructiveGasPrice_ZeroMaxTotalGasPower(t *testing.T) {
 	gpo := NewOracle(Config{})
 	gpo.backend = backend
 
-	// Must not panic; result must be a non-negative price.
-	result := gpo.constructiveGasPrice(0, 0, big.NewInt(1000000000))
-	require.NotNil(t, result)
-	require.True(t, result.Sign() >= 0, "constructiveGasPrice must return non-negative price even when maxTotalGasPower is zero")
+	// The network counts as fully congested: 25 times the minimum price.
+	require.Equal(t, "25000000000", gpo.constructiveGasPrice(0, 0, big.NewInt(1000000000)).String())
 }
 
 func TestOracle_StartStop(t *testing.T) {

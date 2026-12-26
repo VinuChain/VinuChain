@@ -50,7 +50,8 @@ func BenchmarkBallotTxsProcessing(b *testing.B) {
 		txs := make([]*types.Transaction, 0, count-1)
 		flushTxs := func() {
 			if len(txs) != 0 {
-				_, _ = env.ApplyTxs(nextEpoch, txs...)
+				_, err := env.ApplyTxs(nextEpoch, txs...)
+				require.NoError(err)
 			}
 			txs = txs[:0]
 		}

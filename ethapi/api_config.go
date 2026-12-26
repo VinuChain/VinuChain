@@ -2,7 +2,7 @@ package ethapi
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"maps"
 	"math/big"
 	"slices"
@@ -34,18 +34,18 @@ type ethForkConfig struct {
 func (s *PublicBlockChainAPI) Config(ctx context.Context) (*ethConfigResponse, error) {
 	cfg := s.b.ChainConfig()
 	if cfg == nil {
-		return nil, fmt.Errorf("chain config unavailable")
+		return nil, errors.New("chain config unavailable")
 	}
 	head := s.b.CurrentBlock()
 	if head == nil {
-		return nil, fmt.Errorf("current block unavailable")
+		return nil, errors.New("current block unavailable")
 	}
 	genesis, err := s.b.HeaderByNumber(ctx, rpc.BlockNumber(0))
 	if err != nil {
 		return nil, err
 	}
 	if genesis == nil {
-		return nil, fmt.Errorf("genesis header unavailable")
+		return nil, errors.New("genesis header unavailable")
 	}
 
 	headNum := head.NumberU64()

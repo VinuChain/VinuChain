@@ -20,10 +20,13 @@ import (
 	"github.com/Fantom-foundation/go-opera/valkeystore/encryption"
 )
 
+// fakePassword protects the fake validator's keys (--fakenet).
+const fakePassword = "fakepassword"
+
 func addFakeValidatorKey(_ *cli.Context, key *ecdsa.PrivateKey, pubkey validatorpk.PubKey, valKeystore valkeystore.RawKeystoreI) {
 	// add fake validator key
 	if key != nil && !valKeystore.Has(pubkey) {
-		err := valKeystore.Add(pubkey, crypto.FromECDSA(key), "fakepassword")
+		err := valKeystore.Add(pubkey, crypto.FromECDSA(key), fakePassword)
 		if err != nil {
 			utils.Fatalf("Failed to add fake validator key: %v", err)
 		}
@@ -88,7 +91,7 @@ func makeValidatorPasswordList(ctx *cli.Context) []string {
 		return lines
 	}
 	if ctx.GlobalIsSet(FakeNetFlag.Name) {
-		return []string{"fakepassword"}
+		return []string{fakePassword}
 	}
 	return nil
 }
