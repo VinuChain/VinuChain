@@ -258,8 +258,6 @@ func (env *testEnv) forgetBlock(block *evmcore.EvmBlock) {
 	env.store.evm.SetCachedEvmBlock(idx.Block(block.NumberU64()), evmcore.NewEvmBlock(header, block.Transactions))
 }
 
-func isSfcTx(tx *types.Transaction) bool { return tx.To() != nil && *tx.To() == sfc.ContractAddress }
-
 // countReplays returns a backend that counts the replays of blocks.
 func countReplays(env *testEnv) (*replayBackend, *int) {
 	count := new(int)
@@ -295,11 +293,6 @@ func requireSameTracesAfter(t *testing.T, wantReplays int, env *testEnv, block *
 		result, err := json.Marshal(returned)
 		require.NoError(t, err)
 		require.JSONEq(t, string(result), string(got), "saved and returned traces")
-		if isSfcTx(tx) { // these have a shorter trace
-			require.Len(t, returned, 1)
-			require.Equal(t, "sfc tx", returned[0].Error)
-			return
-		}
 		require.JSONEq(t, string(want), string(got))
 	}
 	for _, source := range []string{"cached block", "stored block"} {
@@ -384,9 +377,14 @@ func TestTraceReplaysMatchBlockProcessing(t *testing.T) {
 		}},
 		{"SFC transactions", time.Second, func(t *testing.T, env *replayEnv) []*types.Transaction {
 			return []*types.Transaction{
-				delegateTx(t, env.testEnv), callTx(t, env.testEnv, env.reader), delegateTx(t, env.testEnv),
+				delegateTx(t, env.testEnv), callTx(t, env.testEnv, sfc.ContractAddress),
+				callTx(t, env.testEnv, env.reader), delegateTx(t, env.testEnv),
 			}
-		}, nil},
+		}, func(t *testing.T, block *evmcore.EvmBlock, receipts types.Receipts) {
+			for i, status := range []uint64{1, 0, 1, 1} {
+				require.Equal(t, status, receipts[i].Status)
+			}
+		}},
 		{"calls that read the total stake", time.Second, func(t *testing.T, env *replayEnv) []*types.Transaction {
 			return []*types.Transaction{callTx(t, env.testEnv, env.stakeReader), callTx(t, env.testEnv, env.stakeReader)}
 		}, func(t *testing.T, block *evmcore.EvmBlock, receipts types.Receipts) {
@@ -431,6 +429,25 @@ func TestTraceReplaysMatchBlockProcessing(t *testing.T) {
 			requireSameTraces(t, env.testEnv, block, processed)
 		})
 	}
+}
+
+// A replay returns the real traces of a transaction to the SFC contract, with its
+// inner calls.
+func TestTraceReplayOfSfcTransaction(t *testing.T) {
+	env := newReplayEnv(t)
+	tx := delegateTx(t, env.testEnv)
+	env.processBlock(t, time.Second, tx)
+	env.store.txtraceStore = newTraceStore()
+	traces, err := ethapi.NewPublicTxTraceAPI(env.EthAPI).Transaction(context.Background(), tx.Hash())
+	require.NoError(t, err)
+	require.Greater(t, len(*traces), 1)
+	call := (*traces)[0]
+	require.Empty(t, call.Error)
+	require.Equal(t, sfc.ContractAddress, *call.Action.To)
+	require.Equal(t, tx.Value(), call.Action.Value.ToInt())
+	require.Equal(t, tx.Data(), []byte(*call.Action.Input))
+	require.NotZero(t, call.Result.GasUsed)
+	require.Equal(t, sfc.ContractAddress, *(*traces)[1].Action.From)
 }
 
 // The base fee rises after a block that used much gas. Only the header from
