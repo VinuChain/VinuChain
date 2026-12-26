@@ -1,8 +1,7 @@
 package emitter
 
 import (
-	crand "crypto/rand"
-	"math/big"
+	"math/rand"
 
 	"github.com/Fantom-foundation/lachesis-base/hash"
 	"github.com/Fantom-foundation/lachesis-base/inter/idx"
@@ -49,11 +48,7 @@ func (em *Emitter) addLlrBlockVotes(e *inter.MutableEventPayload) {
 		records = append(records, *record)
 	}
 
-	minBatchSize := basiccheck.MaxBlockVotesPerEvent / 4
-	if minBatchSize < 1 {
-		minBatchSize = 1
-	}
-	waitUntilLongerBatch := !epochEnd && len(records) < basiccheck.MaxBlockVotesPerEvent && len(records) < minBatchSize
+	waitUntilLongerBatch := !epochEnd && len(records) < basiccheck.MaxBlockVotesPerEvent/4
 	if len(records) == 0 || waitUntilLongerBatch {
 		e.SetBlockVotes(emptyLlrBlockVotes)
 		return
@@ -108,9 +103,6 @@ func (em *Emitter) skipLlrEpochVote() bool {
 	if em.epoch > em.world.GetLowestEpochToDecide()+2 {
 		return false
 	}
-	val, err := crand.Int(crand.Reader, big.NewInt(30))
-	if err != nil {
-		return true
-	}
-	return val.Int64() != 0
+	// otherwise, poor validators have a small chance to vote
+	return rand.Intn(30) != 0
 }

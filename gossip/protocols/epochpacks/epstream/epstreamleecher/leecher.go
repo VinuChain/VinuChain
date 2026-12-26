@@ -1,8 +1,7 @@
 package epstreamleecher
 
 import (
-	crand "crypto/rand"
-	"math/big"
+	"math/rand"
 	"time"
 
 	"github.com/Fantom-foundation/lachesis-base/gossip/basestream/basestreamleecher"
@@ -76,10 +75,7 @@ func (d *Leecher) shouldTerminateSession() bool {
 		return true
 	}
 
-	tryFactor := d.session.try
-	if tryFactor > 100 {
-		tryFactor = 100
-	}
+	tryFactor := min(d.session.try, 100)
 	noProgress := time.Since(d.session.lastReceived) >= d.cfg.BaseProgressWatchdog*time.Duration(tryFactor+5)/5
 	stuck := time.Since(d.session.startTime) >= d.cfg.BaseSessionWatchdog*time.Duration(tryFactor+5)/5
 	return stuck || noProgress
@@ -132,11 +128,7 @@ func getSessionID(epoch idx.Epoch, try uint32) uint32 {
 }
 
 func (d *Leecher) startSession(candidates []string) {
-	randIdx, err := crand.Int(crand.Reader, big.NewInt(int64(len(candidates))))
-	if err != nil {
-		randIdx = big.NewInt(0)
-	}
-	peer := candidates[randIdx.Int64()]
+	peer := candidates[rand.Intn(len(candidates))]
 
 	start := d.callback.LowestEpochToFetch()
 	end := d.callback.MaxEpochToFetch()

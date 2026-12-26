@@ -33,56 +33,39 @@ func TestPeerRateLimiter_WindowReset(t *testing.T) {
 }
 
 func TestPeerEventQuota_AcquireRelease(t *testing.T) {
-	q := newPeerEventQuota()
+	q := newPeerQuota()
 
-	ok := q.Acquire("peer1", defaultMaxEventsPerPeer)
+	ok := q.Acquire("peer1", defaultMaxPendingPerPeer)
 	require.True(t, ok)
 
 	ok = q.Acquire("peer1", 1)
 	require.False(t, ok)
 
 	// Another peer has its own quota.
-	ok = q.Acquire("peer2", defaultMaxEventsPerPeer)
+	ok = q.Acquire("peer2", defaultMaxPendingPerPeer)
 	require.True(t, ok)
-
-	q.Release("peer1", defaultMaxEventsPerPeer)
-	ok = q.Acquire("peer1", 1)
-	require.True(t, ok)
-	q.Release("peer1", 1)
-	q.Release("peer2", defaultMaxEventsPerPeer)
-}
-
-func TestPeerStreamQuota_AcquireRelease(t *testing.T) {
-	q := newPeerStreamQuota()
-
-	ok := q.Acquire("peer1", defaultMaxStreamsPerPeer)
-	require.True(t, ok)
-
-	ok = q.Acquire("peer1", 1)
-	require.False(t, ok)
 
 	// A full release also deletes the peer's entry.
-	q.Release("peer1", defaultMaxStreamsPerPeer)
-	q.mu.Lock()
-	_, exists := q.pending["peer1"]
-	q.mu.Unlock()
-	require.False(t, exists)
+	q.Release("peer1", defaultMaxPendingPerPeer)
+	require.NotContains(t, q.pending, "peer1")
+	ok = q.Acquire("peer1", 1)
+	require.True(t, ok)
 }
 
 func TestPeerEventQuota_RemovePeer(t *testing.T) {
-	q := newPeerEventQuota()
+	q := newPeerQuota()
 	q.Acquire("peer1", 5)
 	q.RemovePeer("peer1")
 
-	ok := q.Acquire("peer1", defaultMaxEventsPerPeer)
+	ok := q.Acquire("peer1", defaultMaxPendingPerPeer)
 	require.True(t, ok)
-	q.Release("peer1", defaultMaxEventsPerPeer)
+	q.Release("peer1", defaultMaxPendingPerPeer)
 }
 
-func TestPeerStreamQuota_BlocksWhenFull(t *testing.T) {
-	q := newPeerStreamQuota()
+func TestPeerEventQuota_BlocksWhenFull(t *testing.T) {
+	q := newPeerQuota()
 	const peer = "peer1"
-	const n = defaultMaxStreamsPerPeer / 2
+	const n = defaultMaxPendingPerPeer / 2
 
 	ok := q.Acquire(peer, n)
 	require.True(t, ok)
@@ -96,9 +79,9 @@ func TestPeerStreamQuota_BlocksWhenFull(t *testing.T) {
 	q.Release(peer, n)
 	q.Release(peer, n)
 
-	ok = q.Acquire(peer, defaultMaxStreamsPerPeer)
+	ok = q.Acquire(peer, defaultMaxPendingPerPeer)
 	require.True(t, ok)
-	q.Release(peer, defaultMaxStreamsPerPeer)
+	q.Release(peer, defaultMaxPendingPerPeer)
 }
 
 // TestPeerEventQuota_FitsFullDagChunk verifies that the per-peer DAG event
@@ -109,7 +92,7 @@ func TestPeerStreamQuota_BlocksWhenFull(t *testing.T) {
 // chunk and spams "peer exceeded event processing quota" during normal
 // catch-up.
 func TestPeerEventQuota_FitsFullDagChunk(t *testing.T) {
-	q := newPeerEventQuota()
+	q := newPeerQuota()
 	const oneChunk = 500 // dagstreamleecher.DefaultConfig().Session.DefaultChunkItemsNum
 	const parallelChunks = 6
 	require.True(t, q.Acquire("peer1", oneChunk),
@@ -120,19 +103,8 @@ func TestPeerEventQuota_FitsFullDagChunk(t *testing.T) {
 	}
 }
 
-// TestPeerStreamQuota_FitsFullStreamChunk verifies the BV/BR/EP per-peer
-// stream quota accepts one full chunk (DefaultChunkItemsNum) without
-// rejection. Same reasoning as the DAG event variant — BV/BR/EP chunks
-// are sized identically by their leechers.
-func TestPeerStreamQuota_FitsFullStreamChunk(t *testing.T) {
-	q := newPeerStreamQuota()
-	const oneChunk = 500
-	require.True(t, q.Acquire("peer1", oneChunk),
-		"stream quota must accept a single full BV/BR/EP chunk")
-}
-
 func TestPeerEventQuota_ConcurrentSafety(t *testing.T) {
-	q := newPeerEventQuota()
+	q := newPeerQuota()
 	const goroutines = 50
 	const batchSize = 1
 

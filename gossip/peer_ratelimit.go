@@ -63,22 +63,12 @@ type peerEventQuota struct {
 // is not throttled while still bounding worst-case per-peer queue depth.
 // The global EventsSemaphoreLimit (≥2× this value, enforced by Config.Validate)
 // keeps a single peer below 50% of total capacity, preserving the DoS guard.
-const (
-	defaultMaxEventsPerPeer  = 6*500 + 250
-	defaultMaxStreamsPerPeer = 6*500 + 250
-)
+const defaultMaxPendingPerPeer = 6*500 + 250
 
-func newPeerEventQuota() *peerEventQuota {
+func newPeerQuota() *peerEventQuota {
 	return &peerEventQuota{
 		pending:    make(map[string]int),
-		maxPerPeer: defaultMaxEventsPerPeer,
-	}
-}
-
-func newPeerStreamQuota() *peerEventQuota {
-	return &peerEventQuota{
-		pending:    make(map[string]int),
-		maxPerPeer: defaultMaxStreamsPerPeer,
+		maxPerPeer: defaultMaxPendingPerPeer,
 	}
 }
 

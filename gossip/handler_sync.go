@@ -38,14 +38,9 @@ import (
 	"github.com/Fantom-foundation/go-opera/inter/ier"
 )
 
-// validatePeerProgress checks that a peer-reported progress message is
-// structurally valid. A peer being arbitrarily ahead of our local state is
-// expected during catch-up — a node that has been offline for a while must
-// be allowed to peer with the current chain tip in order to sync forward.
-// Downstream checks (see lightCheck below and the epochcheck package)
-// gate actual state changes on epoch equality, so a lying peer cannot
-// advance our state by claiming a high progress. Returns a non-nil error
-// only for structurally invalid progress.
+// validatePeerProgress rejects a progress message with no epoch. It does not limit how
+// far ahead a peer may be: a node that was offline must be able to sync from such peers,
+// and a false claim cannot change our state, because events are checked by epoch.
 func (h *handler) validatePeerProgress(progress PeerProgress) error {
 	if progress.Epoch == 0 {
 		return errResp(ErrDecode, "peer progress with zero epoch")
@@ -159,10 +154,7 @@ func (h *handler) makeDagProcessor(checkers *eventcheck.Checkers) *dagprocessor.
 			CheckParents:    bufferedCheck,
 			CheckParentless: parentlessChecker.Enqueue,
 			IsImportant: func(e dag.Event) bool {
-				if ie, ok := e.(inter.EventI); ok {
-					return ie.AnyMisbehaviourProofs()
-				}
-				return false
+				return e.(inter.EventI).AnyMisbehaviourProofs()
 			},
 		},
 		HighestLamport: h.store.GetHighestLamport,
@@ -267,11 +259,7 @@ func (h *handler) onlyInterestedEventsI(ids []interface{}) []interface{} {
 	epoch := h.store.GetEpoch()
 	interested := make([]interface{}, 0, len(ids))
 	for _, id := range ids {
-		eid, ok := id.(hash.Event)
-		if !ok {
-			continue
-		}
-		if h.isEventInterested(eid, epoch) {
+		if h.isEventInterested(id.(hash.Event), epoch) {
 			interested = append(interested, id)
 		}
 	}
@@ -279,13 +267,9 @@ func (h *handler) onlyInterestedEventsI(ids []interface{}) []interface{} {
 }
 
 func interfacesToEventIDs(ids []interface{}) hash.Events {
-	res := make(hash.Events, 0, len(ids))
-	for _, id := range ids {
-		eid, ok := id.(hash.Event)
-		if !ok {
-			continue
-		}
-		res = append(res, eid)
+	res := make(hash.Events, len(ids))
+	for i, id := range ids {
+		res[i] = id.(hash.Event)
 	}
 	return res
 }
@@ -299,13 +283,9 @@ func eventIDsToInterfaces(ids hash.Events) []interface{} {
 }
 
 func interfacesToTxids(ids []interface{}) []common.Hash {
-	res := make([]common.Hash, 0, len(ids))
-	for _, id := range ids {
-		txid, ok := id.(common.Hash)
-		if !ok {
-			continue
-		}
-		res = append(res, txid)
+	res := make([]common.Hash, len(ids))
+	for i, id := range ids {
+		res[i] = id.(common.Hash)
 	}
 	return res
 }
@@ -379,10 +359,8 @@ func (h *handler) handleEvents(p *peer, events dag.Events, ordered bool) {
 		if e.Lamport() <= maxLamport {
 			notTooHigh = append(notTooHigh, e)
 		}
-		if ei, ok := e.(inter.EventI); ok {
-			if now.Sub(ei.CreationTime().Time()) < 10*time.Minute {
-				h.syncStatus.MarkMaybeSynced()
-			}
+		if now.Sub(e.(inter.EventI).CreationTime().Time()) < 10*time.Minute {
+			h.syncStatus.MarkMaybeSynced()
 		}
 	}
 	if len(events) != len(notTooHigh) {

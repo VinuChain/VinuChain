@@ -1,11 +1,10 @@
 package gossip
 
 import (
-	crand "crypto/rand"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/big"
+	"math/rand"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -197,21 +196,6 @@ func NewService(stack *node.Node, config Config, store *Store, blockProc BlockPr
 	return svc, nil
 }
 
-// cryptoRandIntn returns a cryptographically random int in [0, n).
-// On crypto/rand failure it terminates via log.Crit (which calls os.Exit(1)).
-// This is intentional: crypto/rand failure indicates a broken OS entropy source,
-// which is unrecoverable and unsafe for consensus-critical randomness.
-func cryptoRandIntn(n int) int {
-	if n <= 0 {
-		return 0
-	}
-	var b [8]byte
-	if _, err := crand.Read(b[:]); err != nil {
-		log.Crit("crypto/rand unavailable", "err", err)
-	}
-	return int(binary.BigEndian.Uint64(b[:])>>1) % n
-}
-
 func stageHardcodedUpgrades(store *Store) bool {
 	net := store.GetRules()
 	hardcoded := opera.MainNetRulesForNetwork(net.NetworkID)
@@ -378,7 +362,7 @@ func newService(config Config, store *Store, blockProc BlockProc, engine lachesi
 	svc := &Service{
 		config:             config,
 		blockProcTasksDone: make(chan struct{}),
-		Name:               fmt.Sprintf("Node-%d", cryptoRandIntn(1<<31)),
+		Name:               fmt.Sprintf("Node-%d", rand.Int()),
 		store:              store,
 		engine:             engine,
 		blockProcModules:   blockProc,
