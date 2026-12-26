@@ -78,6 +78,13 @@ func (s *PublicTxTraceAPI) replayBlock(ctx context.Context, block *evmcore.EvmBl
 		}
 		traces, err := r.run(ctx, receipts, trace)
 		if err == nil {
+			// a candidate's own run can finish an instant before the context
+			// ends; check again here, before it's accepted, so a deadline that
+			// fires right then still stops the request instead of going on to
+			// compare candidates or save a trace past the time limit.
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, fmt.Errorf("the replay of block %v exceeds the time limit for a request: %w", block.Number, ctxErr)
+			}
 			matched = append(matched, traces)
 			continue
 		}
@@ -94,6 +101,11 @@ func (s *PublicTxTraceAPI) replayBlock(ctx context.Context, block *evmcore.EvmBl
 	if len(matched) == 0 {
 		log.Error("Replay of a block has other results than the block", "block", block.Number, "err", mismatch)
 		return nil, mismatch
+	}
+	if err := ctx.Err(); err != nil {
+		// the comparison below can be as expensive as a replay itself when a
+		// block has many candidates; don't run it past the request's own limit.
+		return nil, fmt.Errorf("the replay of block %v exceeds the time limit for a request: %w", block.Number, err)
 	}
 	for _, other := range matched[1:] {
 		if !sameTraces(matched[0], other) {
@@ -157,6 +169,11 @@ func (r *blockReplayer) run(ctx context.Context, receipts types.Receipts, trace 
 	}
 	if index != len(receipts) {
 		return nil, fmt.Errorf("%w: block %v has fewer transactions than receipts", errReplayMismatch, r.block.Number)
+	}
+	// computing the root over the whole state can itself take a while; a context
+	// that already ended shouldn't still pay for it.
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	root := r.state.IntermediateRoot(true)
 	if err := r.state.Error(); err != nil {
