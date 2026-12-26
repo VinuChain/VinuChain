@@ -276,12 +276,14 @@ func (r *blockReplayer) runTx(ctx context.Context, tx *types.Transaction, index 
 }
 
 // matchLogs compares a replayed transaction's logs with its receipt's. A log
-// isn't part of the state root, so a value a contract only logs or returns,
-// such as BASEFEE under a flat fee, doesn't show up in the state-root check at
-// the end of the block. Close to an upgrade, replayBlock's own comparison of
-// every matching candidate's traces can also catch such a value, but only when
-// the candidates disagree and the contract passes it on to an inner call; a
-// value a contract logs is caught here even with only one candidate.
+// isn't part of the state root, so a value a contract only logs, such as
+// BASEFEE under a flat fee, doesn't show up in the state-root check at the
+// end of the block either; matchLogs is what catches it instead, with only
+// one candidate needed. A value a contract only returns, and never logs, is
+// caught by neither: close to an upgrade, replayBlock's own comparison of
+// every matching candidate's traces can still catch it, but only for a
+// transaction this call asked for a trace of, and only if it reaches an
+// inner call the candidates disagree on.
 func matchLogs(got []*types.Log, want []*types.Log) error {
 	if len(got) != len(want) {
 		return fmt.Errorf("%w: %d logs, the receipt has %d", errReplayMismatch, len(got), len(want))

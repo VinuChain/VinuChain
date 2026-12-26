@@ -215,8 +215,8 @@ func (b *EthAPIBackend) processingBaseFee(evmBlock *evmcore.EvmBlock, rules oper
 	if parent.BaseFee == nil {
 		// a real pre-London parent, now that its rules are confirmed available.
 		// this also makes otherFee false in replayConditions, so no second fee
-		// candidate is added even inside the window; a mismatch still tells
-		// whether minFee was the wrong guess, just without another one to try.
+		// candidate is added even inside the window; a mismatch still fails the
+		// request, just without another candidate to try instead.
 		return minFee, nil
 	}
 	header := parent.EthHeader()
