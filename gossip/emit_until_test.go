@@ -10,13 +10,13 @@ import (
 
 // TestEmitUntilTimesOutIfBlockStaysBusy proves that EmitUntil's wait for the
 // busy flag has its own time limit: a stuck flag must not be able to spin
-// forever, hidden behind the package's own test timeout.
+// forever, hidden behind the package's own test timeout. It uses a bare
+// testEnv with no genesis, engine or emitters, so nothing else can touch the
+// busy flag and race with the forced value below.
 func TestEmitUntilTimesOutIfBlockStaysBusy(t *testing.T) {
-	env := newTestEnv(2, 0)
-	t.Cleanup(env.Close)
+	env := &testEnv{Service: &Service{}}
 
 	atomic.StoreUint32(&env.blockBusyFlag, 1)
-	defer atomic.StoreUint32(&env.blockBusyFlag, 0)
 
 	errCh := make(chan error, 1)
 	go func() {
