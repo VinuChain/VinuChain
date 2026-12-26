@@ -1,9 +1,41 @@
 package ethapi
 
 import (
+	"context"
 	"math"
 	"testing"
+
+	"github.com/Fantom-foundation/lachesis-base/inter/idx"
+	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/stretchr/testify/require"
+
+	"github.com/Fantom-foundation/go-opera/evmcore"
 )
+
+type feeHistoryBackend struct{ stubBackend }
+
+func (*feeHistoryBackend) ResolveRpcBlockNumberOrHash(_ context.Context, block rpc.BlockNumberOrHash) (idx.Block, error) {
+	return idx.Block(*block.BlockNumber), nil
+}
+
+func (*feeHistoryBackend) HeaderByNumber(_ context.Context, number rpc.BlockNumber) (*evmcore.EvmHeader, error) {
+	return &evmcore.EvmHeader{GasUsed: uint64(number), GasLimit: 4}, nil
+}
+
+func TestFeeHistoryIndependentRewards(t *testing.T) {
+	api := NewPublicEthereumAPI(&feeHistoryBackend{})
+	history, err := api.FeeHistory(t.Context(), 2, 3, []float64{50})
+	require.NoError(t, err)
+	require.Equal(t, []float64{0.5, 0.75}, history.GasUsedRatio)
+	require.Len(t, history.Reward, 2)
+	for _, row := range history.Reward {
+		require.Len(t, row, 1)
+		require.NotNil(t, row[0])
+	}
+
+	history.Reward[0][0] = nil
+	require.NotNil(t, history.Reward[1][0], "changing one block's reward must leave the next block intact")
+}
 
 func TestGasUsedRatio(t *testing.T) {
 	cases := []struct {
