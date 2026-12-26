@@ -503,8 +503,7 @@ func newService(config Config, store *Store, blockProc BlockProc, engine lachesi
 	svc.tflusher = svc.makePeriodicFlusher()
 
 	// create quota cache
-	paybackStore := NewPaybackStore(svc.store)
-	svc.paybackCache, err = payback.NewPaybackCache(paybackStore, svc.store.GetRules().Economy.QuotaCacheMaxAddresses)
+	svc.paybackCache, err = payback.NewPaybackCache(svc.store, svc.store.GetRules().Economy.QuotaCacheMaxAddresses)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create payback cache: %w", err)
 	}

@@ -21,7 +21,7 @@ func TestServiceWarmsPaybackCacheBeforeForwardSealing(t *testing.T) {
 	s := string(src)
 
 	// The live cache is built once, empty, at service construction time.
-	require.Contains(t, s, "svc.paybackCache, err = payback.NewPaybackCache(paybackStore,",
+	require.Contains(t, s, "svc.paybackCache, err = payback.NewPaybackCache(svc.store,",
 		"svc.paybackCache must be constructed via NewPaybackCache (empty) at service construction")
 
 	// Locate Start() body.
