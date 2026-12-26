@@ -19,8 +19,9 @@ func TestPatchDigests(t *testing.T) {
 	}
 }
 
-// TestLatestContractBinMatchesPatch10 pins the bytecode that a network gets when it
-// first turns on SfcV2.
-func TestLatestContractBinMatchesPatch10(t *testing.T) {
-	require.Equal(t, GetPatch10ContractBin(), GetLatestContractBin())
+// TestLatestContractBinIsPinned checks that the bytecode for networks that turn on
+// SfcV2, or start with it on, is the newest one in the table.
+func TestLatestContractBinIsPinned(t *testing.T) {
+	newest := patchDigests[len(patchDigests)-1]
+	require.NoError(t, checkDigest(GetLatestContractBin(), newest.sha256))
 }

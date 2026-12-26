@@ -7,13 +7,15 @@ import (
 	"github.com/ethereum/go-ethereum/log"
 )
 
-// patchDigests pins the exact bytecode that each SfcV2Patch upgrade installs, as the
-// SHA-256 of the decoded bytes. Add a row together with each new patch.
+// patchDigests pins the exact bytecode that the SfcV2Patch upgrades install, as the
+// SHA-256 of the decoded bytes. Patches 1 to 3 all install the bytecode in row 3.
+// Add a row together with each new patch.
 var patchDigests = []struct {
 	patch  int
 	code   func() []byte
 	sha256 string
 }{
+	{3, GetContractBin, "5b00d6538c5acf64913e1e15961067e11c2eab3309b8361371ede567b6ffcda8"},
 	{4, GetPatch4ContractBin, "32bffd90c8c1d4ca96fcb0e582558e5655b59757836c588ef13d02366cbfba68"},
 	{5, GetPatch5ContractBin, "8276a8f3854e4c5a0aa6e23f511ae9028d0074ecec2f4c1368713ab877e640e1"},
 	{6, GetPatch6ContractBin, "31bd08725b430ebb832af070927fd900c4371dbbb6aab483e22abed9add6462b"},
