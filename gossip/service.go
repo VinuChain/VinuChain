@@ -197,10 +197,8 @@ func NewService(stack *node.Node, config Config, store *Store, blockProc BlockPr
 	return svc, nil
 }
 
-// cryptoRandIntn returns a cryptographically random int in [0, n).
-// On crypto/rand failure it terminates via log.Crit (which calls os.Exit(1)).
-// This is intentional: crypto/rand failure indicates a broken OS entropy source,
-// which is unrecoverable and unsafe for consensus-critical randomness.
+// cryptoRandIntn returns an int in [0, n) that peers can't predict. It picks which peer
+// gets transaction hashes next, and the node name. Nothing in consensus uses it.
 func cryptoRandIntn(n int) int {
 	if n <= 0 {
 		return 0

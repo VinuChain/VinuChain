@@ -33,7 +33,7 @@ func TestEventsStreamResponse_UsesEventQuota(t *testing.T) {
 	p.SetProgress(PeerProgress{Epoch: env.store.GetEpoch() + 1})
 	require.NoError(t, h.peers.RegisterPeer(p, nil))
 	require.NoError(t, h.dagLeecher.RegisterPeer(p.id))
-	require.True(t, h.peerStreamQuota.Acquire(p.id, defaultMaxStreamsPerPeer))
+	require.True(t, h.peerStreamQuota.Acquire(p.id, defaultMaxPendingPerPeer))
 
 	// The handler drops stream events that are not part of a session. The leecher starts
 	// a session with the only peer.
@@ -57,5 +57,5 @@ func TestEventsStreamResponse_UsesEventQuota(t *testing.T) {
 
 	// The event processor is not running, so the event keeps its place in the quota.
 	require.Equal(t, 1, h.peerEventQuota.pending[p.id])
-	require.Equal(t, defaultMaxStreamsPerPeer, h.peerStreamQuota.pending[p.id])
+	require.Equal(t, defaultMaxPendingPerPeer, h.peerStreamQuota.pending[p.id])
 }

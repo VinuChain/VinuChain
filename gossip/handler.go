@@ -203,8 +203,8 @@ func newHandler(
 		txpool:                c.txpool,
 		msgSemaphore:          datasemaphore.New(c.config.Protocol.MsgsSemaphoreLimit, getSemaphoreWarningFn("P2P messages")),
 		peerRateLimit:         newPeerRateLimiter(),
-		peerEventQuota:        newPeerEventQuota(),
-		peerStreamQuota:       newPeerStreamQuota(),
+		peerEventQuota:        newPeerQuota(),
+		peerStreamQuota:       newPeerQuota(),
 		store:                 c.s,
 		process:               c.process,
 		checkers:              c.checkers,
@@ -477,11 +477,7 @@ func (h *handler) Start(maxPeers int) {
 	}
 
 	// start sync handlers
-	h.wg.Add(1)
-	go func() {
-		defer h.wg.Done()
-		h.txsyncLoop()
-	}()
+	h.wg.Go(h.txsyncLoop)
 	h.loopsWg.Add(2)
 	go h.snapsyncStateLoop()
 	go h.snapsyncStageLoop()

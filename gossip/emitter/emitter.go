@@ -181,9 +181,7 @@ func (em *Emitter) Stop() {
 		em.txsSub.Unsubscribe()
 		em.txsSub = nil
 	}
-	if em.busyRate != nil {
-		em.busyRate.Stop()
-	}
+	em.busyRate.Stop()
 	em.closePrevActionFiles()
 }
 
