@@ -40,6 +40,14 @@ type Delegation struct {
 	Rewards            *big.Int
 }
 
+func mustPack(method string, args ...interface{}) []byte {
+	data, err := sAbi.Pack(method, args...)
+	if err != nil {
+		log.Crit("Failed to ABI-pack "+method, "err", err)
+	}
+	return data
+}
+
 // Methods
 
 func SealEpochValidators(_validators []idx.ValidatorID) []byte {
@@ -47,11 +55,7 @@ func SealEpochValidators(_validators []idx.ValidatorID) []byte {
 	for i, v := range _validators {
 		validators[i] = utils.U64toBig(uint64(v))
 	}
-	data, err := sAbi.Pack("sealEpochValidators", validators)
-	if err != nil {
-		log.Crit("Failed to ABI-pack sealEpochValidators", "err", err)
-	}
-	return data
+	return mustPack("sealEpochValidators", validators)
 }
 
 type ValidatorEpochMetric struct {
@@ -76,35 +80,19 @@ func SealEpoch(metrics []ValidatorEpochMetric) []byte {
 		}
 	}
 
-	data, err := sAbi.Pack("sealEpoch", offlineTimes, offlineBlocks, uptimes, originatedTxFees)
-	if err != nil {
-		log.Crit("Failed to ABI-pack sealEpoch", "err", err)
-	}
-	return data
+	return mustPack("sealEpoch", offlineTimes, offlineBlocks, uptimes, originatedTxFees)
 }
 
 func SetGenesisValidator(v gpos.Validator) []byte {
-	data, err := sAbi.Pack("setGenesisValidator", v.Address, utils.U64toBig(uint64(v.ID)), v.PubKey.Bytes(), utils.U64toBig(v.Status),
+	return mustPack("setGenesisValidator", v.Address, utils.U64toBig(uint64(v.ID)), v.PubKey.Bytes(), utils.U64toBig(v.Status),
 		utils.U64toBig(uint64(v.CreationEpoch)), utils.U64toBig(uint64(v.CreationTime.Unix())), utils.U64toBig(uint64(v.DeactivatedEpoch)),
 		utils.U64toBig(uint64(v.DeactivatedTime.Unix())))
-	if err != nil {
-		log.Crit("Failed to ABI-pack setGenesisValidator", "err", err)
-	}
-	return data
 }
 
 func SetGenesisDelegation(d Delegation) []byte {
-	data, err := sAbi.Pack("setGenesisDelegation", d.Address, utils.U64toBig(uint64(d.ValidatorID)), d.Stake, d.LockedStake, utils.U64toBig(uint64(d.LockupFromEpoch)), utils.U64toBig(uint64(d.LockupEndTime)), utils.U64toBig(d.LockupDuration), d.EarlyUnlockPenalty, d.Rewards)
-	if err != nil {
-		log.Crit("Failed to ABI-pack setGenesisDelegation", "err", err)
-	}
-	return data
+	return mustPack("setGenesisDelegation", d.Address, utils.U64toBig(uint64(d.ValidatorID)), d.Stake, d.LockedStake, utils.U64toBig(uint64(d.LockupFromEpoch)), utils.U64toBig(uint64(d.LockupEndTime)), utils.U64toBig(d.LockupDuration), d.EarlyUnlockPenalty, d.Rewards)
 }
 
 func DeactivateValidator(validatorID idx.ValidatorID, status uint64) []byte {
-	data, err := sAbi.Pack("deactivateValidator", utils.U64toBig(uint64(validatorID)), utils.U64toBig(status))
-	if err != nil {
-		log.Crit("Failed to ABI-pack deactivateValidator", "err", err)
-	}
-	return data
+	return mustPack("deactivateValidator", utils.U64toBig(uint64(validatorID)), utils.U64toBig(status))
 }
