@@ -392,7 +392,7 @@ func TestVinuChainMainNetRulesUpgradeFlags(t *testing.T) {
 	// flags (mainnet's first SfcV2 activation installs GetLatestContractBin,
 	// which already contains every later bytecode fix — as of 2026-08-20 it
 	// returns the Cycle-165 lockup-preservation blob (48,757 bytes; its exact
-	// sha256 is code-enforced at startup via sfc.patch10ExpectedSHA256),
+	// sha256 is code-enforced at startup via sfc.EnforcePatchStartupCheck),
 	// superseding the Cycle-164 blob that testnet reached after nine patches;
 	// testnet gets the same bytes via SfcV2Patch10).
 	require.False(up.SfcV2Patch, "SfcV2Patch must stay false on mainnet")

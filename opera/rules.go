@@ -223,7 +223,7 @@ type Upgrades struct {
 	// its first SfcV2 activation.
 	//
 	// The bytecode comes from sfc.GetPatch4ContractBin(). The node refuses to
-	// start if it is invalid (see sfc.EnforcePatch4StartupCheck).
+	// start if it is invalid (see sfc.EnforcePatchStartupCheck).
 	SfcV2Patch4 bool
 	// ElemontPubkeyValidation rejects validators whose pubkey deviates from
 	// the canonical secp256k1 shape (1 type byte 0xc0 + 65 raw bytes) at
@@ -252,7 +252,7 @@ type Upgrades struct {
 	// on its first SfcV2 activation.
 	//
 	// The bytecode comes from sfc.GetPatch5ContractBin(). The node refuses to
-	// start if it is invalid (see sfc.EnforcePatch5StartupCheck).
+	// start if it is invalid (see sfc.EnforcePatchStartupCheck).
 	SfcV2Patch5 bool
 	// SfcV2Patch6 re-flashes the SFC V2 bytecode a sixth time to install the
 	// Cycle-162 bytecode sourced from VinuChain/vinuchain-lists. Cycle-162
@@ -338,10 +338,8 @@ type Upgrades struct {
 	// Cycle-162 reward-cursor bytecode — so mainnet's first SfcV2 activation
 	// ships the permanent fix without needing this re-flash flag.
 	//
-	// The patch7 bytecode is re-flashed via sfc.GetPatch7ContractBin(); a
-	// validation guard in sfc_patch7_bytecode.go log.Crits at binary startup if
-	// the asset is the sentinel placeholder, under-size, all-zero, or
-	// byte-identical to Patch5/Patch6.
+	// The bytecode comes from sfc.GetPatch7ContractBin(). The node refuses to
+	// start if it is invalid (see sfc.EnforcePatchStartupCheck).
 	SfcV2Patch7 bool
 	// SfcV2Patch8 re-flashes the SFC V2 bytecode an eighth time to install the
 	// Cycle-163 self-service-reactivation bytecode sourced from
@@ -369,10 +367,8 @@ type Upgrades struct {
 	// seal; its pair list is currently empty, so the activation is a no-op apart
 	// from the bytecode reflash.
 	//
-	// The patch8 bytecode is re-flashed via sfc.GetPatch8ContractBin(); a
-	// validation guard in sfc_patch8_bytecode.go log.Crits at binary startup if
-	// the asset is the sentinel placeholder, under-size, all-zero, or
-	// byte-identical to Patch6/Patch7.
+	// The bytecode comes from sfc.GetPatch8ContractBin(). The node refuses to
+	// start if it is invalid (see sfc.EnforcePatchStartupCheck).
 	SfcV2Patch8 bool
 	// SfcV2Patch9 re-flashes the SFC V2 bytecode a ninth time to install the
 	// Cycle-164 bytecode sourced from VinuChain/vinuchain-lists. The Solidity
@@ -395,10 +391,8 @@ type Upgrades struct {
 	// seal; its pair list is currently empty, so the activation is a no-op apart
 	// from the bytecode reflash.
 	//
-	// The patch9 bytecode is re-flashed via sfc.GetPatch9ContractBin(); a
-	// validation guard in sfc_patch9_bytecode.go log.Crits at binary startup if
-	// the asset is the sentinel placeholder, under-size, all-zero, or
-	// byte-identical to Patch7/Patch8.
+	// The bytecode comes from sfc.GetPatch9ContractBin(). The node refuses to
+	// start if it is invalid (see sfc.EnforcePatchStartupCheck).
 	SfcV2Patch9 bool
 	// SfcV2Patch10 re-flashes the SFC V2 bytecode a tenth time to install the
 	// Cycle-165 lockup-preservation bytecode sourced from
@@ -426,10 +420,8 @@ type Upgrades struct {
 	// reconstructed deterministically on-chain because the delete destroyed
 	// its inputs.
 	//
-	// The patch10 bytecode is re-flashed via sfc.GetPatch10ContractBin(); a
-	// validation guard in sfc_patch10_bytecode.go log.Crits at binary startup
-	// if the asset is the sentinel placeholder, under-size, all-zero, or
-	// byte-identical to Patch8/Patch9.
+	// The bytecode comes from sfc.GetPatch10ContractBin(). The node refuses to
+	// start if it is invalid (see sfc.EnforcePatchStartupCheck).
 	SfcV2Patch10 bool
 }
 
