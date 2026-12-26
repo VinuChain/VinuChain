@@ -24,6 +24,7 @@ import (
 	"path"
 	"time"
 
+	"github.com/Fantom-foundation/lachesis-base/hash"
 	"github.com/Fantom-foundation/lachesis-base/inter/idx"
 	"github.com/ethereum/go-ethereum/cmd/utils"
 	"github.com/ethereum/go-ethereum/common"
@@ -37,6 +38,7 @@ import (
 
 	"github.com/Fantom-foundation/go-opera/gossip/evmstore"
 	"github.com/Fantom-foundation/go-opera/gossip/evmstore/evmpruner"
+	"github.com/Fantom-foundation/go-opera/inter"
 )
 
 var (
@@ -91,9 +93,10 @@ the specified state is available, and the genesis state if you use
 
 The default pruning target is the HEAD state.
 
-If this is interrupted, run prune-state again before you start the node. The
-node can start without that, but "opera db heal" could then select an incomplete
-state, and prune-state doesn't run on databases that need "opera db heal".
+If this is interrupted, run prune-state again with the same options before you
+start the node. The node can start without that, but "opera db heal" could
+then select an incomplete state, and prune-state doesn't run on databases
+that need "opera db heal".
 
 WARNING: It's necessary to delete the trie clean cache after the pruning.
 If you set TrieCleanJournal in the config file, delete that path yourself after
@@ -204,6 +207,32 @@ eth_getTransaction will fail for the pruned block range.
 	}
 )
 
+// genesisKeepRoot decides the genesis root that pruning must not touch.
+// With keepGenesis set, it errors instead of silently pruning the genesis
+// state when that state can no longer be found.
+func genesisKeepRoot(keepGenesis bool, genesisBlock *inter.Block, hasStateDB func(hash.Hash) bool) (common.Hash, error) {
+	if !keepGenesis {
+		return common.Hash{}, nil
+	}
+	if genesisBlock == nil || !hasStateDB(genesisBlock.Root) {
+		return common.Hash{}, errors.New("the genesis state isn't available to keep; leave out --prune.genesis=false to continue")
+	}
+	root := common.Hash(genesisBlock.Root)
+	log.Info("Excluding genesis state from pruning", "root", root)
+	return root, nil
+}
+
+// removeTmpDirIfEmptyAndReal removes tmpDir, but only when it is a real,
+// empty directory. os.Remove on a symbolic link just unlinks the link, even
+// when its target still holds files, which would silently leave those files
+// behind without removing anything.
+func removeTmpDirIfEmptyAndReal(tmpDir string) {
+	if info, err := os.Lstat(tmpDir); err != nil || info.Mode()&os.ModeSymlink != 0 {
+		return
+	}
+	_ = os.Remove(tmpDir) // works only if it's empty
+}
+
 func pruneState(ctx *cli.Context) error {
 	cfg := makeAllConfigs(ctx)
 	rawDbs := makeDirectDBsProducer(cfg)
@@ -225,20 +254,16 @@ func pruneState(ctx *cli.Context) error {
 		if err := evmpruner.RemoveUnfinished(tmpDir); err != nil {
 			log.Warn("Failed to remove the temporary files of the prune", "err", err)
 		}
-		_ = os.Remove(tmpDir) // works only if it's empty
+		removeTmpDirIfEmptyAndReal(tmpDir)
 	}()
 
 	genesisBlock := gdb.GetBlock(*gdb.GetGenesisBlockIndex())
-	genesisRoot := common.Hash{}
-	if !ctx.BoolT(PruneGenesisCommand.Name) && genesisBlock != nil {
-		if gdb.EvmStore().HasStateDB(genesisBlock.Root) {
-			genesisRoot = common.Hash(genesisBlock.Root)
-			log.Info("Excluding genesis state from pruning", "root", genesisRoot)
-		}
+	genesisRoot, err := genesisKeepRoot(!ctx.BoolT(PruneGenesisCommand.Name), genesisBlock, gdb.EvmStore().HasStateDB)
+	if err != nil {
+		return err
 	}
 	root := common.Hash(gdb.GetBlockState().FinalizedStateRoot)
 	var bloom evmpruner.StateBloom
-	var err error
 	if ctx.Bool(PruneExactCommand.Name) {
 		log.Info("Initializing LevelDB storage of in-use-keys")
 		lset, closer, err := evmpruner.NewLevelDBSet(path.Join(tmpDir, evmpruner.ExactSetName))

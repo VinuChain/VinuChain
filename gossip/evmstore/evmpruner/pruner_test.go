@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/rawdb"
@@ -139,6 +140,34 @@ func TestPruneAfterInterruption(t *testing.T) {
 	require.NoError(t, prune(db))
 	require.Equal(t, keys, stateKeys(t, db, root), "the head state")
 	require.Zero(t, stale())
+}
+
+// failingIterDB's iterator ends right away and reports a fixed error.
+type failingIterDB struct {
+	ethdb.Database
+	err error
+}
+
+func (db *failingIterDB) NewIterator(prefix, start []byte) ethdb.Iterator {
+	return &failingIterator{err: db.err}
+}
+
+type failingIterator struct {
+	ethdb.Iterator
+	err error
+}
+
+func (it *failingIterator) Next() bool   { return false }
+func (it *failingIterator) Error() error { return it.err }
+func (it *failingIterator) Release()     {}
+
+// A read error during the deletes must not be reported as a successful prune.
+func TestPruneReportsIteratorError(t *testing.T) {
+	want := errors.New("the disk failed")
+	db := &failingIterDB{Database: rawdb.NewMemoryDatabase(), err: want}
+	bloom, err := NewProbabilisticSet(256)
+	require.NoError(t, err)
+	require.ErrorIs(t, prune(nil, common.Hash{}, db, bloom, nil, time.Now()), want)
 }
 
 // stateKeys returns the hashes of all trie nodes and codes of a state, and fails

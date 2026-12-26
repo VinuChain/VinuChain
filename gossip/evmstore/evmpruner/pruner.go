@@ -121,8 +121,9 @@ func NewProbabilisticSet(bloomSize uint64) (StateBloom, error) {
 }
 
 // RemoveUnfinished removes the files of a prune from the folder. After an
-// interruption, the next prune starts from the beginning. That is safe, because a prune only deletes what
-// the head state doesn't need, so it can build its set of keys again.
+// interruption, the next prune starts from the beginning. That is safe,
+// because a prune only deletes what the head state doesn't need, so it can
+// build its set of keys again.
 func RemoveUnfinished(dir string) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -228,6 +229,10 @@ func prune(snaptree *snapshot.Tree, root common.Hash, maindb ethdb.Database, sta
 		}
 		batch.Reset()
 	}
+	if err := iter.Error(); err != nil {
+		iter.Release()
+		return err
+	}
 	iter.Release()
 	log.Info("Pruned state data", "nodes", count, "size", size, "elapsed", common.PrettyDuration(time.Since(pstart)))
 
@@ -312,7 +317,7 @@ func (p *Pruner) Prune(root common.Hash) error {
 	if err := inUse.writeError(); err != nil {
 		return fmt.Errorf("failed to save the keys of the state to keep: %w", err)
 	}
-	log.Warn("Deleting old states. If this is interrupted, run prune-state again before you start the node")
+	log.Warn("Deleting old states. If this is interrupted, run prune-state again with the same options before you start the node")
 	return prune(p.snaptree, root, p.db, inUse, middleRoots, start)
 }
 
