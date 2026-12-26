@@ -708,7 +708,7 @@ func (bp *BlockProcessor) processBlock() {
 	// (via statedb.TxIndex) no longer matches the final BlockOffset. Correct
 	// the stored trace bytes only for transactions whose position shifted.
 	if len(skippedTxs) > 0 && bp.store.TxTraceStore() != nil {
-		// The indexes in skippedTxs are ascending, so exactly skippedTxs[0] txs kept theirs.
+		// skippedTxs is ascending, so only the txs before the first skipped one kept their index.
 		for _, tx := range evmBlock.Transactions[skippedTxs[0]:] {
 			txBytes, err := bp.store.TxTraceStore().GetTx(tx.Hash())
 			if err != nil {

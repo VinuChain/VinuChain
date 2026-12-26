@@ -49,9 +49,9 @@ func TestPaybackV2StagingFromHardcodedRules(t *testing.T) {
 		"patch staging log line must follow the existing pattern so log-greppers can find the repair event")
 }
 
-// TestPaybackV2ActivationRefreshesEvmProcessorRules pins that sealEpochIfNeeded calls
-// evmProcessor.SetRules after it changes QuotaCacheAddress. Without that call, the
-// remaining transactions in the activation block see the OLD address:
+// TestPaybackV2ActivationRefreshesEvmProcessorRules checks that the source still has the
+// evmProcessor.SetRules call that must follow a change of QuotaCacheAddress. Without it,
+// the remaining transactions in the activation block see the OLD address:
 //   - receipts encode FeeRefund against the OLD QuotaContract
 //   - stakeFor txs targeting the NEW V2 contract are NOT recorded in
 //     PaybackCache.StakesMap (txtype=TxTypeNone)
