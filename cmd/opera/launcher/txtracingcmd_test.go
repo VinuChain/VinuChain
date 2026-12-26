@@ -634,6 +634,70 @@ func TestLinkOrRenameIfAbsentGivesTheFileItsName(t *testing.T) {
 	require.True(t, os.IsNotExist(err))
 }
 
+// withFailingRemoveAfterLink makes removeAfterLink fail for the duration of
+// fn, without needing a real permissions or filesystem trick.
+func withFailingRemoveAfterLink(t *testing.T, injected error, fn func()) {
+	prev := removeAfterLink
+	removeAfterLink = func(string) error { return injected }
+	defer func() { removeAfterLink = prev }()
+	fn()
+}
+
+// TestLinkOrRenameIfAbsentReportsLinkedEvenIfRemoveFails proves BA8: a
+// successful link already gives fn its complete, final content, so a
+// failure to remove the now-harmless tmp afterwards must still be reported
+// as linked, not as the export having failed.
+func TestLinkOrRenameIfAbsentReportsLinkedEvenIfRemoveFails(t *testing.T) {
+	dir := t.TempDir()
+	fn := filepath.Join(dir, "traces")
+	tmp := filepath.Join(dir, "traces.1.partial")
+	require.NoError(t, os.WriteFile(tmp, []byte("the export"), 0o600))
+
+	injected := errors.New("remove failed")
+	var linked bool
+	var err error
+	withFailingRemoveAfterLink(t, injected, func() {
+		linked, err = linkOrRenameIfAbsent(tmp, fn)
+	})
+	require.True(t, linked)
+	require.ErrorIs(t, err, injected)
+
+	data, err := os.ReadFile(fn)
+	require.NoError(t, err)
+	require.Equal(t, []byte("the export"), data)
+	// tmp is still there: the injected failure means it was never removed.
+	data, err = os.ReadFile(tmp)
+	require.NoError(t, err)
+	require.Equal(t, []byte("the export"), data)
+}
+
+// TestExportTraceToFileSucceedsWhenRemovingPartialFails proves exportTraceToFile
+// itself treats that case as a complete export, not a failure: no error, the
+// exported content is correct and complete under fn, the leftover .partial
+// stays on disk, and a warning is logged instead of the export failing.
+func TestExportTraceToFileSucceedsWhenRemovingPartialFails(t *testing.T) {
+	store, _, hashes := newTracesStore(t)
+	dir := t.TempDir()
+	fn := filepath.Join(dir, "traces")
+
+	var warned bool
+	prevHandler := log.Root().GetHandler()
+	defer log.Root().SetHandler(prevHandler)
+	log.Root().SetHandler(log.FuncHandler(func(r *log.Record) error {
+		if r.Msg == "Export finished, but removing its temporary file failed" {
+			warned = true
+		}
+		return prevHandler.Log(r)
+	}))
+
+	withFailingRemoveAfterLink(t, errors.New("remove failed"), func() {
+		require.NoError(t, exportTraceToFile(fn, store, 1, 3))
+	})
+	require.True(t, warned, "the leftover .partial should be logged as a warning, not fail the export")
+	require.ElementsMatch(t, hashes, exportedTraces(t, fn))
+	require.Len(t, fileNames(t, dir), 2, "fn and the leftover .partial should both be on disk")
+}
+
 // checkThenRenameIfAbsent is the old, non-atomic logic linkOrRenameIfAbsent
 // replaced: check fn is absent, then rename tmp to it. A real race between
 // two calls can let both pass the check before either renames, so the second

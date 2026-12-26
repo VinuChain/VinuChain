@@ -265,7 +265,7 @@ func checkNoFile(fn string) error {
 func linkOrRenameIfAbsent(tmp, fn string) (linked bool, err error) {
 	err = os.Link(tmp, fn)
 	if err == nil {
-		return true, os.Remove(tmp)
+		return true, removeAfterLink(tmp)
 	}
 	if errors.Is(err, fs.ErrExist) {
 		return false, fmt.Errorf("%s exists already. Choose another name", fn)
@@ -276,6 +276,12 @@ func linkOrRenameIfAbsent(tmp, fn string) (linked bool, err error) {
 	err = os.Rename(tmp, fn)
 	return err == nil, err
 }
+
+// removeAfterLink removes the now-harmless tmp file after a successful link.
+// It's a variable, not a direct os.Remove call, only so a test can make it
+// fail without needing an actual permissions or filesystem trick: see
+// BA8's test in txtracingcmd_test.go.
+var removeAfterLink = os.Remove
 
 func exportTraceGz(w io.Writer, gdb *gossip.Store, from, to idx.Block) error {
 	writer := gzip.NewWriter(w)
