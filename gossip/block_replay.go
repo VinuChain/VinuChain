@@ -122,7 +122,7 @@ func (b *EthAPIBackend) replayTxs(evmBlock *evmcore.EvmBlock, block *inter.Block
 //
 // v2.0.0-rc.1 used the minimum gas price as the base fee and other stake reads.
 // Releases with the Elemont upgrade have the current stake reads, and since
-// v2.0.10-elemont the base fee depends on the block before. Nodes ran them before
+// v2.0.3-elemont the base fee depends on the block before. Nodes ran them before
 // the upgrade became active.
 func (b *EthAPIBackend) replayConditions(evmBlock *evmcore.EvmBlock, rules opera.Rules) []ethapi.ReplayConditions {
 	conditions := func(baseFee *big.Int, reads func(opera.Rules) func(common.Address, *vm.EVM)) ethapi.ReplayConditions {
@@ -175,7 +175,7 @@ func (b *EthAPIBackend) processingBaseFee(evmBlock *evmcore.EvmBlock, rules oper
 	minFee := new(big.Int).Set(rules.Economy.MinGasPrice)
 	parent := b.state.GetHeader(evmBlock.ParentHash, evmBlock.NumberU64()-1)
 	if parent == nil || parent.BaseFee == nil {
-		return minFee // the state root will tell whether that was right
+		return minFee // a replay mismatch will tell whether that was right
 	}
 	header := parent.EthHeader()
 	header.GasLimit = rules.Blocks.MaxBlockGas
