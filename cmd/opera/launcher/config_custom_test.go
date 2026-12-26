@@ -90,6 +90,33 @@ func TestGCModeHelpShowsRealDefault(t *testing.T) {
 	require.Equal(t, defaults, got)
 }
 
+// --tracenode=false must turn tracing off, and without the flag the config file decides.
+func TestTraceNodeFlag(t *testing.T) {
+	for _, tc := range []struct {
+		flag     string
+		inConfig bool
+		want     bool
+	}{
+		{flag: "", inConfig: false, want: false},
+		{flag: "", inConfig: true, want: true},
+		{flag: "true", inConfig: false, want: true},
+		{flag: "false", inConfig: false, want: false},
+		{flag: "false", inConfig: true, want: false},
+	} {
+		flags := flag.NewFlagSet("", flag.ContinueOnError)
+		TraceNodeFlag.Apply(flags)
+		if tc.flag != "" {
+			require.NoError(t, flags.Set(TraceNodeFlag.Name, tc.flag))
+		}
+
+		cfg := gossip.DefaultStoreConfig(cachescale.Identity)
+		cfg.TraceTransactions = tc.inConfig
+		got, err := gossipStoreConfigWithFlags(cli.NewContext(nil, flags, nil), cfg)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, got.TraceTransactions, "flag %q, config %v", tc.flag, tc.inConfig)
+	}
+}
+
 // dumpconfig must write a file that the node can read, and report a failed write.
 func TestDumpConfig(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "config.toml")

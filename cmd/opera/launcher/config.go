@@ -580,6 +580,9 @@ func gossipStoreConfigWithFlags(ctx *cli.Context, src gossip.StoreConfig) (gossi
 		cfg.EVM.Cache.TrieDirtyDisabled = ctx.GlobalString(utils.GCModeFlag.Name) == "archive"
 		cfg.EVM.Cache.GreedyGC = ctx.GlobalString(utils.GCModeFlag.Name) == "full"
 	}
+	if ctx.GlobalIsSet(TraceNodeFlag.Name) {
+		cfg.TraceTransactions = ctx.GlobalBool(TraceNodeFlag.Name)
+	}
 	return cfg, nil
 }
 
@@ -707,10 +710,6 @@ func mayMakeAllConfigs(ctx *cli.Context) (*config, error) {
 
 	if err := cfg.Opera.Validate(); err != nil {
 		return nil, err
-	}
-
-	if ctx.GlobalIsSet(TraceNodeFlag.Name) {
-		cfg.OperaStore.TraceTransactions = true
 	}
 
 	if err := validateConfig(&cfg); err != nil {
