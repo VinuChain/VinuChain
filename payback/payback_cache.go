@@ -9,11 +9,11 @@ import (
 	"sync"
 	"time"
 
+	sfcBinding "github.com/Fantom-foundation/go-opera/gossip/contract/sfc100"
 	"github.com/Fantom-foundation/go-opera/inter/iblockproc"
 	"github.com/Fantom-foundation/go-opera/opera"
 	sfcContract "github.com/Fantom-foundation/go-opera/opera/contracts/sfc"
 	"github.com/Fantom-foundation/go-opera/payback/contract/paybackProxy"
-	sfcBinding "github.com/Fantom-foundation/go-opera/payback/contract/sfc"
 	"github.com/Fantom-foundation/lachesis-base/inter/idx"
 	"github.com/ethereum/go-ethereum/log"
 

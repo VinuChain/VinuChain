@@ -23,6 +23,7 @@ import (
 	"github.com/Fantom-foundation/go-opera/gossip/blockproc/eventmodule"
 	"github.com/Fantom-foundation/go-opera/gossip/blockproc/evmmodule"
 	"github.com/Fantom-foundation/go-opera/gossip/blockproc/sealmodule"
+	"github.com/Fantom-foundation/go-opera/gossip/contract/sfc100"
 	"github.com/Fantom-foundation/go-opera/gossip/evmstore"
 	"github.com/Fantom-foundation/go-opera/inter"
 	"github.com/Fantom-foundation/go-opera/inter/iblockproc"
@@ -32,7 +33,6 @@ import (
 	"github.com/Fantom-foundation/go-opera/opera/genesis"
 	"github.com/Fantom-foundation/go-opera/opera/genesisstore"
 	"github.com/Fantom-foundation/go-opera/payback"
-	"github.com/Fantom-foundation/go-opera/payback/contract/sfc"
 	"github.com/Fantom-foundation/go-opera/utils/iodb"
 )
 
@@ -151,7 +151,7 @@ func (b *GenesisBuilder) ExecuteGenesisTxs(blockProc BlockProc, genesisTxs types
 		StakesMap:      make(map[idx.Epoch]*payback.EpochStakes),
 	}
 
-	sfcABI, err := abi.JSON(strings.NewReader(sfc.ContractABI))
+	sfcABI, err := abi.JSON(strings.NewReader(sfc100.ContractABI))
 	if err != nil {
 		panic(err)
 	}
