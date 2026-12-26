@@ -57,14 +57,7 @@ func importTxTraces(ctx *cli.Context) error {
 }
 
 // importTraceFile imports transaction traces from fn into gdb. recordLimit
-// bounds a single record, not the whole file: the rlp.Stream is reset before
-// every record, so an arbitrarily large file can still be imported as long as
-// no one record exceeds the limit. Peeking on the buffered reader, not
-// stream.Decode, tells apart "no more records" (a real io.EOF right before a
-// new record would start) from a record that happens to end exactly at a
-// stream boundary, which stream.Decode alone can't: with a single stream
-// sized to the whole file, running out of budget between two records also
-// reads back as io.EOF.
+// bounds a single record, not the whole file: see nextRLPRecord in import.go.
 func importTraceFile(fn string, gdb *gossip.Store, recordLimit uint64) error {
 	interrupt := make(chan os.Signal, 1)
 	signal.Notify(interrupt, syscall.SIGINT, syscall.SIGTERM)
@@ -96,16 +89,13 @@ func importTraceFile(fn string, gdb *gossip.Store, recordLimit uint64) error {
 			return fmt.Errorf("interrupted after importing %d trace(s)", counter)
 		default:
 		}
-		if _, err := buffered.Peek(1); err != nil {
-			if err == io.EOF {
-				break
-			}
+		e := new(TracePayload)
+		ok, err := nextRLPRecord(buffered, stream, recordLimit, e)
+		if err != nil {
 			return fmt.Errorf("after importing %d trace(s): %w", counter, err)
 		}
-		stream.Reset(buffered, recordLimit)
-		e := new(TracePayload)
-		if err := stream.Decode(e); err != nil {
-			return fmt.Errorf("after importing %d trace(s): %w", counter, err)
+		if !ok {
+			break
 		}
 		if err := gdb.TxTraceStore().SetTxTrace(e.Key, e.Traces); err != nil {
 			return fmt.Errorf("failed to store trace for tx %s after importing %d trace(s): %w", e.Key.Hex(), counter, err)
@@ -186,9 +176,11 @@ func limitRange(gdb *gossip.Store, from, to idx.Block) (idx.Block, error) {
 	return min(to, latest), nil
 }
 
-// exportTraceToFile returns an error if the file doesn't have all the traces. It
-// never changes an existing file, and gives the file its name only when it is
-// complete.
+// exportTraceToFile returns an error if the file doesn't have all the traces.
+// It never changes an existing file — except, on a filesystem without hard
+// links, during the short window between checking a name is free and
+// renaming into it, where a second export can still win that race — and
+// gives the file its name only when it is complete.
 func exportTraceToFile(fn string, gdb *gossip.Store, from, to idx.Block) (err error) {
 	to, err = limitRange(gdb, from, to)
 	if err != nil {
@@ -221,12 +213,12 @@ func exportTraceToFile(fn string, gdb *gossip.Store, from, to idx.Block) (err er
 	if err := errors.Join(write(fh), fh.Sync(), fh.Close()); err != nil {
 		return errors.Join(fmt.Errorf("the export is not complete, so there is no file %s: %w", fn, err), os.Remove(fh.Name()))
 	}
-	linked, err := linkOrRenameIfAbsent(fh.Name(), fn)
+	linked, err := linkOrRenameForExport(fh.Name(), fn)
 	if !linked {
-		if err != nil {
-			return fmt.Errorf("the export is in %s: %w", fh.Name(), err)
+		if err == nil {
+			err = errors.New("linkOrRenameIfAbsent reported failure without an error")
 		}
-		return nil
+		return fmt.Errorf("the export is in %s: %w", fh.Name(), err)
 	}
 	// fn already has the complete, final content under its own name here, even
 	// if err below is a failed removal of the now-harmless tmp file: the
@@ -280,8 +272,14 @@ func linkOrRenameIfAbsent(tmp, fn string) (linked bool, err error) {
 // removeAfterLink removes the now-harmless tmp file after a successful link.
 // It's a variable, not a direct os.Remove call, only so a test can make it
 // fail without needing an actual permissions or filesystem trick: see
-// BA8's test in txtracingcmd_test.go.
+// TestExportTraceToFileSucceedsWhenRemovingPartialFails in txtracingcmd_test.go.
 var removeAfterLink = os.Remove
+
+// linkOrRenameForExport is a variable, not a direct call to
+// linkOrRenameIfAbsent, only so a test can make it report failure without an
+// error, exercising exportTraceToFile's defensive fallback for that case: see
+// TestExportTraceToFileAlwaysErrorsWhenNotLinked in txtracingcmd_test.go.
+var linkOrRenameForExport = linkOrRenameIfAbsent
 
 func exportTraceGz(w io.Writer, gdb *gossip.Store, from, to idx.Block) error {
 	writer := gzip.NewWriter(w)
