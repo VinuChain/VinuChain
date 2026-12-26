@@ -61,8 +61,8 @@ type peerEventQuota struct {
 // so the active sync session peer — which legitimately delivers up to
 // ParallelChunksDownload chunks of DefaultChunkItemsNum events at a time —
 // is not throttled while still bounding worst-case per-peer queue depth.
-// The global EventsSemaphoreLimit (≥2× this value, enforced by Config.Validate)
-// keeps a single peer below 50% of total capacity, preserving the DoS guard.
+// With the default EventsBufferLimit, Config.Validate keeps the global
+// EventsSemaphoreLimit at 2× this value or more, so one peer holds at most half of it.
 const defaultMaxPendingPerPeer = 6*500 + 250
 
 func newPeerQuota() *peerEventQuota {

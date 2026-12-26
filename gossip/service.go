@@ -197,8 +197,8 @@ func NewService(stack *node.Node, config Config, store *Store, blockProc BlockPr
 	return svc, nil
 }
 
-// cryptoRandIntn returns an int in [0, n) that peers can't predict. It picks the peers
-// to send transactions to, and the node name. Nothing in consensus uses it.
+// cryptoRandIntn returns an int in [0, n) that peers can't predict. It picks which peer
+// gets transaction hashes next, and the node name. Nothing in consensus uses it.
 func cryptoRandIntn(n int) int {
 	if n <= 0 {
 		return 0
