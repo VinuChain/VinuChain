@@ -133,6 +133,7 @@ func newReplayEnv(t *testing.T) *replayEnv {
 	logger.SetTestMode(t)
 	env := &replayEnv{testEnv: newTestEnv(2, 1)}
 	t.Cleanup(env.Close)
+	firstEpoch := env.store.GetEpoch()
 
 	// deployed first, so caller's own code below can call it by address
 	var ignorer common.Address
@@ -168,7 +169,9 @@ func newReplayEnv(t *testing.T) *replayEnv {
 	// read the payback stakes from the first contract, so that fees are refunded
 	env.changeRules(func(rules *opera.Rules) { rules.Economy.QuotaCacheAddress = payback })
 	// and record an epoch before the first one, which lasted 1000 seconds
-	bs, es := env.store.GetHistoryBlockEpochState(env.store.GetEpoch())
+	// relative to the first epoch: the setup above can seal an epoch, and
+	// overwriting a real epoch's history makes later block votes invalid
+	bs, es := env.store.GetHistoryBlockEpochState(firstEpoch)
 	require.NotNil(t, es)
 	es.Epoch--
 	es.EpochStart = es.PrevEpochStart + inter.Timestamp(1000*time.Second)
