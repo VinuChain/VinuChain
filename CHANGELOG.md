@@ -299,6 +299,11 @@
 ### v1.0.0-elemont — 2026-04-07
 
 - Initial elemont release.
+- The effective default for `--gcmode` changed from `archive` to `light`.
+  With the default configuration, a node no longer keeps every old state. Pass
+  `--gcmode archive` if you need old states, for example for tracing or for
+  balances at old blocks. It keeps the state of every block processed after you
+  turn it on, but cannot bring back states that were already dropped.
 
 ---
 
