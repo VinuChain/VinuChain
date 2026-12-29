@@ -303,6 +303,9 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 			}
 		}()
 
+		var stopOnce sync.Once
+		stopAll := func() { stopOnce.Do(func() { close(stopProducer) }) }
+
 		workerErrCh := make(chan error, workerCount)
 		var wg sync.WaitGroup
 		for w := 0; w < workerCount; w++ {
@@ -311,11 +314,13 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 			go func() {
 				defer wg.Done()
 				filterWorker(wId, s, ctx, blocks, results, fromAddresses, toAddresses, workerErrCh)
+				// The request fails if any worker failed, so don't replay the rest.
+				// Errors are only read after all workers are done.
+				if len(workerErrCh) > 0 {
+					stopAll()
+				}
 			}()
 		}
-
-		var stopOnce sync.Once
-		stopAll := func() { stopOnce.Do(func() { close(stopProducer) }) }
 
 		var wgResult sync.WaitGroup
 		wgResult.Add(1)
@@ -341,6 +346,11 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 			if mainErr == nil {
 				mainErr = err
 			}
+		}
+		// The time can run out inside the last block, which leaves error traces
+		// in the answer.
+		if mainErr == nil {
+			mainErr = ctx.Err()
 		}
 
 		sort.SliceStable(callTrace.Actions, func(i, j int) bool {
@@ -435,6 +445,13 @@ func filterWorker(id int,
 
 	for i := range blocks {
 		current = i
+		if err := ctx.Err(); err != nil {
+			select {
+			case errCh <- err:
+			default:
+			}
+			return
+		}
 		block, err := s.b.BlockByNumber(ctx, i)
 		if err != nil {
 			select {
