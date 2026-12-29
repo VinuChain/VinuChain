@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math/big"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -50,7 +51,7 @@ func TestFilterWorker_PropagatesBlockError(t *testing.T) {
 	results := make(chan txtrace.ActionTrace, 1)
 	errCh := make(chan error, 1)
 
-	filterWorker(0, api, context.Background(), blocks, results, nil, nil, errCh)
+	filterWorker(0, api, context.Background(), nil, blocks, results, nil, nil, errCh)
 	close(results)
 
 	select {
@@ -88,15 +89,24 @@ func TestFilterWorkerCrash(t *testing.T) {
 	blocks <- 42
 	close(blocks)
 	errCh := make(chan error, 1)
-	filterWorker(3, &PublicTxTraceAPI{b: crashingBackend{}}, context.Background(), blocks, nil, nil, nil, errCh)
+	filterWorker(3, &PublicTxTraceAPI{b: crashingBackend{}}, context.Background(), nil, blocks, nil, nil, nil, errCh)
 
 	require.Len(t, errCh, 1)
 	require.EqualError(t, <-errCh, "trace_filter worker crashed")
-	require.Len(t, records, 1)
-	require.Equal(t, log.LvlError, records[0].Lvl)
-	require.Contains(t, records[0].Msg, "damaged entry")
-	require.Contains(t, records[0].Msg, "crashingBackend.BlockByNumber")
-	require.Equal(t, []interface{}{"worker", 3, "block", int64(42)}, records[0].Ctx)
+	// other goroutines can still log, so read the records under the lock
+	var crashes []*log.Record
+	mu.Lock()
+	for _, r := range records {
+		if strings.HasPrefix(r.Msg, "trace_filter worker crashed") {
+			crashes = append(crashes, r)
+		}
+	}
+	mu.Unlock()
+	require.Len(t, crashes, 1)
+	require.Equal(t, log.LvlError, crashes[0].Lvl)
+	require.Contains(t, crashes[0].Msg, "damaged entry")
+	require.Contains(t, crashes[0].Msg, "crashingBackend.BlockByNumber")
+	require.Equal(t, []interface{}{"worker", 3, "block", int64(42)}, crashes[0].Ctx)
 }
 
 // A cancelled request must not read any more blocks.
@@ -108,7 +118,7 @@ func TestFilterWorkerCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	// blockErrBackend would return its own error if it were asked for the block
-	filterWorker(0, &PublicTxTraceAPI{b: &blockErrBackend{err: errors.New("block read")}}, ctx, blocks, nil, nil, nil, errCh)
+	filterWorker(0, &PublicTxTraceAPI{b: &blockErrBackend{err: errors.New("block read")}}, ctx, nil, blocks, nil, nil, nil, errCh)
 
 	require.Len(t, errCh, 1)
 	require.ErrorIs(t, <-errCh, context.Canceled)
@@ -149,14 +159,43 @@ func TestFilterWorkerCancelledWhileSending(t *testing.T) {
 	close(blocks)
 	errCh := make(chan error, 1)
 	// nobody receives the results
-	filterWorker(0, &PublicTxTraceAPI{b: &cachedBlockBackend{block: block, cancel: cancel}}, ctx, blocks,
-		make(chan txtrace.ActionTrace), nil, nil, errCh)
+	results, done := make(chan txtrace.ActionTrace), make(chan struct{})
+	go func() {
+		defer close(done)
+		filterWorker(0, &PublicTxTraceAPI{b: &cachedBlockBackend{block: block, cancel: cancel}}, ctx, nil, blocks,
+			results, nil, nil, errCh)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		select { // release the worker, if it is still sending
+		case <-results:
+		case <-done:
+		case <-time.After(time.Second):
+		}
+		t.Fatal("the worker did not stop when the request was cancelled")
+	}
 
 	require.Len(t, errCh, 1)
 	require.ErrorIs(t, <-errCh, context.Canceled)
 }
 
-// rangeBackend runs a function for each block that is read.
+// A stopped worker must not read the blocks that are still queued.
+func TestFilterWorkerStopped(t *testing.T) {
+	blocks := make(chan rpc.BlockNumber, 1)
+	blocks <- 42
+	close(blocks)
+	errCh := make(chan error, 1)
+	stop := make(chan struct{})
+	close(stop)
+	// blockErrBackend would return an error if it were asked for the block
+	filterWorker(0, &PublicTxTraceAPI{b: &blockErrBackend{err: errors.New("block read")}}, context.Background(), stop,
+		blocks, nil, nil, nil, errCh)
+
+	require.Empty(t, errCh)
+}
+
+// rangeBackend runs a function for each block number that is read.
 type rangeBackend struct {
 	Backend
 	read func(rpc.BlockNumber) error
@@ -166,39 +205,95 @@ func (b rangeBackend) BlockByNumber(_ context.Context, n rpc.BlockNumber) (*evmc
 	return nil, b.read(n)
 }
 
-func filterRange(ctx context.Context, b Backend, from, to rpc.BlockNumber) error {
+func filterRange(ctx context.Context, b Backend, from, to rpc.BlockNumber) (*[]txtrace.ActionTrace, error) {
 	fromBlock, toBlock := rpc.BlockNumberOrHashWithNumber(from), rpc.BlockNumberOrHashWithNumber(to)
-	_, err := NewPublicTxTraceAPI(b).Filter(ctx, FilterArgs{FromBlock: &fromBlock, ToBlock: &toBlock})
-	return err
+	return NewPublicTxTraceAPI(b).Filter(ctx, FilterArgs{FromBlock: &fromBlock, ToBlock: &toBlock})
 }
 
-// Once a block fails, trace_filter must not go on with the rest of the range.
+// contextBackend runs a function for each block that is read.
+type contextBackend struct {
+	Backend
+	read func(context.Context, rpc.BlockNumber) error
+}
+
+func (b contextBackend) BlockByNumber(ctx context.Context, n rpc.BlockNumber) (*evmcore.EvmBlock, error) {
+	return nil, b.read(ctx, n)
+}
+
+// Once a block fails, trace_filter must cancel the other workers, and none of
+// them may go on with the rest of the range.
 func TestFilterStopsAfterAnError(t *testing.T) {
+	defer func(count func() int) { filterWorkerCount = count }(filterWorkerCount)
+	filterWorkerCount = func() int { return 2 }
+
 	var read atomic.Int64
 	wantErr := errors.New("db unavailable")
-	err := filterRange(context.Background(), rangeBackend{read: func(n rpc.BlockNumber) error {
+	sibling := make(chan struct{})
+	got, err := filterRange(context.Background(), contextBackend{read: func(ctx context.Context, n rpc.BlockNumber) error {
 		read.Add(1)
-		if n == 1 {
+		switch n {
+		case 1: // fails while the other worker is busy
+			select {
+			case <-sibling:
+			case <-time.After(10 * time.Second):
+				t.Error("the other worker did not start")
+			}
 			return wantErr
+		case 2:
+			close(sibling)
+			select {
+			case <-ctx.Done():
+			case <-time.After(10 * time.Second):
+				t.Error("the other worker was not cancelled")
+			}
 		}
-		time.Sleep(time.Millisecond)
 		return nil
 	}}, 1, 1000)
 
 	require.ErrorIs(t, err, wantErr)
-	require.Less(t, read.Load(), int64(500))
+	require.Nil(t, got)
+	require.Equal(t, int64(2), read.Load())
 }
 
 // A request cancelled during its last block has no complete answer.
 func TestFilterCancelledInTheLastBlock(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	err := filterRange(ctx, rangeBackend{read: func(rpc.BlockNumber) error {
-		cancel()
-		return nil
-	}}, 1, 1)
+	for _, count := range []uint{0, 10} {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		from := rpc.BlockNumberOrHashWithNumber(1)
+		got, err := NewPublicTxTraceAPI(rangeBackend{read: func(rpc.BlockNumber) error {
+			cancel()
+			return nil
+		}}).Filter(ctx, FilterArgs{FromBlock: &from, ToBlock: &from, Count: count})
 
-	require.ErrorIs(t, err, context.Canceled)
+		require.ErrorIs(t, err, context.Canceled, "count %d", count)
+		require.Nil(t, got, "count %d", count)
+	}
+}
+
+// secondBlockFails has a saved trace in its first block and no second block.
+type secondBlockFails struct{ *cachedBlockBackend }
+
+func (b secondBlockFails) BlockByNumber(_ context.Context, n rpc.BlockNumber) (*evmcore.EvmBlock, error) {
+	if n > 1 {
+		return nil, errors.New("block read")
+	}
+	return b.block, nil
+}
+
+// Once the count is reached, trace_filter must not read further blocks.
+func TestFilterStopsAtTheCount(t *testing.T) {
+	block := &evmcore.EvmBlock{
+		EvmHeader:    evmcore.EvmHeader{Number: big.NewInt(42)},
+		Transactions: types.Transactions{types.NewTransaction(0, common.Address{}, common.Big0, 21000, common.Big1, nil)},
+	}
+	from, to := rpc.BlockNumberOrHashWithNumber(1), rpc.BlockNumberOrHashWithNumber(2)
+	api := NewPublicTxTraceAPI(secondBlockFails{&cachedBlockBackend{block: block, cancel: func() {}}})
+
+	traces, err := api.Filter(context.Background(), FilterArgs{FromBlock: &from, ToBlock: &to, Count: 1})
+
+	require.NoError(t, err)
+	require.Len(t, *traces, 1)
 }
 
 // receiptMismatchBackend is a minimal Backend stub for TestTraceBlock_ReceiptCountMismatch.
