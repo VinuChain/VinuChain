@@ -3,7 +3,9 @@ package gossip
 import (
 	"context"
 	"errors"
+	"github.com/ethereum/go-ethereum/log"
 	"math/big"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -186,9 +188,33 @@ func TestPoolReadErrorsReachRPCClient(t *testing.T) {
 	require.NoError(err)
 }
 
+// recordErrorLogs returns the messages logged at error level from now on.
+func recordErrorLogs(t *testing.T) func() []string {
+	var (
+		mu   sync.Mutex
+		msgs []string
+	)
+	before := log.Root().GetHandler()
+	t.Cleanup(func() { log.Root().SetHandler(before) })
+	log.Root().SetHandler(log.FuncHandler(func(r *log.Record) error {
+		if r.Lvl <= log.LvlError {
+			mu.Lock()
+			defer mu.Unlock()
+			msgs = append(msgs, r.Msg)
+		}
+		return before.Log(r)
+	}))
+	return func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return msgs
+	}
+}
+
 // trace_* calls that replay transactions and vc_getPaybackBalance run on
 // the state too. After a failed read they must return an error, and a replay
-// must not save its traces: they would be returned later as if they were right.
+// must not save the trace of the affected transaction: it would be returned
+// later as if it were right.
 func TestStateReadErrorsInReplaysAndPayback(t *testing.T) {
 	logger.SetTestMode(t)
 	must := require.New(t)
@@ -270,25 +296,25 @@ func TestStateReadErrorsInReplaysAndPayback(t *testing.T) {
 
 	replays := []struct {
 		name string
-		last *types.Transaction // the last transaction in the answer
+		txs  []*types.Transaction // the transactions in the answer
 		run  func() (*[]optrace.ActionTrace, error)
 	}{
-		{"trace_block", call, func() (*[]optrace.ActionTrace, error) {
+		{"trace_block", []*types.Transaction{transfer, call}, func() (*[]optrace.ActionTrace, error) {
 			return traces.Block(ctx, block)
 		}},
-		{"trace_transaction", call, func() (*[]optrace.ActionTrace, error) {
+		{"trace_transaction", []*types.Transaction{call}, func() (*[]optrace.ActionTrace, error) {
 			return traces.Transaction(ctx, call.Hash())
 		}},
-		{"trace_transaction of the transfer", transfer, func() (*[]optrace.ActionTrace, error) {
+		{"trace_transaction of the transfer", []*types.Transaction{transfer}, func() (*[]optrace.ActionTrace, error) {
 			return traces.Transaction(ctx, transfer.Hash())
 		}},
-		{"trace_get", call, func() (*[]optrace.ActionTrace, error) {
+		{"trace_get", []*types.Transaction{call}, func() (*[]optrace.ActionTrace, error) {
 			return traces.Get(ctx, call.Hash(), []hexutil.Uint{})
 		}},
-		{"trace_filter", call, func() (*[]optrace.ActionTrace, error) {
+		{"trace_filter", []*types.Transaction{transfer, call}, func() (*[]optrace.ActionTrace, error) {
 			return traces.Filter(ctx, ethapi.FilterArgs{FromBlock: &block, ToBlock: &block})
 		}},
-		{"trace_filter with a count", call, func() (*[]optrace.ActionTrace, error) {
+		{"trace_filter with a count", []*types.Transaction{transfer, call}, func() (*[]optrace.ActionTrace, error) {
 			return traces.Filter(ctx, ethapi.FilterArgs{FromBlock: &block, ToBlock: &block, Count: 10})
 		}},
 	}
@@ -316,6 +342,7 @@ func TestStateReadErrorsInReplaysAndPayback(t *testing.T) {
 		for _, replay := range replays {
 			t.Run(db.name+"/"+replay.name, func(t *testing.T) {
 				reset()
+				errorLogs := recordErrorLogs(t)
 				got, err := replay.run()
 				require := require.New(t)
 				saved := func(tx *types.Transaction) []byte {
@@ -327,43 +354,43 @@ func TestStateReadErrorsInReplaysAndPayback(t *testing.T) {
 					require.Empty(saved(transfer), "saved trace of a failed replay")
 					require.Empty(saved(call), "saved trace of a failed replay")
 					require.ErrorContains(err, "missing trie node")
+					// no false alarm about the receipt
+					require.Empty(errorLogs())
 					return
 				}
 				require.NoError(err)
-				require.NotEmpty(*got)
-				last := (*got)[len(*got)-1]
-				require.Equal(replay.last.Hash(), last.TransactionHash)
-				require.Empty(last.Error)
-				if replay.last == call {
-					require.Equal(answer, *last.Result.Output)
+				require.Len(*got, len(replay.txs))
+				for i, tx := range replay.txs {
+					trace := (*got)[i]
+					require.Equal(tx.Hash(), trace.TransactionHash)
+					require.Empty(trace.Error)
+					if tx == call {
+						require.Equal(answer, *trace.Result.Output)
+					}
+					require.NotEmpty(saved(tx))
 				}
-				require.NotEmpty(saved(replay.last))
 			})
 		}
 		t.Run(db.name+"/vc_getPaybackBalance", func(t *testing.T) {
 			reset()
-			got, err := env.EthAPI.GetPaybackBalance(ctx, env.Address(1), nil)
+			got, err := ethapi.NewPublicPaybackAPI(env.EthAPI).GetPaybackBalance(ctx, env.Address(1), nil)
 			if db.paybackFails {
 				require.ErrorContains(t, err, "missing trie node")
 			} else {
 				require.NoError(t, err)
-				require.Equal(t, payback.String(), got.String())
+				require.Equal(t, payback.String(), got.ToInt().String())
 			}
 		})
 	}
 
 	t.Run("trace_filter with a cancelled request", func(t *testing.T) {
 		env.store.evm.EvmState = state.NewDatabase(env.store.evm.EvmDb)
-		full, err := traces.Block(ctx, block) // saves the traces
+		_, err := traces.Block(ctx, block) // saves the traces
 		require.NoError(t, err)
 		cancelled, cancel := context.WithCancel(ctx)
 		cancel()
-		for i := 0; i < 50; i++ {
-			got, err := traces.Filter(cancelled, ethapi.FilterArgs{FromBlock: &block, ToBlock: &block})
-			if err == nil {
-				require.Len(t, *got, len(*full), "an incomplete answer needs an error")
-			}
-		}
+		_, err = traces.Filter(cancelled, ethapi.FilterArgs{FromBlock: &block, ToBlock: &block})
+		require.ErrorIs(t, err, context.Canceled)
 	})
 	t.Run("trace_filter with a damaged node", func(t *testing.T) {
 		env.store.evm.EvmState = state.NewDatabase(damagedReads{env.store.evm.EvmDb, failing(node(parent, contract))})
