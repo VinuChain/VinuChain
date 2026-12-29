@@ -205,10 +205,9 @@ func (b rangeBackend) BlockByNumber(_ context.Context, n rpc.BlockNumber) (*evmc
 	return nil, b.read(n)
 }
 
-func filterRange(ctx context.Context, b Backend, from, to rpc.BlockNumber) error {
+func filterRange(ctx context.Context, b Backend, from, to rpc.BlockNumber) (*[]txtrace.ActionTrace, error) {
 	fromBlock, toBlock := rpc.BlockNumberOrHashWithNumber(from), rpc.BlockNumberOrHashWithNumber(to)
-	_, err := NewPublicTxTraceAPI(b).Filter(ctx, FilterArgs{FromBlock: &fromBlock, ToBlock: &toBlock})
-	return err
+	return NewPublicTxTraceAPI(b).Filter(ctx, FilterArgs{FromBlock: &fromBlock, ToBlock: &toBlock})
 }
 
 // contextBackend runs a function for each block that is read.
@@ -230,7 +229,7 @@ func TestFilterStopsAfterAnError(t *testing.T) {
 	var read atomic.Int64
 	wantErr := errors.New("db unavailable")
 	sibling := make(chan struct{})
-	err := filterRange(context.Background(), contextBackend{read: func(ctx context.Context, n rpc.BlockNumber) error {
+	got, err := filterRange(context.Background(), contextBackend{read: func(ctx context.Context, n rpc.BlockNumber) error {
 		read.Add(1)
 		switch n {
 		case 1: // fails while the other worker is busy
@@ -252,6 +251,7 @@ func TestFilterStopsAfterAnError(t *testing.T) {
 	}}, 1, 1000)
 
 	require.ErrorIs(t, err, wantErr)
+	require.Nil(t, got)
 	require.Equal(t, int64(2), read.Load())
 }
 
@@ -261,12 +261,13 @@ func TestFilterCancelledInTheLastBlock(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		from := rpc.BlockNumberOrHashWithNumber(1)
-		_, err := NewPublicTxTraceAPI(rangeBackend{read: func(rpc.BlockNumber) error {
+		got, err := NewPublicTxTraceAPI(rangeBackend{read: func(rpc.BlockNumber) error {
 			cancel()
 			return nil
 		}}).Filter(ctx, FilterArgs{FromBlock: &from, ToBlock: &from, Count: count})
 
 		require.ErrorIs(t, err, context.Canceled, "count %d", count)
+		require.Nil(t, got, "count %d", count)
 	}
 }
 

@@ -111,7 +111,7 @@ func (s *PublicTxTraceAPI) traceTx(
 	}
 	// A transaction that was cut off leaves a wrong state for the ones after it.
 	if vmenv.Cancelled() || ctx.Err() != nil {
-		log.Warn("EVM was canceled due to timeout when replaying transaction", "txHash", tx.Hash().String())
+		log.Warn("Replay of a transaction was cut off", "txHash", tx.Hash().String(), "err", ctx.Err())
 		return nil, errReplayCutOff
 	}
 	if err != nil {
@@ -546,36 +546,32 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 					break
 				}
 				for _, trace := range *traces {
-					if traceAdded < args.Count {
-						addTrace := true
-						if args.FromAddress != nil || args.ToAddress != nil {
-							if args.FromAddress != nil {
-								if trace.Action.From == nil {
-									addTrace = false
-								} else if _, ok := fromAddresses[*trace.Action.From]; !ok {
-									addTrace = false
-								}
-							}
-							if args.ToAddress != nil {
-								if trace.Action.To == nil {
-									addTrace = false
-								} else if _, ok := toAddresses[*trace.Action.To]; !ok {
-									addTrace = false
-								}
+					addTrace := true
+					if args.FromAddress != nil || args.ToAddress != nil {
+						if args.FromAddress != nil {
+							if trace.Action.From == nil {
+								addTrace = false
+							} else if _, ok := fromAddresses[*trace.Action.From]; !ok {
+								addTrace = false
 							}
 						}
-						if addTrace {
-							if traceCount >= args.After {
-								callTrace.AddTrace(&trace)
-								traceAdded++
-							}
-							traceCount++
-							if traceAdded == args.Count {
-								break blocks // don't read blocks that the answer doesn't need
+						if args.ToAddress != nil {
+							if trace.Action.To == nil {
+								addTrace = false
+							} else if _, ok := toAddresses[*trace.Action.To]; !ok {
+								addTrace = false
 							}
 						}
-					} else {
-						break blocks
+					}
+					if addTrace {
+						if traceCount >= args.After {
+							callTrace.AddTrace(&trace)
+							traceAdded++
+						}
+						traceCount++
+						if traceAdded == args.Count {
+							break blocks // don't read blocks that the answer doesn't need
+						}
 					}
 				}
 			}

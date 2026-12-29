@@ -400,6 +400,7 @@ func TestStateReadErrorsInReplaysAndPayback(t *testing.T) {
 			got, err := ethapi.NewPublicPaybackAPI(env.EthAPI).GetPaybackBalance(ctx, env.Address(1), nil)
 			if db.paybackFails {
 				require.ErrorContains(t, err, "missing trie node")
+				require.Nil(t, got)
 			} else {
 				require.NoError(t, err)
 				require.Equal(t, payback.String(), got.ToInt().String())
@@ -409,12 +410,19 @@ func TestStateReadErrorsInReplaysAndPayback(t *testing.T) {
 
 	t.Run("trace_filter with a cancelled request", func(t *testing.T) {
 		env.store.evm.EvmState = state.NewDatabase(env.store.evm.EvmDb)
+		env.store.txtraceStore = txtrace.NewStore(memorydb.New())
 		_, err := traces.Block(ctx, block) // saves the traces
 		require.NoError(t, err)
+		for _, tx := range []*types.Transaction{transfer, call} {
+			saved, err := env.store.txtraceStore.GetTx(tx.Hash())
+			require.NoError(t, err)
+			require.NotEmpty(t, saved)
+		}
 		cancelled, cancel := context.WithCancel(ctx)
 		cancel()
-		_, err = traces.Filter(cancelled, ethapi.FilterArgs{FromBlock: &block, ToBlock: &block})
+		got, err := traces.Filter(cancelled, ethapi.FilterArgs{FromBlock: &block, ToBlock: &block})
 		require.ErrorIs(t, err, context.Canceled)
+		require.Nil(t, got)
 	})
 	t.Run("a request that ends during a replay saves nothing", func(t *testing.T) {
 		env.store.evm.EvmState = state.NewDatabase(env.store.evm.EvmDb)
@@ -422,8 +430,9 @@ func TestStateReadErrorsInReplaysAndPayback(t *testing.T) {
 		cancelled, cancel := context.WithCancel(ctx)
 		defer cancel()
 		api := ethapi.NewPublicTxTraceAPI(cancelOnReceipts{env.EthAPI, cancel})
-		_, err := api.Block(cancelled, block)
+		got, err := api.Block(cancelled, block)
 		require.ErrorIs(t, err, context.Canceled)
+		require.Nil(t, got)
 		for _, tx := range []*types.Transaction{transfer, call} {
 			saved, err := env.store.txtraceStore.GetTx(tx.Hash())
 			require.NoError(t, err)
@@ -435,8 +444,9 @@ func TestStateReadErrorsInReplaysAndPayback(t *testing.T) {
 		env.store.txtraceStore = txtrace.NewStore(memorydb.New())
 		defer func(d time.Duration) { ethapi.ReplayTxTimeout = d }(ethapi.ReplayTxTimeout)
 		ethapi.ReplayTxTimeout = 0
-		_, err := traces.Block(ctx, block)
+		got, err := traces.Block(ctx, block)
 		require.ErrorContains(t, err, "timeout when replaying tx")
+		require.Nil(t, got)
 		for _, tx := range []*types.Transaction{transfer, call} {
 			saved, err := env.store.txtraceStore.GetTx(tx.Hash())
 			require.NoError(t, err)
@@ -446,8 +456,9 @@ func TestStateReadErrorsInReplaysAndPayback(t *testing.T) {
 	t.Run("trace_filter with a damaged node", func(t *testing.T) {
 		env.store.evm.EvmState = state.NewDatabase(damagedReads{env.store.evm.EvmDb, failing(contractNode)})
 		env.store.txtraceStore = txtrace.NewStore(memorydb.New())
-		_, err := traces.Filter(ctx, ethapi.FilterArgs{FromBlock: &block, ToBlock: &block})
+		got, err := traces.Filter(ctx, ethapi.FilterArgs{FromBlock: &block, ToBlock: &block})
 		require.ErrorContains(t, err, "trace_filter worker crashed")
+		require.Nil(t, got)
 		saved, err := env.store.txtraceStore.GetTx(call.Hash())
 		require.NoError(t, err)
 		require.Empty(t, saved)
