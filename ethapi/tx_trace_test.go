@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"math/big"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/rawdb"
@@ -69,9 +72,14 @@ func (crashingBackend) BlockByNumber(context.Context, rpc.BlockNumber) (*evmcore
 
 // A crashed worker must return an error, and must log where it crashed.
 func TestFilterWorkerCrash(t *testing.T) {
-	var records []*log.Record
+	var (
+		mu      sync.Mutex
+		records []*log.Record
+	)
 	defer log.Root().SetHandler(log.Root().GetHandler())
 	log.Root().SetHandler(log.FuncHandler(func(r *log.Record) error {
+		mu.Lock()
+		defer mu.Unlock()
 		records = append(records, r)
 		return nil
 	}))
@@ -85,9 +93,112 @@ func TestFilterWorkerCrash(t *testing.T) {
 	require.Len(t, errCh, 1)
 	require.EqualError(t, <-errCh, "trace_filter worker crashed")
 	require.Len(t, records, 1)
+	require.Equal(t, log.LvlError, records[0].Lvl)
 	require.Contains(t, records[0].Msg, "damaged entry")
 	require.Contains(t, records[0].Msg, "crashingBackend.BlockByNumber")
 	require.Equal(t, []interface{}{"worker", 3, "block", int64(42)}, records[0].Ctx)
+}
+
+// A cancelled request must not read any more blocks.
+func TestFilterWorkerCancelled(t *testing.T) {
+	blocks := make(chan rpc.BlockNumber, 1)
+	blocks <- 42
+	close(blocks)
+	errCh := make(chan error, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	// blockErrBackend would return its own error if it were asked for the block
+	filterWorker(0, &PublicTxTraceAPI{b: &blockErrBackend{err: errors.New("block read")}}, ctx, blocks, nil, nil, nil, errCh)
+
+	require.Len(t, errCh, 1)
+	require.ErrorIs(t, <-errCh, context.Canceled)
+}
+
+// cachedBlockBackend has one block with one transaction and its saved trace.
+// Reading the trace cancels the request.
+type cachedBlockBackend struct {
+	Backend
+	block  *evmcore.EvmBlock
+	cancel context.CancelFunc
+}
+
+func (b *cachedBlockBackend) BlockByNumber(context.Context, rpc.BlockNumber) (*evmcore.EvmBlock, error) {
+	return b.block, nil
+}
+func (b *cachedBlockBackend) CurrentBlock() *evmcore.EvmBlock  { return b.block }
+func (b *cachedBlockBackend) ChainConfig() *params.ChainConfig { return params.TestChainConfig }
+func (b *cachedBlockBackend) GetBlockContext(_ *evmcore.EvmHeader) vm.BlockContext {
+	return vm.BlockContext{}
+}
+func (b *cachedBlockBackend) TxTraceByHash(context.Context, common.Hash) (*[]txtrace.ActionTrace, error) {
+	b.cancel()
+	return &[]txtrace.ActionTrace{{}}, nil
+}
+
+// A worker that waits to hand over a trace must stop when the request is
+// cancelled.
+func TestFilterWorkerCancelledWhileSending(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	block := &evmcore.EvmBlock{
+		EvmHeader:    evmcore.EvmHeader{Number: big.NewInt(42)},
+		Transactions: types.Transactions{types.NewTransaction(0, common.Address{}, common.Big0, 21000, common.Big1, nil)},
+	}
+	blocks := make(chan rpc.BlockNumber, 1)
+	blocks <- 42
+	close(blocks)
+	errCh := make(chan error, 1)
+	// nobody receives the results
+	filterWorker(0, &PublicTxTraceAPI{b: &cachedBlockBackend{block: block, cancel: cancel}}, ctx, blocks,
+		make(chan txtrace.ActionTrace), nil, nil, errCh)
+
+	require.Len(t, errCh, 1)
+	require.ErrorIs(t, <-errCh, context.Canceled)
+}
+
+// rangeBackend runs a function for each block that is read.
+type rangeBackend struct {
+	Backend
+	read func(rpc.BlockNumber) error
+}
+
+func (b rangeBackend) BlockByNumber(_ context.Context, n rpc.BlockNumber) (*evmcore.EvmBlock, error) {
+	return nil, b.read(n)
+}
+
+func filterRange(ctx context.Context, b Backend, from, to rpc.BlockNumber) error {
+	fromBlock, toBlock := rpc.BlockNumberOrHashWithNumber(from), rpc.BlockNumberOrHashWithNumber(to)
+	_, err := NewPublicTxTraceAPI(b).Filter(ctx, FilterArgs{FromBlock: &fromBlock, ToBlock: &toBlock})
+	return err
+}
+
+// Once a block fails, trace_filter must not go on with the rest of the range.
+func TestFilterStopsAfterAnError(t *testing.T) {
+	var read atomic.Int64
+	wantErr := errors.New("db unavailable")
+	err := filterRange(context.Background(), rangeBackend{read: func(n rpc.BlockNumber) error {
+		read.Add(1)
+		if n == 1 {
+			return wantErr
+		}
+		time.Sleep(time.Millisecond)
+		return nil
+	}}, 1, 1000)
+
+	require.ErrorIs(t, err, wantErr)
+	require.Less(t, read.Load(), int64(500))
+}
+
+// A request cancelled during its last block has no complete answer.
+func TestFilterCancelledInTheLastBlock(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	err := filterRange(ctx, rangeBackend{read: func(rpc.BlockNumber) error {
+		cancel()
+		return nil
+	}}, 1, 1)
+
+	require.ErrorIs(t, err, context.Canceled)
 }
 
 // receiptMismatchBackend is a minimal Backend stub for TestTraceBlock_ReceiptCountMismatch.
