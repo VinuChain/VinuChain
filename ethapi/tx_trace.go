@@ -282,10 +282,7 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 	}
 
 	if args.Count == 0 {
-		workerCount := runtime.NumCPU() / 2
-		if workerCount < 1 {
-			workerCount = 1
-		}
+		workerCount := filterWorkerCount()
 		blocks := make(chan rpc.BlockNumber, workerCount)
 		results := make(chan txtrace.ActionTrace, workerCount*64)
 
@@ -295,6 +292,12 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 		go func() {
 			defer close(blocks)
 			for i := fromBlock; i <= toBlock; i++ {
+				// select picks at random when both are ready
+				select {
+				case <-stopProducer:
+					return
+				default:
+				}
 				select {
 				case blocks <- i:
 				case <-stopProducer:
@@ -306,6 +309,10 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 		var stopOnce sync.Once
 		stopAll := func() { stopOnce.Do(func() { close(stopProducer) }) }
 
+		// cancelled when a worker fails, so that the others stop too
+		workerCtx, cancelWorkers := context.WithCancel(ctx)
+		defer cancelWorkers()
+
 		workerErrCh := make(chan error, workerCount)
 		var wg sync.WaitGroup
 		for w := 0; w < workerCount; w++ {
@@ -313,11 +320,13 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 			wId := w
 			go func() {
 				defer wg.Done()
-				filterWorker(wId, s, ctx, blocks, results, fromAddresses, toAddresses, workerErrCh)
+				filterWorker(wId, s, workerCtx, stopProducer, blocks, results, fromAddresses, toAddresses, workerErrCh)
 				// The request fails if any worker failed, so don't replay the rest.
-				// Errors are only read after all workers are done.
+				// Errors are only read after all workers are done. The first one
+				// was sent before the others were cancelled.
 				if len(workerErrCh) > 0 {
 					stopAll()
+					cancelWorkers()
 				}
 			}()
 		}
@@ -347,12 +356,6 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 				mainErr = err
 			}
 		}
-		// The time can run out inside the last block, which leaves error traces
-		// in the answer.
-		if mainErr == nil {
-			mainErr = ctx.Err()
-		}
-
 		sort.SliceStable(callTrace.Actions, func(i, j int) bool {
 			bi := callTrace.Actions[i].BlockNumber.Uint64()
 			bj := callTrace.Actions[j].BlockNumber.Uint64()
@@ -382,39 +385,43 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 					break
 				}
 				for _, trace := range *traces {
-					if traceAdded < args.Count {
-						addTrace := true
-						if args.FromAddress != nil || args.ToAddress != nil {
-							if args.FromAddress != nil {
-								if trace.Action.From == nil {
-									addTrace = false
-								} else if _, ok := fromAddresses[*trace.Action.From]; !ok {
-									addTrace = false
-								}
-							}
-							if args.ToAddress != nil {
-								if trace.Action.To == nil {
-									addTrace = false
-								} else if _, ok := toAddresses[*trace.Action.To]; !ok {
-									addTrace = false
-								}
+					addTrace := true
+					if args.FromAddress != nil || args.ToAddress != nil {
+						if args.FromAddress != nil {
+							if trace.Action.From == nil {
+								addTrace = false
+							} else if _, ok := fromAddresses[*trace.Action.From]; !ok {
+								addTrace = false
 							}
 						}
-						if addTrace {
-							if traceCount >= args.After {
-								callTrace.AddTrace(&trace)
-								traceAdded++
+						if args.ToAddress != nil {
+							if trace.Action.To == nil {
+								addTrace = false
+							} else if _, ok := toAddresses[*trace.Action.To]; !ok {
+								addTrace = false
 							}
-							traceCount++
 						}
-					} else {
-						break blocks
+					}
+					if addTrace {
+						if traceCount >= args.After {
+							callTrace.AddTrace(&trace)
+							traceAdded++
+						}
+						traceCount++
+						if traceAdded == args.Count {
+							break blocks // don't read blocks that the answer doesn't need
+						}
 					}
 				}
 			}
 		}
 	}
 
+	// The time can run out inside the last block, which leaves the answer
+	// incomplete or with error traces.
+	if mainErr == nil {
+		mainErr = ctx.Err()
+	}
 	if mainErr != nil {
 		return nil, mainErr
 	}
@@ -422,9 +429,19 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 	return &callTrace.Actions, nil
 }
 
+// filterWorkerCount is the number of blocks that trace_filter replays at once.
+// Tests set it.
+var filterWorkerCount = func() int {
+	if n := runtime.NumCPU() / 2; n > 1 {
+		return n
+	}
+	return 1
+}
+
 func filterWorker(id int,
 	s *PublicTxTraceAPI,
 	ctx context.Context,
+	stop <-chan struct{}, // closed once the rest of the range isn't needed
 	blocks <-chan rpc.BlockNumber,
 	results chan<- txtrace.ActionTrace,
 	fromAddresses map[common.Address]struct{},
@@ -445,6 +462,13 @@ func filterWorker(id int,
 
 	for i := range blocks {
 		current = i
+		// Skip the queued blocks. Closing stop doesn't interrupt a replay that
+		// runs; a failure also cancels ctx, which does.
+		select {
+		case <-stop:
+			return
+		default:
+		}
 		if err := ctx.Err(); err != nil {
 			select {
 			case errCh <- err:
