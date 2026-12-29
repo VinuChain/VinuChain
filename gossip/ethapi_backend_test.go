@@ -2,8 +2,8 @@ package gossip
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
-	"github.com/ethereum/go-ethereum/log"
 	"math/big"
 	"sync"
 	"sync/atomic"
@@ -18,6 +18,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethdb"
+	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/stretchr/testify/require"
@@ -189,6 +190,17 @@ func TestPoolReadErrorsReachRPCClient(t *testing.T) {
 }
 
 // recordErrorLogs returns the messages logged at error level from now on.
+// cancelOnReceipts cancels the request when a replay reads the receipts.
+type cancelOnReceipts struct {
+	*EthAPIBackend
+	cancel context.CancelFunc
+}
+
+func (b cancelOnReceipts) GetReceiptsByNumber(ctx context.Context, n rpc.BlockNumber) (types.Receipts, error) {
+	defer b.cancel()
+	return b.EthAPIBackend.GetReceiptsByNumber(ctx, n)
+}
+
 func recordErrorLogs(t *testing.T) func() []string {
 	var (
 		mu   sync.Mutex
@@ -207,7 +219,7 @@ func recordErrorLogs(t *testing.T) func() []string {
 	return func() []string {
 		mu.Lock()
 		defer mu.Unlock()
-		return msgs
+		return append([]string(nil), msgs...)
 	}
 }
 
@@ -356,6 +368,7 @@ func TestStateReadErrorsInReplaysAndPayback(t *testing.T) {
 				}
 				if fails {
 					require.ErrorContains(err, "missing trie node")
+					require.Nil(got)
 					// no false alarm about the receipt
 					require.Empty(errorLogs())
 					return
@@ -366,10 +379,16 @@ func TestStateReadErrorsInReplaysAndPayback(t *testing.T) {
 					trace := (*got)[i]
 					require.Equal(tx.Hash(), trace.TransactionHash)
 					require.Empty(trace.Error)
+					require.NotNil(trace.Result)
 					if tx == call {
 						require.Equal(answer, *trace.Result.Output)
+					} else if trace.Result.Output != nil {
+						require.Empty(*trace.Result.Output)
 					}
-					require.NotEmpty(saved(tx))
+					// later requests answer from the saved trace
+					want, err := json.Marshal([]optrace.ActionTrace{trace})
+					require.NoError(err)
+					require.JSONEq(string(want), string(saved(tx)))
 				}
 			})
 		}
@@ -393,6 +412,20 @@ func TestStateReadErrorsInReplaysAndPayback(t *testing.T) {
 		cancel()
 		_, err = traces.Filter(cancelled, ethapi.FilterArgs{FromBlock: &block, ToBlock: &block})
 		require.ErrorIs(t, err, context.Canceled)
+	})
+	t.Run("a request that ends during a replay saves nothing", func(t *testing.T) {
+		env.store.evm.EvmState = state.NewDatabase(env.store.evm.EvmDb)
+		env.store.txtraceStore = txtrace.NewStore(memorydb.New())
+		cancelled, cancel := context.WithCancel(ctx)
+		defer cancel()
+		api := ethapi.NewPublicTxTraceAPI(cancelOnReceipts{env.EthAPI, cancel})
+		_, err := api.Block(cancelled, block)
+		require.ErrorIs(t, err, context.Canceled)
+		for _, tx := range []*types.Transaction{transfer, call} {
+			saved, err := env.store.txtraceStore.GetTx(tx.Hash())
+			require.NoError(t, err)
+			require.Empty(t, saved)
+		}
 	})
 	t.Run("trace_filter with a damaged node", func(t *testing.T) {
 		env.store.evm.EvmState = state.NewDatabase(damagedReads{env.store.evm.EvmDb, failing(node(parent, contract))})

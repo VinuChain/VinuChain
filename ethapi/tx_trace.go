@@ -218,6 +218,11 @@ func (s *PublicTxTraceAPI) traceBlock(ctx context.Context, block *evmcore.EvmBlo
 					if stateErr := stateDB.Error(); stateErr != nil {
 						return nil, fmt.Errorf("cannot replay tx %s: %w", tx.Hash().String(), stateErr)
 					}
+					// A request that ends during a replay cuts it off, and the
+					// transactions after it run on the wrong state.
+					if ctxErr := ctx.Err(); ctxErr != nil {
+						return nil, fmt.Errorf("cannot replay tx %s: %w", tx.Hash().String(), ctxErr)
+					}
 					if err != nil {
 						log.Debug("Cannot get transaction trace", "txHash", tx.Hash().String(), "err", err.Error())
 						callTrace.AddTrace(txtrace.GetErrorTraceFromMsg(&msg, block.Hash, *block.Number, tx.Hash(), index, err))
@@ -427,10 +432,7 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 	}
 
 	if args.Count == 0 {
-		workerCount := runtime.NumCPU() / 2
-		if workerCount < 1 {
-			workerCount = 1
-		}
+		workerCount := filterWorkerCount()
 		blocks := make(chan rpc.BlockNumber, workerCount)
 		results := make(chan txtrace.ActionTrace, workerCount*64)
 
@@ -440,6 +442,12 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 		go func() {
 			defer close(blocks)
 			for i := fromBlock; i <= toBlock; i++ {
+				// select picks at random when both are ready
+				select {
+				case <-stopProducer:
+					return
+				default:
+				}
 				select {
 				case blocks <- i:
 				case <-stopProducer:
@@ -451,6 +459,10 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 		var stopOnce sync.Once
 		stopAll := func() { stopOnce.Do(func() { close(stopProducer) }) }
 
+		// cancelled when a worker fails, so that the others stop too
+		workerCtx, cancelWorkers := context.WithCancel(ctx)
+		defer cancelWorkers()
+
 		workerErrCh := make(chan error, workerCount)
 		var wg sync.WaitGroup
 		for w := 0; w < workerCount; w++ {
@@ -458,11 +470,13 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 			wId := w
 			go func() {
 				defer wg.Done()
-				filterWorker(wId, s, ctx, blocks, results, fromAddresses, toAddresses, workerErrCh)
+				filterWorker(wId, s, workerCtx, stopProducer, blocks, results, fromAddresses, toAddresses, workerErrCh)
 				// The request fails if any worker failed, so don't replay the rest.
-				// Errors are only read after all workers are done.
+				// Errors are only read after all workers are done. The first one
+				// was sent before the others were cancelled.
 				if len(workerErrCh) > 0 {
 					stopAll()
+					cancelWorkers()
 				}
 			}()
 		}
@@ -492,12 +506,6 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 				mainErr = err
 			}
 		}
-		// The time can run out inside the last block, which leaves error traces
-		// in the answer.
-		if mainErr == nil {
-			mainErr = ctx.Err()
-		}
-
 		sort.SliceStable(callTrace.Actions, func(i, j int) bool {
 			bi := callTrace.Actions[i].BlockNumber.Uint64()
 			bj := callTrace.Actions[j].BlockNumber.Uint64()
@@ -560,6 +568,11 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 		}
 	}
 
+	// The time can run out inside the last block, which leaves the answer
+	// incomplete or with error traces.
+	if mainErr == nil {
+		mainErr = ctx.Err()
+	}
 	if mainErr != nil {
 		return nil, mainErr
 	}
@@ -567,9 +580,19 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 	return &callTrace.Actions, nil
 }
 
+// filterWorkerCount is the number of blocks that trace_filter replays at once.
+// Tests set it.
+var filterWorkerCount = func() int {
+	if n := runtime.NumCPU() / 2; n > 1 {
+		return n
+	}
+	return 1
+}
+
 func filterWorker(id int,
 	s *PublicTxTraceAPI,
 	ctx context.Context,
+	stop <-chan struct{}, // closed once the rest of the range isn't needed
 	blocks <-chan rpc.BlockNumber,
 	results chan<- txtrace.ActionTrace,
 	fromAddresses map[common.Address]struct{},
@@ -590,6 +613,13 @@ func filterWorker(id int,
 
 	for i := range blocks {
 		current = i
+		// Skip the queued blocks. A replay that already runs is not
+		// interrupted, so it can't save a partial trace.
+		select {
+		case <-stop:
+			return
+		default:
+		}
 		if err := ctx.Err(); err != nil {
 			select {
 			case errCh <- err:
