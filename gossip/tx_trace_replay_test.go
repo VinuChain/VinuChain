@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"math/big"
 	"strings"
@@ -584,7 +585,8 @@ func TestTraceReplayWithoutEpochState(t *testing.T) {
 	require.Greater(t, env.store.GetEpoch(), epoch)
 	require.NoError(t, env.store.table.BlockEpochStateHistory.Delete(epoch.Bytes()))
 	env.store.cache.BlockEpochStateHistory.Remove(epoch)
-	requireNoTraces(t, env.testEnv, env.EthAPI, block, "rules of epoch")
+	// the parent is in the same epoch; the whole message tells the two checks apart
+	requireNoTraces(t, env.testEnv, env.EthAPI, block, fmt.Sprintf("the rules of epoch %d are not available", epoch))
 }
 
 // A replay needs the parent's own rules too, not only the block's: see
