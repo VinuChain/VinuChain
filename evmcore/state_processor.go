@@ -81,10 +81,6 @@ func (p *StateProcessor) Process(
 		signer       = gsignercache.Wrap(types.MakeSigner(p.config, header.Number))
 	)
 
-	// PrepareForBlock and FinishBlock are now called by the OperaEVMProcessor
-	// (Execute and Finalize respectively) to ensure they fire exactly once per
-	// logical block, not once per Execute() call.
-
 	// Iterate over and process the individual transactions
 	for i, tx := range block.Transactions {
 		var msg types.Message
@@ -111,9 +107,7 @@ func (p *StateProcessor) Process(
 			log.Error("Failed to add transaction to payback cache", "hash", tx.Hash(), "index", i, "err", err)
 			return nil, nil, nil, fmt.Errorf("could not add transaction to quota cache: %w", err)
 		}
-
 	}
-
 	return
 }
 

@@ -12,10 +12,10 @@ import (
 
 var ErrUnknownTxType = errors.New("unknown tx type")
 
-// accessListEntrySize is the in-memory size of one types.AccessTuple on a
-// 64-bit platform (Address 20B + slice header 24B). Used to bound the
-// accessListLen allocation so make(types.AccessList, n) stays within
-// ProtocolMaxMsgSize, preventing memory amplification from crafted P2P events.
+// accessListEntrySize sets the cap on accessListLen, so that a crafted event cannot
+// make the decoder allocate a huge slice. An AccessTuple takes 48 bytes on a 64-bit
+// platform, so the slice can be slightly larger than ProtocolMaxMsgSize. The value must
+// not change, because it decides which transactions decode.
 const accessListEntrySize = 44
 const authorizationEntrySize = 80
 

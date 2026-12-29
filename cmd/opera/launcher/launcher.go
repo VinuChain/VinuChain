@@ -272,9 +272,6 @@ func Launch(args []string) error {
 	return app.Run(args)
 }
 
-// opera is the main entry point into the system if no special subcommand is ran.
-// It creates a default node based on the command line arguments and runs it in
-// blocking mode, waiting for it to be shut down.
 // startupBanner is printed on node startup so operators can visually confirm
 // they are running the expected release after an upgrade.
 const startupBanner = `
@@ -290,10 +287,12 @@ const startupBanner = `
 
 func printStartupBanner() {
 	fmt.Fprint(os.Stderr, startupBanner)
-	fmt.Fprintf(os.Stderr, "  Version: %d.%d.%d-%s\n\n",
-		params.VersionMajor, params.VersionMinor, params.VersionPatch, params.VersionMeta)
+	fmt.Fprintf(os.Stderr, "  Version: %s\n\n", params.VersionWithMeta())
 }
 
+// vinuChainMain is the main entry point into the system if no special subcommand is run.
+// It creates a default node based on the command line arguments and runs it in
+// blocking mode, waiting for it to be shut down.
 func vinuChainMain(ctx *cli.Context) error {
 	if args := ctx.Args(); len(args) > 0 {
 		return fmt.Errorf("invalid command: %q", args[0])
@@ -379,7 +378,7 @@ func makeNodeFromGenesis(ctx *cli.Context, cfg *config, genesisStore *genesissto
 	valPubkey := cfg.Emitter.Validator.PubKey
 	if key := getFakeValidatorKey(ctx); key != nil && cfg.Emitter.Validator.ID != 0 {
 		addFakeValidatorKey(ctx, key, valPubkey, valKeystore)
-		coinbase := integration.SetAccountKey(stack.AccountManager(), key, "fakepassword")
+		coinbase := integration.SetAccountKey(stack.AccountManager(), key, fakePassword)
 		log.Info("Unlocked fake validator account", "address", coinbase.Address.Hex())
 	}
 
@@ -456,8 +455,6 @@ func makeConfigNode(ctx *cli.Context, cfg *node.Config) *node.Node {
 // startNode boots up the system node and all registered protocols, after which
 // it unlocks any requested accounts, and starts the RPC/IPC interfaces.
 func startNode(ctx *cli.Context, stack *node.Node) {
-	debug.Memsize.Add("node", stack)
-
 	// Start up the node itself
 	utils.StartNode(ctx, stack)
 

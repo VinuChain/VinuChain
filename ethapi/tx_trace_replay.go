@@ -1,7 +1,9 @@
 package ethapi
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
@@ -27,9 +29,9 @@ var errReplayMismatch = errors.New("state mismatch")
 type BlockReplay struct {
 	Txs      []ReplayTx
 	VMConfig vm.Config
-	// Conditions are the ways in which releases processed such a block, the most
-	// likely one first. Close to an upgrade there may be a second one, because the
-	// block doesn't tell which release processed it.
+	// Conditions are the distinct ways in which a release could have processed
+	// this block. Away from a recorded upgrade there is only one. Close to one,
+	// the block doesn't say which release ran it, so every one of them is tried.
 	Conditions []ReplayConditions
 }
 
@@ -53,12 +55,22 @@ type ReplayConditions struct {
 // whole block had the same results as when it was processed. It stops when ctx
 // ends: the RPC server gives each request one time limit (--rpc.timeout), and
 // cancels it if the client leaves.
+//
+// Close to an upgrade there is more than one way the block could have been
+// processed, and the block itself doesn't say which one. There, every one of
+// them is run, even after one already matches: a candidate can match the
+// receipts, the logs and the state root and still have run an inner call
+// differently, for example when a contract passes BASEFEE to another one that
+// doesn't log or return it. If more than one candidate matches and their traces
+// differ, the request is ambiguous and returns an error instead of one of them
+// at random. Everywhere else only one candidate exists, and this can't happen.
 func (s *PublicTxTraceAPI) replayBlock(ctx context.Context, block *evmcore.EvmBlock, receipts types.Receipts, trace []bool) ([]*[]txtrace.ActionTrace, error) {
 	replay, err := s.b.BlockReplay(block)
 	if err != nil {
 		return nil, fmt.Errorf("cannot replay block %v: %w", block.Number, err)
 	}
 	var mismatch error
+	var matched [][]*[]txtrace.ActionTrace
 	for _, conditions := range replay.Conditions {
 		r := blockReplayer{
 			api: s, block: block, replay: replay, context: conditions.Context, readStakes: conditions.NewStakeReads(),
@@ -66,7 +78,15 @@ func (s *PublicTxTraceAPI) replayBlock(ctx context.Context, block *evmcore.EvmBl
 		}
 		traces, err := r.run(ctx, receipts, trace)
 		if err == nil {
-			return traces, nil
+			// a candidate's own run can finish an instant before the context
+			// ends; check again here, before it's accepted, so a deadline that
+			// fires right then still stops the request instead of going on to
+			// compare candidates or save a trace past the time limit.
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, fmt.Errorf("the replay of block %v exceeds the time limit for a request: %w", block.Number, ctxErr)
+			}
+			matched = append(matched, traces)
+			continue
 		}
 		if errors.Is(err, context.DeadlineExceeded) {
 			return nil, fmt.Errorf("the replay of block %v exceeds the time limit for a request: %w", block.Number, err)
@@ -78,8 +98,35 @@ func (s *PublicTxTraceAPI) replayBlock(ctx context.Context, block *evmcore.EvmBl
 			mismatch = err
 		}
 	}
-	log.Error("Replay of a block has other results than the block", "block", block.Number, "err", mismatch)
-	return nil, mismatch
+	if len(matched) == 0 {
+		log.Error("Replay of a block has other results than the block", "block", block.Number, "err", mismatch)
+		return nil, mismatch
+	}
+	if err := ctx.Err(); err != nil {
+		// the comparison below can be as expensive as a replay itself when a
+		// block has many candidates; don't run it past the request's own limit.
+		return nil, fmt.Errorf("the replay of block %v exceeds the time limit for a request: %w", block.Number, err)
+	}
+	for _, other := range matched[1:] {
+		if !sameTraces(matched[0], other) {
+			err := fmt.Errorf("%w: block %v matches more than one way to run it, with different results", errReplayMismatch, block.Number)
+			log.Error("Replay of a block matches more than one candidate with different results", "block", block.Number)
+			return nil, err
+		}
+	}
+	return matched[0], nil
+}
+
+// sameTraces returns whether two replays of the same block returned the same
+// traces, comparing their full JSON the same way saved and replayed traces are
+// compared elsewhere.
+func sameTraces(a, b []*[]txtrace.ActionTrace) bool {
+	aj, aerr := json.Marshal(a)
+	bj, berr := json.Marshal(b)
+	if aerr != nil || berr != nil {
+		return false // can't prove they're the same
+	}
+	return bytes.Equal(aj, bj)
 }
 
 type blockReplayer struct {
@@ -122,6 +169,11 @@ func (r *blockReplayer) run(ctx context.Context, receipts types.Receipts, trace 
 	}
 	if index != len(receipts) {
 		return nil, fmt.Errorf("%w: block %v has fewer transactions than receipts", errReplayMismatch, r.block.Number)
+	}
+	// computing the root over the whole state can itself take a while; a context
+	// that already ended shouldn't still pay for it.
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	root := r.state.IntermediateRoot(true)
 	if err := r.state.Error(); err != nil {
@@ -206,6 +258,9 @@ func (r *blockReplayer) runTx(ctx context.Context, tx *types.Transaction, index 
 	case result.FeeRefund.Cmp(quota) != 0:
 		return nil, fmt.Errorf("%w: fee refund %s, the receipt has %s", errReplayMismatch, result.FeeRefund, quota)
 	}
+	if err := matchLogs(r.state.GetLogs(tx.Hash(), r.block.Hash), receipt.Logs); err != nil {
+		return nil, err
+	}
 
 	if !trace {
 		return nil, nil
@@ -218,4 +273,31 @@ func (r *blockReplayer) runTx(ctx context.Context, tx *types.Transaction, index 
 	tracer.SetFeeRefund(result.FeeRefund)
 	tracer.ProcessTx()
 	return tracer.FinishTrace(), nil
+}
+
+// matchLogs compares a replayed transaction's logs with its receipt's. A log
+// isn't part of the state root, so a value a contract only logs, such as
+// BASEFEE under a flat fee, doesn't show up in the state-root check at the
+// end of the block either; matchLogs is what catches it instead, with only
+// one candidate needed. A value a contract only returns, and never logs, is
+// caught by neither: close to an upgrade, replayBlock's own comparison of
+// every matching candidate's traces can still catch it, but only for a
+// transaction this call asked for a trace of, and only if it reaches an
+// inner call the candidates disagree on.
+func matchLogs(got []*types.Log, want []*types.Log) error {
+	if len(got) != len(want) {
+		return fmt.Errorf("%w: %d logs, the receipt has %d", errReplayMismatch, len(got), len(want))
+	}
+	for i, g := range got {
+		w := want[i]
+		if g.Address != w.Address || len(g.Topics) != len(w.Topics) || !bytes.Equal(g.Data, w.Data) {
+			return fmt.Errorf("%w: log %d differs from the receipt", errReplayMismatch, i)
+		}
+		for j, t := range g.Topics {
+			if t != w.Topics[j] {
+				return fmt.Errorf("%w: log %d differs from the receipt", errReplayMismatch, i)
+			}
+		}
+	}
+	return nil
 }

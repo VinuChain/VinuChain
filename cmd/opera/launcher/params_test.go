@@ -35,9 +35,7 @@ func TestDefaultBootnodesUseNetworkNames(t *testing.T) {
 
 // TestAllowedOperaGenesisTestnet20260711Preset pins the post-SfcV2Patch9
 // regenerated testnet genesis (history through epoch 6119 / block 1,529,442)
-// as a trusted preset, so fresh installs under v2.0.44+ rules can bootstrap
-// without --genesis.allowExperimental and without re-staging Patch7/8/9 at a
-// wrong replay seal.
+// as a known preset that this binary refuses for fresh installs.
 func TestAllowedOperaGenesisTestnet20260711Preset(t *testing.T) {
 	require := require.New(t)
 
@@ -149,9 +147,6 @@ func TestStoredStateRequirementsTestnet(t *testing.T) {
 		"SfcV2Patch9": 1529443,
 	}, blocks)
 
-	// Only the newest activation may be pending, so a node inside epoch 6118
-	// (SfcV2Patch9 staged, activating at the canonical 6118→6119 seal) is
-	// still resumable.
 	// 6119, not 6118: this binary stages SfcV2Patch10, whose live activation
 	// is not pinned yet (StagesUnpinned), so the floor is the newest pin
 	// itself — a datadir inside epoch 6118 would co-stage Patch9+Patch10 at
@@ -169,7 +164,7 @@ func TestStoredStateRequirementsTestnet(t *testing.T) {
 	}
 
 	// Every superseded preset must point fresh installs at the same
-	// replacement genesis its OWN lineage's stored-state requirement names.
+	// bootstrap source named by its own lineage's stored-state requirement.
 	// Matching on GenesisID matters now that both mainnet and testnet have
 	// superseded presets with different bootstrap pointers — comparing every
 	// preset against the testnet requirement would demand mainnet operators
@@ -189,7 +184,7 @@ func TestStoredStateRequirementsTestnet(t *testing.T) {
 		require.NotNil(req,
 			"superseded preset %q has no stored-state requirement for its lineage", preset.Name)
 		require.Equal(req.Bootstrap, preset.SupersededBy,
-			"superseded preset %q must name its own requirement's bootstrap genesis", preset.Name)
+			"superseded preset %q must name its own requirement's bootstrap source", preset.Name)
 	}
 }
 

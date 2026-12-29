@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"math/big"
 	"strings"
@@ -123,13 +124,25 @@ type replayEnv struct {
 	reverter    common.Address // always reverts
 	stakeReader common.Address // reads the total stake of the SFC contract
 	blockReader common.Address // returns the gas limit, the base fee and the gas price
+	baseFeeLog  common.Address // logs the base fee, instead of returning it
 	looper      common.Address // uses all gas
+	caller      common.Address // passes the base fee to a call that ignores it
 }
 
 func newReplayEnv(t *testing.T) *replayEnv {
 	logger.SetTestMode(t)
 	env := &replayEnv{testEnv: newTestEnv(2, 1)}
 	t.Cleanup(env.Close)
+	firstEpoch := env.store.GetEpoch()
+
+	// deployed first, so caller's own code below can call it by address
+	var ignorer common.Address
+	{
+		receipts, err := env.ApplyTxs(time.Second, env.Contract(1, common.Big0, "0x600180600b6000396000f3"+"00"))
+		require.NoError(t, err)
+		require.Equal(t, types.ReceiptStatusSuccessful, receipts[0].Status)
+		ignorer = receipts[0].ContractAddress
+	}
 
 	var payback common.Address
 	for _, contract := range []struct {
@@ -141,7 +154,11 @@ func newReplayEnv(t *testing.T) *replayEnv {
 		{&env.reverter, "0x6460006000fd6000526005601bf3"},
 		{&env.stakeReader, "0x602880600b6000396000f3" + "638b0e9f3f600052600060006004601c73" + sfc.ContractAddress.Hex()[2:] + "5afa00"},
 		{&env.blockReader, "0x601180600b6000396000f3" + "45600052486020523a60405260606000f3"},
+		{&env.baseFeeLog, "0x600a80600b6000396000f3" + "4860005260206000a000"},
 		{&env.looper, "0x600480600b6000396000f3" + "5b600056"},
+		// stores BASEFEE in memory and calls ignorer with it as the only input,
+		// so nothing in its receipt, logs or state depends on its value
+		{&env.caller, "0x602680600b6000396000f3" + "486000526000600060206000600073" + ignorer.Hex()[2:] + "5af100"},
 	} {
 		receipts, err := env.ApplyTxs(time.Second, env.Contract(1, common.Big0, contract.code))
 		require.NoError(t, err)
@@ -152,7 +169,9 @@ func newReplayEnv(t *testing.T) *replayEnv {
 	// read the payback stakes from the first contract, so that fees are refunded
 	env.changeRules(func(rules *opera.Rules) { rules.Economy.QuotaCacheAddress = payback })
 	// and record an epoch before the first one, which lasted 1000 seconds
-	bs, es := env.store.GetHistoryBlockEpochState(env.store.GetEpoch())
+	// relative to the first epoch: the setup above can seal an epoch, and
+	// overwriting a real epoch's history makes later block votes invalid
+	bs, es := env.store.GetHistoryBlockEpochState(firstEpoch)
 	require.NotNil(t, es)
 	es.Epoch--
 	es.EpochStart = es.PrevEpochStart + inter.Timestamp(1000*time.Second)
@@ -552,8 +571,17 @@ func TestTraceReplayWithoutEpochState(t *testing.T) {
 	require.Greater(t, env.store.GetEpoch(), epoch)
 	require.NoError(t, env.store.table.BlockEpochStateHistory.Delete(epoch.Bytes()))
 	env.store.cache.BlockEpochStateHistory.Remove(epoch)
-	requireNoTraces(t, env.testEnv, env.EthAPI, block, "rules of epoch")
+	// the parent is in the same epoch; the whole message tells the two checks apart
+	requireNoTraces(t, env.testEnv, env.EthAPI, block, fmt.Sprintf("the rules of epoch %d are not available", epoch))
 }
+
+// A replay needs the parent's own rules too, not only the block's: see
+// TestProcessingBaseFeeWithoutParentEpochState in block_replay_test.go.
+// processingBaseFee's new check runs unconditionally, before any replay
+// candidate is built, so it errors out before the ambiguity comparison (which
+// needs more than one candidate) could ever run: a block whose parent's epoch
+// history is missing never reaches that comparison, with or without an
+// otherwise-ambiguous fee.
 
 // A newer release can process blocks before the Elemont upgrade is active. A
 // replay tries that only for blocks close to the upgrade.
@@ -566,11 +594,13 @@ func TestTraceReplayBeforeElemont(t *testing.T) {
 	before := env.store.GetRules().Upgrades
 	after := before
 	after.Elemont = true
-	check := func(block *evmcore.EvmBlock, processed *txtrace.Store) {
+	check := func(block *evmcore.EvmBlock, processed *txtrace.Store, wantReplays int) {
 		n, recorded := idx.Block(block.NumberU64()), env.store.GetUpgradeHeights()
 		defer setUpgrades(env.testEnv, recorded...)
 		setUpgrades(env.testEnv, opera.UpgradeHeight{Upgrades: before}, opera.UpgradeHeight{Upgrades: after, Height: n + upgradeDistance - 1})
-		requireSameTracesAfter(t, 2, env.testEnv, block, processed)
+		// the old combination, the new one, and, only when the computed fee
+		// actually differs from the flat one, v2.0.2-elemont's too
+		requireSameTracesAfter(t, wantReplays, env.testEnv, block, processed)
 
 		// other blocks return the error at once
 		for _, heights := range [][]opera.UpgradeHeight{
@@ -586,13 +616,65 @@ func TestTraceReplayBeforeElemont(t *testing.T) {
 			require.Equal(t, 1, *replays)
 		}
 	}
+	// the computed fee equals the flat one here: only two candidates, not three
 	block, processed := env.processBlock(t, time.Second, callTx(t, env.testEnv, env.stakeReader), callTx(t, env.testEnv, env.stakeReader))
-	check(block, processed)
+	require.Zero(t, block.BaseFee.Cmp(env.store.GetRules().Economy.MinGasPrice), "flat base fee")
+	check(block, processed, 2)
 	block, processed = env.processEvents(t, time.Second,
 		types.Transactions{callTxWithGas(t, env.testEnv, env.looper, maxGasLimit)},
 		types.Transactions{dynamicFeeCallTx(t, env.testEnv, env.blockReader)})
 	require.Equal(t, 1, block.BaseFee.Cmp(env.store.GetRules().Economy.MinGasPrice), "raised base fee")
-	check(block, processed)
+	check(block, processed, 3)
+}
+
+// A contract can pass BASEFEE to another call that doesn't log or return it,
+// so a wrong base fee isn't caught by the receipt, the logs or the state root
+// either. Close to an upgrade, where more than one base fee is tried, this
+// must still be caught, by comparing the matching candidates' traces instead.
+func TestTraceReplayAmbiguousBaseFee(t *testing.T) {
+	env := newReplayEnv(t)
+	env.changeRules(func(rules *opera.Rules) { rules.Blocks.MaxBlockGas = 8000000 })
+	block, _ := env.processEvents(t, time.Second,
+		types.Transactions{callTxWithGas(t, env.testEnv, env.looper, maxGasLimit)},
+		types.Transactions{callTx(t, env.testEnv, env.caller)})
+	require.Equal(t, 1, block.BaseFee.Cmp(env.store.GetRules().Economy.MinGasPrice), "raised base fee")
+
+	n, before := idx.Block(block.NumberU64()), env.store.GetRules().Upgrades
+	setUpgrades(env.testEnv, opera.UpgradeHeight{Upgrades: before}, opera.UpgradeHeight{Upgrades: before, Height: n + upgradeDistance - 1})
+
+	env.store.txtraceStore = newTraceStore()
+	backend, replays := countReplays(env.testEnv)
+	_, err := ethapi.NewPublicTxTraceAPI(backend).Block(context.Background(), numberOf(block))
+	require.ErrorContains(t, err, "matches more than one way to run it")
+	require.Equal(t, 2, *replays)
+
+	// not only trace_block: every way to ask for this block's traces must
+	// refuse the same way, and save nothing.
+	requireNoTraces(t, env.testEnv, env.EthAPI, block, "matches more than one way to run it")
+}
+
+// A legacy transaction's gas use doesn't depend on the base fee, and a log
+// isn't part of the state root, so a wrong base fee a contract only logs
+// isn't caught by any of those. Far from a recorded upgrade, the replay
+// tries only the flat base fee, which is wrong once the parent is busy
+// enough to raise it; this must still be caught, by the log instead.
+func TestTraceReplayLegacyLogsWrongBaseFee(t *testing.T) {
+	env := newReplayEnv(t)
+	env.changeRules(func(rules *opera.Rules) {
+		rules.Upgrades.Elemont = false
+		rules.Blocks.MaxBlockGas = 8000000
+	})
+	block, _ := env.processEvents(t, time.Second,
+		types.Transactions{callTxWithGas(t, env.testEnv, env.looper, maxGasLimit)},
+		types.Transactions{callTx(t, env.testEnv, env.baseFeeLog)})
+	require.Equal(t, 1, block.BaseFee.Cmp(env.store.GetRules().Economy.MinGasPrice), "raised base fee")
+	require.False(t, env.EthAPI.closeToUpgrade(idx.Block(block.NumberU64()), func(_, _ opera.Upgrades) bool { return true }), "no retry available")
+
+	env.store.txtraceStore = newTraceStore()
+	backend, replays := countReplays(env.testEnv)
+	_, err := ethapi.NewPublicTxTraceAPI(backend).Block(context.Background(), numberOf(block))
+	require.ErrorContains(t, err, "state mismatch")
+	require.Equal(t, 1, *replays)
 }
 
 // oldStakeReads makes the stake reads of release v2.0.0-rc.1, see
@@ -643,7 +725,7 @@ func TestTraceReplayOfOldReleases(t *testing.T) {
 		name    string
 		elemont bool
 		replays int // of a block close to an upgrade
-	}{{"v2.0.0-rc.1", false, 1}, {"before v2.0.10-elemont", true, 2}} {
+	}{{"v2.0.0-rc.1", false, 1}, {"before v2.0.3-elemont", true, 2}} {
 		t.Run(test.name, func(t *testing.T) { testTraceReplayOfOldRelease(t, test.elemont, test.replays) })
 	}
 }
@@ -726,6 +808,80 @@ func testTraceReplayOfOldRelease(t *testing.T, elemont bool, wantReplays int) {
 		require.ErrorContains(t, err, "state mismatch")
 		require.Equal(t, 1, *replays)
 	}
+}
+
+// v2.0.2-elemont also ran before the chain's rules recorded the Elemont
+// upgrade: the new stake reads, but still the flat base fee. Close to the
+// recorded upgrade, the replay must try that combination too, not only the
+// one release before it used.
+func TestTraceReplayOfElemontTransition(t *testing.T) {
+	env := newReplayEnv(t)
+	env.changeRules(func(rules *opera.Rules) {
+		rules.Upgrades.Elemont = false
+		rules.Blocks.MaxBlockGas = 8000000
+	})
+	block, _ := env.processEvents(t, time.Second,
+		types.Transactions{callTxWithGas(t, env.testEnv, env.looper, maxGasLimit)},
+		types.Transactions{callTx(t, env.testEnv, env.stakeReader), callTx(t, env.testEnv, env.stakeReader), dynamicFeeCallTx(t, env.testEnv, env.blockReader)})
+	require.Len(t, block.Transactions, 3)
+	number, rules := idx.Block(block.NumberU64()), env.store.GetRules()
+	readStakes := env.paybackCache.BlockStakeReads(rules) // v2.0.2-elemont's reads, the current ones
+
+	// process the block again as v2.0.2-elemont did: the current reads, flat fee
+	statedb, err := env.store.evm.StateDB(env.store.GetBlock(number - 1).Root)
+	require.NoError(t, err)
+	header := block.Header()
+	header.GasLimit, header.BaseFee = math.MaxUint64, rules.Economy.MinGasPrice
+	config := env.store.GetEvmChainConfig()
+	signer := gsignercache.Wrap(types.MakeSigner(config, header.Number))
+	receipts, gasUsed := make(types.Receipts, len(block.Transactions)), uint64(0)
+	for i, tx := range block.Transactions {
+		msg, err := evmcore.TxAsMessage(tx, signer, header.BaseFee)
+		require.NoError(t, err)
+		statedb.Prepare(tx.Hash(), i)
+		evm := vm.NewEVM(evmcore.NewEVMBlockContext(header, env.EthAPI.state, nil), evmcore.NewEVMTxContext(msg), statedb, config, opera.DefaultVMConfig)
+		readStakes(msg.From(), evm)
+		result, err := evmcore.ApplyMessage(evm, msg, new(evmcore.GasPool).AddGas(math.MaxUint64), big.NewInt(1000))
+		require.NoError(t, err)
+		require.NoError(t, result.Err)
+		statedb.Finalise(true)
+		gasUsed += result.UsedGas
+		receipts[i] = &types.Receipt{
+			Type: tx.Type(), Status: types.ReceiptStatusSuccessful, CumulativeGasUsed: gasUsed, GasUsed: result.UsedGas,
+			FeeRefund: result.FeeRefund, TxHash: tx.Hash(), BlockHash: block.Hash, BlockNumber: block.Number, TransactionIndex: uint(i),
+		}
+	}
+	require.NotEqual(t, receipts[0].GasUsed, receipts[1].GasUsed) // the current reads make only the first call read the stake
+
+	after := rules.Upgrades
+	after.Elemont = true // the chain's rules record this upgrade next
+	upgrade := opera.UpgradeHeight{Upgrades: after, Height: number}
+	setUpgrades(env.testEnv, opera.UpgradeHeight{Upgrades: rules.Upgrades}, upgrade)
+	requireNoTraces(t, env.testEnv, &replayBackend{
+		EthAPIBackend:  env.EthAPI,
+		changeReceipts: func(stored types.Receipts) { copy(stored, receipts) },
+	}, block, "state mismatch") // the state root is still that of the real release
+
+	stored := env.store.GetBlock(number)
+	stored.Root, stored.GasUsed = hash.Hash(statedb.IntermediateRoot(true)), gasUsed
+	env.store.SetBlock(number, stored)
+	env.store.evm.SetReceipts(number, receipts)
+	env.forgetBlock(block)
+
+	env.store.txtraceStore = newTraceStore()
+	backend, replays := countReplays(env.testEnv)
+	api := ethapi.NewPublicTxTraceAPI(backend)
+	_, err = api.Block(context.Background(), numberOf(block))
+	require.NoError(t, err)
+	require.Equal(t, 3, *replays) // the old combination, the new one, and v2.0.2-elemont's
+
+	// far from the recorded upgrade, there is only one replay, and it mismatches
+	upgrade.Height = number + upgradeDistance
+	setUpgrades(env.testEnv, opera.UpgradeHeight{Upgrades: rules.Upgrades}, upgrade)
+	env.store.txtraceStore, *replays = newTraceStore(), 0
+	_, err = api.Block(context.Background(), numberOf(block))
+	require.ErrorContains(t, err, "state mismatch")
+	require.Equal(t, 1, *replays)
 }
 
 // A replay whose results differ from the block returns an error, and no trace of
@@ -906,6 +1062,31 @@ func TestTraceReplayKeepsSavedTraces(t *testing.T) {
 			}
 		}
 	}
+}
+
+// A request whose own time limit already passed doesn't still write what it
+// computed: TxTraceSave checks that itself, not only its callers.
+func TestTxTraceSaveChecksTimeLimit(t *testing.T) {
+	env := newReplayEnv(t)
+	env.store.txtraceStore = newTraceStore()
+	h := common.Hash{1}
+
+	data := []byte("[]") // a validly encoded, if empty, list of traces
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := env.EthAPI.TxTraceSave(ctx, h, data)
+	require.ErrorIs(t, err, context.Canceled)
+
+	stored, err := env.EthAPI.TxTraceByHash(context.Background(), h)
+	require.NoError(t, err)
+	require.Nil(t, stored, "a cancelled save must not have written anything")
+
+	// an ordinary request still saves normally
+	require.NoError(t, env.EthAPI.TxTraceSave(context.Background(), h, data))
+	stored, err = env.EthAPI.TxTraceByHash(context.Background(), h)
+	require.NoError(t, err)
+	require.NotNil(t, stored)
 }
 
 // The EvmWriter contract of block processing changes with the rules, so a replay

@@ -2,7 +2,7 @@ package gossip
 
 // Simple ballot contract
 //go:generate bash -c "docker run --rm -v $(pwd)/contract/ballot:/src -v $(pwd)/contract:/dst ethereum/solc:0.5.12 -o /dst/solc/ --optimize --optimize-runs=2000 --bin --abi --allow-paths /src --overwrite /src/Ballot.sol"
-//go:generate go run github.com/ethereum/go-ethereum/cmd/abigen --bin=contract/solc/Ballot.bin --abi=contract/solc/Ballot.abi --pkg=ballot --type=Contract --out=contract/ballot/contract_legacy.go
+//go:generate go run github.com/ethereum/go-ethereum/cmd/abigen --bin=contract/solc/Ballot.bin --abi=contract/solc/Ballot.abi --pkg=ballot --type=Ballot --out=contract/ballot/Ballot.go
 
 import (
 	"math/big"
@@ -50,7 +50,8 @@ func BenchmarkBallotTxsProcessing(b *testing.B) {
 		txs := make([]*types.Transaction, 0, count-1)
 		flushTxs := func() {
 			if len(txs) != 0 {
-				_, _ = env.ApplyTxs(nextEpoch, txs...)
+				_, err := env.ApplyTxs(nextEpoch, txs...)
+				require.NoError(err)
 			}
 			txs = txs[:0]
 		}

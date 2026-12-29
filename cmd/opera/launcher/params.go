@@ -178,7 +178,7 @@ var (
 		// SfcV2Patch7/8/9 activations (epochs 6016/6117/6118), so a replay
 		// re-stages them at the wrong seal and diverges. SupersededBy keeps
 		// it trusted for already-initialized datadirs while refusing fresh
-		// installs; use the 2026-07-11 genesis below for new installs.
+		// installs, which must start from a post-Patch10 snapshot.
 		{
 			Name:   "VinuChain testnet with history (2026-04-19)",
 			Header: vinuChainTestnetHeader,
@@ -194,9 +194,7 @@ var (
 		// Regenerated post-SfcV2Patch9 (v2.0.44-elemont) from the published
 		// testnet-chaindata-v2.0.44-elemont-20260708T163957Z-clean snapshot;
 		// covers the SfcV2Patch7 (epoch 6016 seal), SfcV2Patch8 (6117), and
-		// SfcV2Patch9 (6118) activations, so fresh installs under v2.0.44+
-		// rules stage nothing during replay and stay on the live chain's
-		// epoch-state hashes. Replaces the 2026-04-19 genesis, which forked
+		// SfcV2Patch9 (6118) activations. Replaces the 2026-04-19 genesis, which forked
 		// two community validators (17/18) crossing the Patch7 seal.
 		// Distributed at:
 		//   https://vinu-blockchain-genesis.s3.amazonaws.com/vitainu-genesis-testnet-20260711.g
@@ -235,13 +233,13 @@ var (
 	// fakenet (content-derived GenesisID).
 	//
 	// Testnet: this binary hardcodes SfcV2Patch7/8/9 (live activations at
-	// epochs 6017/6118/6119) AND SfcV2Patch10, which has NOT yet activated on
-	// the live chain. A datadir that disagrees with the pinned history
+	// epochs 6017/6118/6119), which are pinned below, AND SfcV2Patch10, which
+	// isn't pinned here. A datadir that disagrees with the pinned history
 	// activated flags at a local seal the live chain never performed — this
 	// is how testnet validators 17 and 18 forked on 2026-06-21 — and a
 	// datadir stopped below epoch 6118 would activate several at once at its
-	// next seal and fork the same way. Both must restore a snapshot or
-	// bootstrap from the current genesis.
+	// next seal and fork the same way. Both must restore a post-Patch10
+	// snapshot.
 	//
 	// NOTE (SfcV2Patch10 rollout window): a node stopped inside epoch 6118
 	// was resumable on the v2.0.44-46 binaries (only Patch9 remained). On
@@ -253,23 +251,22 @@ var (
 	// below (follow-up release, same rule as Patch7/8/9 — never in the
 	// release that first stages it, which would refuse the pre-seal fleet).
 	//
-	// Mainnet and staging carry no requirement: their ELEMONT-era
-	// activations have not rolled out yet, so a pre-activation datadir is
-	// legitimately below every seal. Add an entry for those lineages as part
-	// of the mainnet upgrade rollout, once the activation epochs are
-	// historical fact — never at the release that first stages them, which
-	// would refuse the whole pre-seal fleet.
+	// Mainnet: every ELEMONT-era activation (2026-08-29/30, epochs 7889 to
+	// 7893) is pinned at the epoch and block it took effect.
+	// TestStoredStateRequirementsMainnet holds the same values.
 	//
-	// PaybackV2 is in that same bucket and is worth naming, because unlike
-	// the SfcV2 patches it is not only a bytecode reflash: activation
-	// rewrites Economy.QuotaCacheAddress into the sealed epoch state
-	// (gossip/block_processor.go rebindPaybackV2), so a datadir that crosses
-	// the edge locally at the wrong epoch diverges in persisted rules, not
-	// just in contract code. The 2026-08-29 release is the one that first
-	// stages it on mainnet, so it gets NO entry here. The follow-up release
-	// pins all five mainnet activations — SfcV2, Elemont,
-	// ElemontPubkeyValidation, PaybackV2 and the EVM forks — at the epochs
-	// they actually sealed at, alongside testnet's SfcV2Patch10 pin.
+	// PaybackV2 is worth naming, because unlike the SfcV2 patches it is not
+	// only a bytecode reflash: activation rewrites Economy.QuotaCacheAddress
+	// into the sealed epoch state (gossip/block_processor.go
+	// rebindPaybackV2), so a datadir that crosses the edge locally at the
+	// wrong epoch diverges in persisted rules, not just in contract code.
+	//
+	// Staging carries no requirement: its ELEMONT-era activations have not
+	// rolled out yet, so a pre-activation datadir is legitimately below every
+	// seal. Add its entry once the activation epochs are historical fact.
+	//
+	// For any network, never pin an upgrade in the release that first stages
+	// it: that would refuse every node that has not reached the seal yet.
 	StoredStateRequirements = []StoredStateRequirement{
 		{
 			GenesisID:   vinuChainMainnetHeader.GenesisID,

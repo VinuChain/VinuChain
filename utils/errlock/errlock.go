@@ -2,7 +2,6 @@ package errlock
 
 import (
 	"io"
-
 	"os"
 	"path"
 

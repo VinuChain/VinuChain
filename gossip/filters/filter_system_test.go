@@ -222,6 +222,40 @@ func TestBlockSubscription(t *testing.T) {
 	}
 }
 
+// TestSubscriptionLimit checks that the 1001st subscription is rejected, and that
+// only removing an installed one makes room.
+func TestSubscriptionLimit(t *testing.T) {
+	t.Parallel()
+
+	es := NewEventSystem(newTestBackend())
+	defer es.blocksSub.Unsubscribe() // stops the event loop
+
+	subscribe := func(wantRejected bool) *Subscription {
+		t.Helper()
+		sub := es.SubscribeNewHeads(make(chan *types.Header))
+		rejected := false
+		select {
+		case err := <-sub.Err():
+			rejected = err != nil
+		default:
+		}
+		if rejected != wantRejected {
+			t.Fatalf("subscription rejected: %v, want %v", rejected, wantRejected)
+		}
+		return sub
+	}
+
+	first := subscribe(false)
+	for range 999 {
+		subscribe(false)
+	}
+	subscribe(true).Unsubscribe() // was never installed, so it frees no place
+	subscribe(true)
+	first.Unsubscribe()
+	subscribe(false)
+	subscribe(true)
+}
+
 // TestPendingTxFilter tests whether pending tx filters retrieve all pending transactions that are posted to the event mux.
 func TestPendingTxFilter(t *testing.T) {
 	t.Parallel()

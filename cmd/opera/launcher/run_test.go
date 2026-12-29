@@ -3,7 +3,6 @@ package launcher
 import (
 	"context"
 	"fmt"
-
 	"os"
 	"strings"
 	"testing"

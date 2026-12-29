@@ -7,10 +7,9 @@ import (
 	"github.com/Fantom-foundation/lachesis-base/inter/idx"
 )
 
-// This interface is used by the QuotaService to get information about the chain
-// It can be implemented by wraped gossip.Store with additional methods
+// Store is the chain data that PaybackCache reads. It is an interface because
+// importing gossip here would be an import cycle. gossip.PaybackStore implements it.
 type Store interface {
-	// GetLatestBlockIndex() returns the latest block index
 	GetLatestBlockIndex() uint64
 	GetHistoryEpochState(i idx.Epoch) *iblockproc.EpochState
 	GetRules() opera.Rules

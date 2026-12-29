@@ -95,14 +95,8 @@ func TestLatestContractBinSupersedesPatch7(t *testing.T) {
 	}
 }
 
-// TestEnforcePatch7StartupCheck_PassesWithRealBytecode proves the binary startup
-// check does not log.Crit (panic) with the compiled-in Cycle-162 reward-cursor
-// asset in place — i.e. this build is shippable.
+// The startup check stops the process when the compiled-in bytecode is wrong, so this
+// test passes when the call returns.
 func TestEnforcePatch7StartupCheck_PassesWithRealBytecode(t *testing.T) {
-	defer func() {
-		if r := recover(); r != nil {
-			t.Fatalf("EnforcePatch7StartupCheck panicked with the real bytecode in place: %v", r)
-		}
-	}()
 	EnforcePatch7StartupCheck()
 }

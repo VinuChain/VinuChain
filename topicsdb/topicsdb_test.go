@@ -103,9 +103,7 @@ func TestIndexSearchMultyVariants(t *testing.T) {
 	}
 
 	index, err := New(memorydb.NewProducer(""))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 
 	for _, l := range testdata {
 		err := index.Push(l)
@@ -229,9 +227,7 @@ func TestIndexSearchShortCircuits(t *testing.T) {
 	}
 
 	index, err := New(memorydb.NewProducer(""))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 
 	for _, l := range testdata {
 		err := index.Push(l)
@@ -290,9 +286,7 @@ func TestIndexSearchSingleVariant(t *testing.T) {
 	topics, recs, topics4rec := genTestData(100)
 
 	index, err := New(memorydb.NewProducer(""))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 
 	for _, rec := range recs {
 		err := index.Push(rec)
@@ -363,9 +357,7 @@ func TestIndexSearchSimple(t *testing.T) {
 	}
 
 	index, err := New(memorydb.NewProducer(""))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 
 	for _, l := range testdata {
 		err := index.Push(l)
@@ -423,9 +415,7 @@ func TestMaxTopicsCount(t *testing.T) {
 	}
 
 	index, err := New(memorydb.NewProducer(""))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	err = index.Push(testdata)
 	require.NoError(t, err)
 
