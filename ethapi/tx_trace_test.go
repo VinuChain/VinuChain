@@ -168,7 +168,11 @@ func TestFilterWorkerCancelledWhileSending(t *testing.T) {
 	select {
 	case <-done:
 	case <-time.After(10 * time.Second):
-		<-results // release the worker
+		select { // release the worker, if it is still sending
+		case <-results:
+		case <-done:
+		case <-time.After(time.Second):
+		}
 		t.Fatal("the worker did not stop when the request was cancelled")
 	}
 
@@ -230,7 +234,11 @@ func TestFilterStopsAfterAnError(t *testing.T) {
 		read.Add(1)
 		switch n {
 		case 1: // fails while the other worker is busy
-			<-sibling
+			select {
+			case <-sibling:
+			case <-time.After(10 * time.Second):
+				t.Error("the other worker did not start")
+			}
 			return wantErr
 		case 2:
 			close(sibling)
@@ -260,6 +268,31 @@ func TestFilterCancelledInTheLastBlock(t *testing.T) {
 
 		require.ErrorIs(t, err, context.Canceled, "count %d", count)
 	}
+}
+
+// secondBlockFails has a saved trace in its first block and no second block.
+type secondBlockFails struct{ *cachedBlockBackend }
+
+func (b secondBlockFails) BlockByNumber(_ context.Context, n rpc.BlockNumber) (*evmcore.EvmBlock, error) {
+	if n > 1 {
+		return nil, errors.New("block read")
+	}
+	return b.block, nil
+}
+
+// Once the count is reached, trace_filter must not read further blocks.
+func TestFilterStopsAtTheCount(t *testing.T) {
+	block := &evmcore.EvmBlock{
+		EvmHeader:    evmcore.EvmHeader{Number: big.NewInt(42)},
+		Transactions: types.Transactions{types.NewTransaction(0, common.Address{}, common.Big0, 21000, common.Big1, nil)},
+	}
+	from, to := rpc.BlockNumberOrHashWithNumber(1), rpc.BlockNumberOrHashWithNumber(2)
+	api := NewPublicTxTraceAPI(secondBlockFails{&cachedBlockBackend{block: block, cancel: func() {}}})
+
+	traces, err := api.Filter(context.Background(), FilterArgs{FromBlock: &from, ToBlock: &to, Count: 1})
+
+	require.NoError(t, err)
+	require.Len(t, *traces, 1)
 }
 
 // receiptMismatchBackend is a minimal Backend stub for TestTraceBlock_ReceiptCountMismatch.

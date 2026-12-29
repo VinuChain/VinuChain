@@ -54,6 +54,13 @@ func NewPublicTxTraceAPI(b Backend) *PublicTxTraceAPI {
 	return &PublicTxTraceAPI{b}
 }
 
+// ReplayTxTimeout limits the replay of one transaction. It is a variable so that
+// tests can shorten it.
+var ReplayTxTimeout = 5 * time.Second
+
+// errReplayCutOff means that a replay was stopped before the transaction ended.
+var errReplayCutOff = errors.New("timeout when replaying tx")
+
 // traceTx executes a single transaction with the trace logger enabled.
 func (s *PublicTxTraceAPI) traceTx(
 	ctx context.Context, blockCtx vm.BlockContext, msg types.Message,
@@ -67,7 +74,7 @@ func (s *PublicTxTraceAPI) traceTx(
 	cfg.NoBaseFee = true
 
 	var cancel context.CancelFunc
-	ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
+	ctx, cancel = context.WithTimeout(ctx, ReplayTxTimeout)
 	defer cancel()
 
 	txTracer.SetTx(tx.Hash())
@@ -102,6 +109,11 @@ func (s *PublicTxTraceAPI) traceTx(
 	if stateErr := state.Error(); stateErr != nil {
 		return nil, stateErr
 	}
+	// A transaction that was cut off leaves a wrong state for the ones after it.
+	if vmenv.Cancelled() || ctx.Err() != nil {
+		log.Warn("EVM was canceled due to timeout when replaying transaction", "txHash", tx.Hash().String())
+		return nil, errReplayCutOff
+	}
 	if err != nil {
 		errTrace := txtrace.GetErrorTraceFromMsg(&msg, block.Hash, *block.Number, tx.Hash(), index, err)
 		at := []txtrace.ActionTrace{*errTrace}
@@ -110,10 +122,6 @@ func (s *PublicTxTraceAPI) traceTx(
 			return nil, fmt.Errorf("state mismatch replaying tx %s: failed but receipt shows success", tx.Hash().String())
 		}
 		return &at, nil
-	}
-	if vmenv.Cancelled() {
-		log.Warn("EVM was canceled due to timeout when replaying transaction", "txHash", tx.Hash().String())
-		return nil, fmt.Errorf("timeout when replaying tx")
 	}
 	if result != nil && result.Err != nil {
 		if len(*traceActions) == 0 {
@@ -222,6 +230,9 @@ func (s *PublicTxTraceAPI) traceBlock(ctx context.Context, block *evmcore.EvmBlo
 					// transactions after it run on the wrong state.
 					if ctxErr := ctx.Err(); ctxErr != nil {
 						return nil, fmt.Errorf("cannot replay tx %s: %w", tx.Hash().String(), ctxErr)
+					}
+					if errors.Is(err, errReplayCutOff) {
+						return nil, fmt.Errorf("cannot replay tx %s: %w", tx.Hash().String(), err)
 					}
 					if err != nil {
 						log.Debug("Cannot get transaction trace", "txHash", tx.Hash().String(), "err", err.Error())
@@ -559,6 +570,9 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 								traceAdded++
 							}
 							traceCount++
+							if traceAdded == args.Count {
+								break blocks // don't read blocks that the answer doesn't need
+							}
 						}
 					} else {
 						break blocks
@@ -613,8 +627,8 @@ func filterWorker(id int,
 
 	for i := range blocks {
 		current = i
-		// Skip the queued blocks. A replay that already runs is not
-		// interrupted, so it can't save a partial trace.
+		// Skip the queued blocks. Closing stop doesn't interrupt a replay that
+		// runs; a failure also cancels ctx, which does.
 		select {
 		case <-stop:
 			return

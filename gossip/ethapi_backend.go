@@ -546,12 +546,14 @@ func (b *EthAPIBackend) GetBlockContext(header *evmcore.EvmHeader) vm.BlockConte
 }
 
 // GetPaybackBalance returns the available payback (fee-refund quota) for the
-// given address at the requested block. The call runs four SFC / payback-proxy
+// given address at the requested block. The call runs five SFC / payback-proxy
 // StaticCalls against a freshly constructed EVM primed at the target block.
 //
 // Returns zero for unknown addresses, for networks where Podgorica is not
 // active, and for addresses staking below the minimum. Errors bubble up from
-// StateAndHeaderByNumberOrHash (e.g. pruned historical state) unchanged.
+// StateAndHeaderByNumberOrHash (e.g. pruned historical state) unchanged. A
+// failed read of the state during the calls is returned too, instead of the
+// result that follows from it.
 func (b *EthAPIBackend) GetPaybackBalance(ctx context.Context, addr common.Address, blockNrOrHash *rpc.BlockNumberOrHash) (*big.Int, error) {
 	if b.svc.paybackCache == nil {
 		return new(big.Int), nil

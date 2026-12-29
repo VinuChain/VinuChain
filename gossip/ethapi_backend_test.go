@@ -189,7 +189,6 @@ func TestPoolReadErrorsReachRPCClient(t *testing.T) {
 	require.NoError(err)
 }
 
-// recordErrorLogs returns the messages logged at error level from now on.
 // cancelOnReceipts cancels the request when a replay reads the receipts.
 type cancelOnReceipts struct {
 	*EthAPIBackend
@@ -201,6 +200,7 @@ func (b cancelOnReceipts) GetReceiptsByNumber(ctx context.Context, n rpc.BlockNu
 	return b.EthAPIBackend.GetReceiptsByNumber(ctx, n)
 }
 
+// recordErrorLogs returns the messages logged at error level from now on.
 func recordErrorLogs(t *testing.T) func() []string {
 	var (
 		mu   sync.Mutex
@@ -293,6 +293,8 @@ func TestStateReadErrorsInReplaysAndPayback(t *testing.T) {
 		must.NoError(err)
 		return crypto.Keccak256Hash(proof[len(proof)-1])
 	}
+	// while the database is healthy: subtests leave a failing one behind
+	contractNode := node(parent, contract)
 	failing := func(nodes ...common.Hash) func(common.Hash) bool {
 		return func(key common.Hash) bool {
 			for _, n := range nodes {
@@ -380,9 +382,10 @@ func TestStateReadErrorsInReplaysAndPayback(t *testing.T) {
 					require.Equal(tx.Hash(), trace.TransactionHash)
 					require.Empty(trace.Error)
 					require.NotNil(trace.Result)
+					require.NotNil(trace.Result.Output)
 					if tx == call {
 						require.Equal(answer, *trace.Result.Output)
-					} else if trace.Result.Output != nil {
+					} else {
 						require.Empty(*trace.Result.Output)
 					}
 					// later requests answer from the saved trace
@@ -427,8 +430,21 @@ func TestStateReadErrorsInReplaysAndPayback(t *testing.T) {
 			require.Empty(t, saved)
 		}
 	})
+	t.Run("a transaction that runs too long saves nothing", func(t *testing.T) {
+		env.store.evm.EvmState = state.NewDatabase(env.store.evm.EvmDb)
+		env.store.txtraceStore = txtrace.NewStore(memorydb.New())
+		defer func(d time.Duration) { ethapi.ReplayTxTimeout = d }(ethapi.ReplayTxTimeout)
+		ethapi.ReplayTxTimeout = 0
+		_, err := traces.Block(ctx, block)
+		require.ErrorContains(t, err, "timeout when replaying tx")
+		for _, tx := range []*types.Transaction{transfer, call} {
+			saved, err := env.store.txtraceStore.GetTx(tx.Hash())
+			require.NoError(t, err)
+			require.Empty(t, saved)
+		}
+	})
 	t.Run("trace_filter with a damaged node", func(t *testing.T) {
-		env.store.evm.EvmState = state.NewDatabase(damagedReads{env.store.evm.EvmDb, failing(node(parent, contract))})
+		env.store.evm.EvmState = state.NewDatabase(damagedReads{env.store.evm.EvmDb, failing(contractNode)})
 		env.store.txtraceStore = txtrace.NewStore(memorydb.New())
 		_, err := traces.Filter(ctx, ethapi.FilterArgs{FromBlock: &block, ToBlock: &block})
 		require.ErrorContains(t, err, "trace_filter worker crashed")
