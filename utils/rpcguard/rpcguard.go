@@ -12,7 +12,7 @@ import (
 	"github.com/ethereum/go-ethereum/rpc"
 )
 
-var errNotExternal = errors.New("debug method not available over external RPC")
+var errDebugDisabled = errors.New("debug method is disabled while the HTTP or WebSocket server offers debug")
 
 // publicModules are the modules that a server offers if none are configured,
 // apart from admin.
@@ -20,11 +20,11 @@ var publicModules = []string{"abft", "dag", "eth", "net", "trace", "txpool", "vc
 
 // RemoveAdmin removes the admin module from the HTTP and WebSocket modules.
 func RemoveAdmin(cfg *node.Config) {
-	cfg.HTTPModules = withoutAdmin("HTTP", cfg.HTTPModules)
-	cfg.WSModules = withoutAdmin("WebSocket", cfg.WSModules)
+	cfg.HTTPModules = withoutAdmin("HTTP", cfg.HTTPHost, cfg.HTTPModules)
+	cfg.WSModules = withoutAdmin("WebSocket", cfg.WSHost, cfg.WSModules)
 }
 
-func withoutAdmin(server string, modules []string) []string {
+func withoutAdmin(server, host string, modules []string) []string {
 	if len(modules) == 0 {
 		// The server would offer a part of admin
 		return slices.Clone(publicModules)
@@ -33,9 +33,13 @@ func withoutAdmin(server string, modules []string) []string {
 	if len(kept) == len(modules) {
 		return modules
 	}
-	log.Warn("The admin module is only available over IPC", "server", server)
+	if host != "" { // the server is on
+		log.Warn("The admin module is only available over IPC", "server", server)
+	}
 	if len(kept) == 0 {
-		return []string{"web3"}
+		// Offer nothing: every server has this module, and an empty list means
+		// that none are configured
+		return []string{rpc.MetadataApi}
 	}
 	return kept
 }
@@ -75,26 +79,26 @@ type param = *json.RawMessage
 // and of the database methods of ethapi.PrivateDebugAPI.
 type blockedDebugAPI struct{}
 
-func (blockedDebugAPI) Verbosity(_ param) error               { return errNotExternal }
-func (blockedDebugAPI) Vmodule(_ param) error                 { return errNotExternal }
-func (blockedDebugAPI) BacktraceAt(_ param) error             { return errNotExternal }
-func (blockedDebugAPI) MemStats() error                       { return errNotExternal }
-func (blockedDebugAPI) GcStats() error                        { return errNotExternal }
-func (blockedDebugAPI) CpuProfile(_, _ param) error           { return errNotExternal }
-func (blockedDebugAPI) StartCPUProfile(_ param) error         { return errNotExternal }
-func (blockedDebugAPI) StopCPUProfile() error                 { return errNotExternal }
-func (blockedDebugAPI) GoTrace(_, _ param) error              { return errNotExternal }
-func (blockedDebugAPI) StartGoTrace(_ param) error            { return errNotExternal }
-func (blockedDebugAPI) StopGoTrace() error                    { return errNotExternal }
-func (blockedDebugAPI) BlockProfile(_, _ param) error         { return errNotExternal }
-func (blockedDebugAPI) SetBlockProfileRate(_ param) error     { return errNotExternal }
-func (blockedDebugAPI) WriteBlockProfile(_ param) error       { return errNotExternal }
-func (blockedDebugAPI) MutexProfile(_, _ param) error         { return errNotExternal }
-func (blockedDebugAPI) SetMutexProfileFraction(_ param) error { return errNotExternal }
-func (blockedDebugAPI) WriteMutexProfile(_ param) error       { return errNotExternal }
-func (blockedDebugAPI) WriteMemProfile(_ param) error         { return errNotExternal }
-func (blockedDebugAPI) Stacks() error                         { return errNotExternal }
-func (blockedDebugAPI) FreeOSMemory() error                   { return errNotExternal }
-func (blockedDebugAPI) SetGCPercent(_ param) error            { return errNotExternal }
-func (blockedDebugAPI) ChaindbProperty(_ param) error         { return errNotExternal }
-func (blockedDebugAPI) ChaindbCompact() error                 { return errNotExternal }
+func (blockedDebugAPI) Verbosity(_ param) error               { return errDebugDisabled }
+func (blockedDebugAPI) Vmodule(_ param) error                 { return errDebugDisabled }
+func (blockedDebugAPI) BacktraceAt(_ param) error             { return errDebugDisabled }
+func (blockedDebugAPI) MemStats() error                       { return errDebugDisabled }
+func (blockedDebugAPI) GcStats() error                        { return errDebugDisabled }
+func (blockedDebugAPI) CpuProfile(_, _ param) error           { return errDebugDisabled }
+func (blockedDebugAPI) StartCPUProfile(_ param) error         { return errDebugDisabled }
+func (blockedDebugAPI) StopCPUProfile() error                 { return errDebugDisabled }
+func (blockedDebugAPI) GoTrace(_, _ param) error              { return errDebugDisabled }
+func (blockedDebugAPI) StartGoTrace(_ param) error            { return errDebugDisabled }
+func (blockedDebugAPI) StopGoTrace() error                    { return errDebugDisabled }
+func (blockedDebugAPI) BlockProfile(_, _ param) error         { return errDebugDisabled }
+func (blockedDebugAPI) SetBlockProfileRate(_ param) error     { return errDebugDisabled }
+func (blockedDebugAPI) WriteBlockProfile(_ param) error       { return errDebugDisabled }
+func (blockedDebugAPI) MutexProfile(_, _ param) error         { return errDebugDisabled }
+func (blockedDebugAPI) SetMutexProfileFraction(_ param) error { return errDebugDisabled }
+func (blockedDebugAPI) WriteMutexProfile(_ param) error       { return errDebugDisabled }
+func (blockedDebugAPI) WriteMemProfile(_ param) error         { return errDebugDisabled }
+func (blockedDebugAPI) Stacks() error                         { return errDebugDisabled }
+func (blockedDebugAPI) FreeOSMemory() error                   { return errDebugDisabled }
+func (blockedDebugAPI) SetGCPercent(_ param) error            { return errDebugDisabled }
+func (blockedDebugAPI) ChaindbProperty(_ param) error         { return errDebugDisabled }
+func (blockedDebugAPI) ChaindbCompact() error                 { return errDebugDisabled }

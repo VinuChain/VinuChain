@@ -3,14 +3,19 @@ package rpcguard
 import (
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/node"
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/stretchr/testify/require"
+
+	"github.com/Fantom-foundation/go-opera/ethapi"
 )
 
-// debugCalls are all calls of the go-vinu debug handler, with valid arguments.
+// debugCalls are all calls of the go-vinu debug handler, and the database calls
+// of ethapi, with valid arguments.
 func debugCalls(file string) map[string][]interface{} {
 	return map[string][]interface{}{
 		"verbosity": {3}, "vmodule": {""}, "backtraceAt": {""},
@@ -20,6 +25,7 @@ func debugCalls(file string) map[string][]interface{} {
 		"blockProfile": {file, 0}, "setBlockProfileRate": {0}, "writeBlockProfile": {file},
 		"mutexProfile": {file, 0}, "setMutexProfileFraction": {0}, "writeMutexProfile": {file},
 		"writeMemProfile": {file},
+		"chaindbProperty": {""}, "chaindbCompact": nil,
 	}
 }
 
@@ -55,7 +61,7 @@ func TestExternalServers(t *testing.T) {
 		require.ErrorContains(t, client.Call(nil, "admin_datadir"), "does not exist")
 
 		for method, args := range debugCalls(file) {
-			require.EqualError(t, client.Call(nil, "debug_"+method, args...), errNotExternal.Error(), method)
+			require.EqualError(t, client.Call(nil, "debug_"+method, args...), errDebugDisabled.Error(), method)
 		}
 		require.NoFileExists(t, file)
 	}
@@ -76,11 +82,37 @@ func TestInternalServers(t *testing.T) {
 	require.NoError(t, client.Call(nil, "admin_datadir"))
 }
 
+// The blocked calls are written by hand, so they must be compared with the calls
+// that a node has.
+func TestAllDebugCallsBlocked(t *testing.T) {
+	methods := func(service reflect.Type) (names []string) {
+		for i := 0; i < service.NumMethod(); i++ {
+			names = append(names, service.Method(i).Name)
+		}
+		return names
+	}
+	stack, err := node.New(&node.Config{})
+	require.NoError(t, err)
+	defer func() { _ = stack.Close() }()
+
+	want := methods(reflect.TypeOf(&ethapi.PrivateDebugAPI{}))
+	want = slices.DeleteFunc(want, func(name string) bool { return name == "SetHead" }) // always returns an error
+	apis := reflect.ValueOf(stack).Elem().FieldByName("rpcAPIs")
+	for i := 0; i < apis.Len(); i++ {
+		if apis.Index(i).FieldByName("Namespace").String() == "debug" {
+			want = append(want, methods(apis.Index(i).FieldByName("Service").Elem().Type())...)
+		}
+	}
+	require.Contains(t, want, "WriteMemProfile")
+	require.ElementsMatch(t, want, methods(reflect.TypeOf(blockedDebugAPI{})))
+	require.Len(t, debugCalls(""), len(want), "TestExternalServers must try all calls")
+}
+
 func TestRemoveAdmin(t *testing.T) {
 	for _, test := range []struct{ modules, want []string }{
 		{[]string{"eth", "admin", "trace"}, []string{"eth", "trace"}},
 		{[]string{"eth", "debug"}, []string{"eth", "debug"}},
-		{[]string{"admin"}, []string{"web3"}},
+		{[]string{"admin"}, []string{rpc.MetadataApi}},
 		{nil, publicModules},
 	} {
 		cfg := &node.Config{HTTPModules: test.modules, WSModules: test.modules}

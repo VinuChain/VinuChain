@@ -15,7 +15,7 @@ func TestGetBlockRlp_RejectsExternalRPC(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error when ExtRPCEnabled is true")
 	}
-	if !strings.Contains(err.Error(), "debug method not available over external RPC") {
+	if !strings.Contains(err.Error(), "debug method "+disabledByServer) {
 		t.Fatalf("unexpected error message: %s", err.Error())
 	}
 }
@@ -26,7 +26,7 @@ func TestPrintBlock_RejectsExternalRPC(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error when ExtRPCEnabled is true")
 	}
-	if !strings.Contains(err.Error(), "debug method not available over external RPC") {
+	if !strings.Contains(err.Error(), "debug method "+disabledByServer) {
 		t.Fatalf("unexpected error message: %s", err.Error())
 	}
 }
@@ -37,7 +37,7 @@ func TestBlocksTransactionTimes_RejectsExternalRPC(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error when ExtRPCEnabled is true")
 	}
-	if !strings.Contains(err.Error(), "debug method not available over external RPC") {
+	if !strings.Contains(err.Error(), "debug method "+disabledByServer) {
 		t.Fatalf("unexpected error message: %s", err.Error())
 	}
 }

@@ -26,7 +26,7 @@ import (
 // Tests embed this and override only the methods they need.
 type stubBackend struct {
 	extRPC  bool
-	wallets []accounts.Backend
+	am      *accounts.Manager
 }
 
 func (b *stubBackend) ExtRPCEnabled() bool                             { return b.extRPC }
@@ -35,7 +35,10 @@ func (b *stubBackend) SuggestGasTipCap(_ context.Context, _ uint64) *big.Int { r
 func (b *stubBackend) EffectiveMinGasPrice(_ context.Context) *big.Int { return new(big.Int) }
 func (b *stubBackend) ChainDb() ethdb.Database                         { return nil }
 func (b *stubBackend) AccountManager() *accounts.Manager {
-	return accounts.NewManager(&accounts.Config{}, b.wallets...)
+	if b.am == nil {
+		return accounts.NewManager(&accounts.Config{})
+	}
+	return b.am
 }
 func (b *stubBackend) RPCGasCap() uint64        { return 0 }
 func (b *stubBackend) RPCTxFeeCap() float64     { return 0 }
