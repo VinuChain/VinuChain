@@ -5,6 +5,44 @@
 > Generated from the `vX.Y.Z-elemont` git tag history. Each entry lists the
 > user- and operator-facing changes shipped in that release.
 
+### v2.0.50-elemont — 2026-12-31
+
+- fix(txpool): keep the authorities of pooled set-code transactions in an index,
+  and don't recover them while the pool is locked, except when transactions
+  return to the pool after a reorg. After the first 1,000 authorizations of a
+  message from a peer, the other transactions with authorizations wait in a
+  queue, so that a flood of them can't block the node. The queue holds up to
+  20 MiB, at most half of it from one peer. What doesn't fit is requested again
+  if a peer has announced it.
+- fix(rpc): offer the `admin` module only over IPC. HTTP and WebSocket drop it,
+  with a warning if it is in their module list, so remote calls such as
+  `admin_peers`, `admin_nodeInfo` and `admin_addPeer` stop working: use
+  `opera attach` on the node's IPC socket. The `admin_startHTTP`,
+  `admin_startRPC` and `admin_startWS` calls return an error: restart the node
+  with `--http` or `--ws`. With `--ipcdisable`, only `opera console` and
+  `opera js`, which start their own node, offer `admin`: restart the node
+  without this flag to use `opera attach`.
+- fix(rpc): on a node started with an HTTP or WebSocket server that offers
+  `debug`, the calls that manage the process or the database return an error on
+  all servers, IPC included: profiles, Go traces, log levels, garbage
+  collection, `debug_memStats`, `debug_gcStats`, `debug_stacks` and
+  `debug_chaindb*`. The `trace` module is not affected.
+- fix(rpc): on a node started with an HTTP or WebSocket server,
+  `personal_newAccount`, `personal_deriveAccount`, `personal_initializeWallet`
+  and `personal_unpair` return an error on all servers, IPC included. Use `opera
+  account new` for new accounts, and a node without these servers for the wallet
+  calls. `personal_lockAccount` also returns an error, unless
+  `--allow-insecure-unlock` is set.
+- Stopping a server with `admin_stopHTTP` or `admin_stopWS` doesn't bring the
+  refused calls back. For the `personal` calls, restart the node without
+  `--http` and `--ws`. For the `debug` calls, it is enough to leave `debug` out
+  of `--http.api` and `--ws.api`. If you use a config file, also change
+  `HTTPHost`, `WSHost`, `HTTPModules` or `WSModules` there.
+- This release is v2.0.49-elemont plus the changes above. It has no EVM,
+  state-transition, chain-rule or protocol changes, so nodes can be updated one
+  at a time. Other changes on the `elemont` branch since v2.0.49-elemont are not
+  part of it.
+
 ### v2.0.49-elemont — 2026-08-24
 
 - fix(deps): raise the audited go-ethereum advisory floor to v1.17.0 and use

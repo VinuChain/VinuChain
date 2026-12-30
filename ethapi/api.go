@@ -339,6 +339,10 @@ func (s *PublicTxPoolAPI) Inspect() map[string]map[string]map[string]string {
 	return content
 }
 
+// disabledByServer ends the errors of calls that a node with an external server
+// refuses. All servers of a node share their services, so this includes IPC.
+const disabledByServer = "is disabled on a node that was started with an HTTP or WebSocket server"
+
 // PublicAccountAPI provides an API to access accounts managed by this node.
 // It offers only methods that can retrieve accounts.
 type PublicAccountAPI struct {
@@ -415,7 +419,7 @@ func (s *PrivateAccountAPI) ListWallets() []RawWallet {
 // Trezor PIN matrix challenge).
 func (s *PrivateAccountAPI) OpenWallet(url string, passphrase *string) error {
 	if s.b.ExtRPCEnabled() {
-		return errors.New("personal_openWallet is not available over external RPC")
+		return errors.New("personal_openWallet " + disabledByServer)
 	}
 	wallet, err := s.am.Wallet(url)
 	if err != nil {
@@ -431,6 +435,9 @@ func (s *PrivateAccountAPI) OpenWallet(url string, passphrase *string) error {
 // DeriveAccount requests a HD wallet to derive a new account, optionally pinning
 // it for later reuse.
 func (s *PrivateAccountAPI) DeriveAccount(url string, path string, pin *bool) (accounts.Account, error) {
+	if s.b.ExtRPCEnabled() {
+		return accounts.Account{}, errors.New("personal_deriveAccount " + disabledByServer)
+	}
 	wallet, err := s.am.Wallet(url)
 	if err != nil {
 		return accounts.Account{}, err
@@ -447,6 +454,9 @@ func (s *PrivateAccountAPI) DeriveAccount(url string, path string, pin *bool) (a
 
 // NewAccount will create a new account and returns the address for the new account.
 func (s *PrivateAccountAPI) NewAccount(password string) (common.Address, error) {
+	if s.b.ExtRPCEnabled() {
+		return common.Address{}, errors.New("personal_newAccount " + disabledByServer)
+	}
 	ks, err := fetchKeystore(s.am)
 	if err != nil {
 		return common.Address{}, err
@@ -473,7 +483,7 @@ func fetchKeystore(am *accounts.Manager) (*keystore.KeyStore, error) {
 // encrypting it with the passphrase.
 func (s *PrivateAccountAPI) ImportRawKey(privkey string, password string) (common.Address, error) {
 	if s.b.ExtRPCEnabled() {
-		return common.Address{}, errors.New("personal_importRawKey is not available over external RPC")
+		return common.Address{}, errors.New("personal_importRawKey " + disabledByServer)
 	}
 	key, err := crypto.HexToECDSA(privkey)
 	if err != nil {
@@ -526,11 +536,15 @@ func (s *PrivateAccountAPI) UnlockAccount(ctx context.Context, addr common.Addre
 }
 
 // LockAccount will lock the account associated with the given address when it's unlocked.
-func (s *PrivateAccountAPI) LockAccount(addr common.Address) bool {
-	if ks, err := fetchKeystore(s.am); err == nil {
-		return ks.Lock(addr) == nil
+func (s *PrivateAccountAPI) LockAccount(addr common.Address) (bool, error) {
+	// The same condition as in UnlockAccount: what can be unlocked can be locked
+	if s.b.ExtRPCEnabled() && !s.b.AccountManager().Config().InsecureUnlockAllowed {
+		return false, errors.New("personal_lockAccount " + disabledByServer)
 	}
-	return false
+	if ks, err := fetchKeystore(s.am); err == nil {
+		return ks.Lock(addr) == nil, nil
+	}
+	return false, nil
 }
 
 // signTransaction sets defaults and signs the given transaction
@@ -558,7 +572,7 @@ func (s *PrivateAccountAPI) signTransaction(ctx context.Context, args *Transacti
 // passwd isn't able to decrypt the key it fails.
 func (s *PrivateAccountAPI) SendTransaction(ctx context.Context, args TransactionArgs, passwd string) (common.Hash, error) {
 	if s.b.ExtRPCEnabled() {
-		return common.Hash{}, errors.New("personal_sendTransaction is not available over external RPC")
+		return common.Hash{}, errors.New("personal_sendTransaction " + disabledByServer)
 	}
 	if args.Nonce == nil {
 		// Hold the addresse's mutex around signing to prevent concurrent assignment of
@@ -580,7 +594,7 @@ func (s *PrivateAccountAPI) SendTransaction(ctx context.Context, args Transactio
 // to other nodes
 func (s *PrivateAccountAPI) SignTransaction(ctx context.Context, args TransactionArgs, passwd string) (*SignTransactionResult, error) {
 	if s.b.ExtRPCEnabled() {
-		return nil, errors.New("personal_signTransaction is not available over external RPC")
+		return nil, errors.New("personal_signTransaction " + disabledByServer)
 	}
 	// No need to obtain the noncelock mutex, since we won't be sending this
 	// tx into the transaction pool, but right back to the user
@@ -624,7 +638,7 @@ func (s *PrivateAccountAPI) SignTransaction(ctx context.Context, args Transactio
 // https://github.com/ethereum/go-ethereum/wiki/Management-APIs#personal_sign
 func (s *PrivateAccountAPI) Sign(ctx context.Context, data hexutil.Bytes, addr common.Address, passwd string) (hexutil.Bytes, error) {
 	if s.b.ExtRPCEnabled() {
-		return nil, fmt.Errorf("method not available over external RPC")
+		return nil, errors.New("personal_sign " + disabledByServer)
 	}
 	// Look up the wallet containing the requested signer
 	account := accounts.Account{Address: addr}
@@ -675,13 +689,16 @@ func (s *PrivateAccountAPI) EcRecover(ctx context.Context, data, sig hexutil.Byt
 // and will be removed in the future. It primary goal is to give clients time to update.
 func (s *PrivateAccountAPI) SignAndSendTransaction(ctx context.Context, args TransactionArgs, passwd string) (common.Hash, error) {
 	if s.b.ExtRPCEnabled() {
-		return common.Hash{}, fmt.Errorf("method not available over external RPC")
+		return common.Hash{}, errors.New("personal_signAndSendTransaction " + disabledByServer)
 	}
 	return s.SendTransaction(ctx, args, passwd)
 }
 
 // InitializeWallet initializes a new wallet at the provided URL, by generating and returning a new private key.
 func (s *PrivateAccountAPI) InitializeWallet(ctx context.Context, url string) (string, error) {
+	if s.b.ExtRPCEnabled() {
+		return "", errors.New("personal_initializeWallet " + disabledByServer)
+	}
 	wallet, err := s.am.Wallet(url)
 	if err != nil {
 		return "", err
@@ -709,6 +726,9 @@ func (s *PrivateAccountAPI) InitializeWallet(ctx context.Context, url string) (s
 
 // Unpair deletes a pairing between wallet and geth.
 func (s *PrivateAccountAPI) Unpair(ctx context.Context, url string, pin string) error {
+	if s.b.ExtRPCEnabled() {
+		return errors.New("personal_unpair " + disabledByServer)
+	}
 	wallet, err := s.am.Wallet(url)
 	if err != nil {
 		return err
@@ -2199,7 +2219,7 @@ func NewPublicDebugAPI(b Backend) *PublicDebugAPI {
 // GetBlockRlp retrieves the RLP encoded for of a single block.
 func (api *PublicDebugAPI) GetBlockRlp(ctx context.Context, number uint64) (string, error) {
 	if api.b.ExtRPCEnabled() {
-		return "", errors.New("debug method not available over external RPC")
+		return "", errors.New("debug_getBlockRlp " + disabledByServer)
 	}
 	block, _ := api.b.BlockByNumber(ctx, rpc.BlockNumber(number))
 	if block == nil {
@@ -2223,7 +2243,7 @@ func (api *PublicDebugAPI) TestSignCliqueBlock(ctx context.Context, address comm
 // PrintBlock retrieves a block and returns its pretty printed form.
 func (api *PublicDebugAPI) PrintBlock(ctx context.Context, number uint64) (string, error) {
 	if api.b.ExtRPCEnabled() {
-		return "", errors.New("debug method not available over external RPC")
+		return "", errors.New("debug_printBlock " + disabledByServer)
 	}
 	block, err := api.b.BlockByNumber(ctx, rpc.BlockNumber(number))
 	if err != nil {
@@ -2256,7 +2276,7 @@ func (api *PublicDebugAPI) SeedHash(ctx context.Context, number uint64) (string,
 // This data may be used to draw a histogram to calculate a peak TPS of a range of blocks
 func (api *PublicDebugAPI) BlocksTransactionTimes(ctx context.Context, untilBlock rpc.BlockNumber, maxBlocks hexutil.Uint64) (map[hexutil.Uint64]hexutil.Uint, error) {
 	if api.b.ExtRPCEnabled() {
-		return nil, errors.New("debug method not available over external RPC")
+		return nil, errors.New("debug_blocksTransactionTimes " + disabledByServer)
 	}
 	if maxBlocks > 10000 {
 		maxBlocks = 10000
