@@ -339,7 +339,7 @@ func (s *PublicTxPoolAPI) Inspect() map[string]map[string]map[string]string {
 
 // disabledByServer ends the errors of calls that a node with an external server
 // refuses. All servers of a node share their services, so this includes IPC.
-const disabledByServer = "is disabled while the HTTP or WebSocket server is on"
+const disabledByServer = "is disabled on a node that was started with an HTTP or WebSocket server"
 
 // PublicAccountAPI provides an API to access accounts managed by this node.
 // It offers only methods that can retrieve accounts.

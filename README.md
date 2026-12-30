@@ -79,6 +79,20 @@ Export your current configuration:
 $ opera --your-favourite-flags dumpconfig
 ```
 
+### Node management calls
+
+The `admin` module is only available over IPC, not over HTTP or WebSocket:
+
+```shell
+$ opera attach /path/to/datadir/opera.ipc
+```
+
+A node that was started with `--http` or `--ws` refuses calls that manage accounts, such as
+`personal_newAccount`, on all its servers, IPC included. If one of these servers offers `debug`,
+the node also refuses the `debug` calls that manage the process or the database. To use these calls,
+restart the node without `--http` and `--ws`, or without `debug` in `--http.api` and `--ws.api`.
+Use `opera account new` to create an account.
+
 ### Validator
 
 Create a new validator private key:

@@ -44,14 +44,17 @@ func TestOpenWallet_BlockedOnExtRPC(t *testing.T) {
 }
 
 func TestListWallets_EmptyOnExtRPC(t *testing.T) {
-	api := newExtRPCGuardedAPI(t)
-	wallets := api.ListWallets()
-	if wallets == nil {
-		t.Fatal("expected non-nil empty slice, got nil")
-	}
-	if len(wallets) != 0 {
-		t.Fatalf("expected empty slice, got %d wallets", len(wallets))
-	}
+	ks := keystore.NewKeyStore(t.TempDir(), keystore.LightScryptN, keystore.LightScryptP)
+	account, err := ks.NewAccount("password")
+	require.NoError(t, err)
+
+	external := NewPrivateAccountAPI(newAccountBackend(t, true, false, ks), new(AddrLocker))
+	require.Equal(t, []RawWallet{}, external.ListWallets())
+
+	internal := NewPrivateAccountAPI(newAccountBackend(t, false, false, ks), new(AddrLocker))
+	wallets := internal.ListWallets()
+	require.Len(t, wallets, 1)
+	require.Equal(t, []accounts.Account{account}, wallets[0].Accounts)
 }
 
 func TestAccountCalls_BlockedOnExtRPC(t *testing.T) {

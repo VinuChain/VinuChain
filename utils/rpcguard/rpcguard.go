@@ -12,7 +12,7 @@ import (
 	"github.com/ethereum/go-ethereum/rpc"
 )
 
-var errDebugDisabled = errors.New("debug method is disabled while the HTTP or WebSocket server offers debug")
+var errDebugDisabled = errors.New("debug method is disabled on a node that was started with an HTTP or WebSocket server that offers debug")
 
 // publicModules are the modules that a server offers if none are configured,
 // apart from admin.

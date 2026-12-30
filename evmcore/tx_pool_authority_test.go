@@ -25,29 +25,32 @@ import (
 // recovered again from the pooled transactions. The pool lock must be held.
 func validateAuthorityIndex(pool *TxPool) error {
 	want := make(map[common.Address]map[common.Hash]struct{})
-	setCode := 0
+	wantOfTx := make(map[common.Hash][]common.Address)
 	pool.all.Range(func(hash common.Hash, tx *types.Transaction, _ bool) bool {
 		auths := tx.SetCodeAuthorizations()
-		valid := false
 		for i := range auths {
 			authority, err := auths[i].Authority()
 			if err != nil {
 				continue
 			}
-			valid = true
+			if !slices.Contains(wantOfTx[hash], authority) {
+				wantOfTx[hash] = append(wantOfTx[hash], authority)
+			}
 			if want[authority] == nil {
 				want[authority] = make(map[common.Hash]struct{})
 			}
 			want[authority][hash] = struct{}{}
 		}
-		if valid {
-			setCode++
-		}
 		return true
 	}, true, true)
 
-	if have := len(pool.all.authorities); have != setCode {
-		return fmt.Errorf("authorities of %d transactions, want %d", have, setCode)
+	if have := len(pool.all.authorities); have != len(wantOfTx) {
+		return fmt.Errorf("authorities of %d transactions, want %d", have, len(wantOfTx))
+	}
+	for hash, authorities := range wantOfTx {
+		if have := pool.all.authorities[hash]; !slices.Equal(have, authorities) {
+			return fmt.Errorf("transaction %s has authorities %v, want %v", hash, have, authorities)
+		}
 	}
 	if have := len(pool.all.byAuthority); have != len(want) {
 		return fmt.Errorf("%d indexed authorities, want %d", have, len(want))
@@ -234,6 +237,46 @@ func TestRemoteAuthorizationsLimit(t *testing.T) {
 	}
 }
 
+// Each error must be at the position of its transaction, whichever step finds it.
+func TestAddTxsErrorPositions(t *testing.T) {
+	pool, _ := authorityPool(t)
+	key := func() *ecdsa.PrivateKey {
+		key, _ := fundedKey(t, pool)
+		return key
+	}
+	known := transaction(0, 100000, key())
+	require.NoError(t, pool.addRemoteSync(known))
+	wrongChain, err := types.SignNewTx(key(), types.NewEIP155Signer(big.NewInt(99)), &types.LegacyTx{Gas: 100000, GasPrice: big.NewInt(1)})
+	require.NoError(t, err)
+	reserved := signedAuth(t, newKey(t))
+
+	batch := []struct {
+		tx   *types.Transaction
+		want error
+	}{
+		{pricedSetCodeTx(t, 0, 1, newKey(t), signedAuth(t, newKey(t))), ErrInsufficientFunds}, // before the recovery
+		{known, ErrAlreadyKnown},
+		{pricedSetCodeTx(t, 0, 1, key(), reserved), nil},
+		{wrongChain, ErrInvalidSender},
+		{pricedSetCodeTx(t, 0, 1, key(), reserved), ErrAuthorityReserved}, // under the lock
+		{transaction(0, 100000, key()), nil},
+		{pricedSetCodeTx(t, 0, 1, newKey(t), signedAuth(t, newKey(t))), ErrInsufficientFunds},
+		{transaction(0, 100000, newKey(t)), ErrInsufficientFunds}, // under the lock
+		{known, ErrAlreadyKnown},
+		{pricedSetCodeTx(t, 0, 1, key(), signedAuth(t, newKey(t))), nil},
+	}
+	txs := make([]*types.Transaction, len(batch))
+	for i := range batch {
+		txs[i] = batch[i].tx
+	}
+	errs := pool.AddRemotesSync(txs)
+	require.Len(t, errs, len(batch))
+	for i := range batch {
+		require.ErrorIs(t, errs[i], batch[i].want, i)
+	}
+	require.NoError(t, validateTxPoolInternals(pool))
+}
+
 // Transactions that are added under the lock, such as after a reset, must get
 // into the index too.
 func TestSetCodeAuthoritiesAddedUnderLock(t *testing.T) {
@@ -385,8 +428,18 @@ func TestSetCodeAuthorityIndex(t *testing.T) {
 		other(t, pool, first, nil)
 	})
 
-	t.Run("queue truncation", func(t *testing.T) {
+	t.Run("account queue limit", func(t *testing.T) {
 		pool := configuredPool(t, func(config *TxPoolConfig) { config.AccountQueue = 1 })
+		key, _ := fundedKey(t, pool)
+		require.NoError(t, pool.addRemoteSync(pricedSetCodeTx(t, 1, 1, key, signedAuth(t, first))))
+		require.NoError(t, pool.addRemoteSync(pricedSetCodeTx(t, 2, 1, key, signedAuth(t, second))))
+		require.Equal(t, 1, pool.all.Count())
+		other(t, pool, first, ErrAuthorityReserved)
+		other(t, pool, second, nil)
+	})
+
+	t.Run("queue truncation", func(t *testing.T) {
+		pool := configuredPool(t, func(config *TxPoolConfig) { config.GlobalQueue = 1 })
 		key, _ := fundedKey(t, pool)
 		require.NoError(t, pool.addRemoteSync(pricedSetCodeTx(t, 1, 1, key, signedAuth(t, first))))
 		require.NoError(t, pool.addRemoteSync(pricedSetCodeTx(t, 2, 1, key, signedAuth(t, second))))
@@ -431,20 +484,33 @@ func TestSetCodeAuthorityConcurrentAdds(t *testing.T) {
 	pool, _ := authorityPool(t)
 	auths := []types.SetCodeAuthorization{signedAuth(t, newKey(t)), signedAuth(t, newKey(t)), signedAuth(t, newKey(t))}
 
-	var wg sync.WaitGroup
-	var added atomic.Int64
-	for i := 0; i < 12; i++ {
+	txs := make([]*types.Transaction, 12)
+	for i := range txs {
 		key, _ := fundedKey(t, pool)
-		tx := pricedSetCodeTx(t, 0, 1, key, auths[i%len(auths)])
+		txs[i] = pricedSetCodeTx(t, 0, 1, key, auths[i%len(auths)])
+	}
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	errs := make([]error, len(txs))
+	for i := range txs {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if pool.addRemoteSync(tx) == nil {
-				added.Add(1)
-			}
+			<-start
+			errs[i] = pool.addRemoteSync(txs[i])
 		}()
 	}
+	close(start)
 	wg.Wait()
-	require.EqualValues(t, len(auths), added.Load())
+	added := 0
+	for _, err := range errs {
+		if err == nil {
+			added++
+		} else {
+			require.ErrorIs(t, err, ErrAuthorityReserved)
+		}
+	}
+	require.Equal(t, len(auths), added)
 	require.NoError(t, validateTxPoolInternals(pool))
 }

@@ -11,24 +11,27 @@
   and don't recover them while the pool is locked, except when transactions
   return to the pool after a reorg. A batch of transactions from a peer can have
   up to 1,000 authorizations: set-code transactions that would exceed this are
-  dropped and can be sent again.
+  dropped and can be sent again. Nodes split the batches they send accordingly.
 - fix(rpc): offer the `admin` module only over IPC. HTTP and WebSocket drop it,
   with a warning if it is in their module list, so remote calls such as
   `admin_peers`, `admin_nodeInfo` and `admin_addPeer` stop working: use
   `opera attach` on the node's IPC socket. The `admin_startHTTP`,
   `admin_startRPC` and `admin_startWS` calls return an error: restart the node
   with `--http` or `--ws`.
-- fix(rpc): while the HTTP or WebSocket server offers `debug`, the calls that
-  manage the process or the database return an error on all servers, IPC
-  included: profiles, Go traces, log levels, garbage collection,
-  `debug_memStats`, `debug_gcStats`, `debug_stacks` and `debug_chaindb*`. The
-  `trace` module is not affected.
-- fix(rpc): while the HTTP or WebSocket server is on, `personal_newAccount`,
-  `personal_deriveAccount`, `personal_initializeWallet` and `personal_unpair`
-  return an error on all servers, IPC included. Use `opera account new` for new
-  accounts, and a node without these servers for the wallet calls.
-  `personal_lockAccount` also returns an error, unless `--allow-insecure-unlock`
-  is set.
+- fix(rpc): on a node started with an HTTP or WebSocket server that offers
+  `debug`, the calls that manage the process or the database return an error on
+  all servers, IPC included: profiles, Go traces, log levels, garbage
+  collection, `debug_memStats`, `debug_gcStats`, `debug_stacks` and
+  `debug_chaindb*`. The `trace` module is not affected.
+- fix(rpc): on a node started with an HTTP or WebSocket server,
+  `personal_newAccount`, `personal_deriveAccount`, `personal_initializeWallet`
+  and `personal_unpair` return an error on all servers, IPC included. Use `opera
+  account new` for new accounts, and a node without these servers for the wallet
+  calls. `personal_lockAccount` also returns an error, unless
+  `--allow-insecure-unlock` is set.
+- Stopping a server with `admin_stopHTTP` or `admin_stopWS` doesn't bring the
+  refused `debug` and `personal` calls back: restart the node without the
+  server, or without `debug` in its modules.
 - There are no EVM, state-transition, chain-rule or protocol changes relative to
   v2.0.49-elemont, so nodes can be updated one at a time.
 

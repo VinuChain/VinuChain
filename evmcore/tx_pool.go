@@ -58,8 +58,7 @@ const (
 	// maxRemoteAuthorizations limits how many authorizations of a batch of
 	// remote transactions are recovered. It equals the number of transactions
 	// that a peer can send in a message, so a message takes at most about twice
-	// the signature work of ordinary transactions. The first set-code transaction
-	// of a batch is always processed, so no transaction is too large on its own.
+	// the signature work of ordinary transactions.
 	maxRemoteAuthorizations = 1000
 )
 
@@ -808,15 +807,32 @@ func (pool *TxPool) recoverAuthorities(tx *types.Transaction) []common.Address {
 	return authorities
 }
 
+// AuthorizationBudget counts the authorizations in a batch of transactions that
+// is sent between peers. Senders split their batches with it, so that receivers
+// don't drop a transaction.
+type AuthorizationBudget int
+
+// Take reports whether the batch can have this transaction too, and counts it.
+// The first set-code transaction always fits, so none is too large on its own.
+func (used *AuthorizationBudget) Take(tx *types.Transaction) bool {
+	count := AuthorizationBudget(len(tx.SetCodeAuthorizations()))
+	if count > 0 && *used > 0 && *used+count > maxRemoteAuthorizations {
+		return false
+	}
+	*used += count
+	return true
+}
+
 // prepareAuthorities recovers the authorities of the set-code transactions in
 // txs that pass all other checks. It holds the pool lock only for these checks.
 // The caller must drop the transactions that get an error: if they passed the
-// checks later, their authorities would be recovered under the lock.
+// checks later, their authorities would be recovered under the lock. Without
+// set-code transactions, both results are nil.
 func (pool *TxPool) prepareAuthorities(txs []*types.Transaction, local bool) (map[common.Hash][]common.Address, []error) {
-	errs := make([]error, len(txs))
 	if !slices.ContainsFunc(txs, func(tx *types.Transaction) bool { return tx.Type() == types.SetCodeTxType }) {
-		return nil, errs
+		return nil, nil
 	}
+	errs := make([]error, len(txs))
 	pool.mu.Lock()
 	for i, tx := range txs {
 		if tx.Type() == types.SetCodeTxType {
@@ -826,7 +842,7 @@ func (pool *TxPool) prepareAuthorities(txs []*types.Transaction, local bool) (ma
 	pool.mu.Unlock()
 
 	authorities := make(map[common.Hash][]common.Address)
-	recovered := 0
+	var budget AuthorizationBudget
 	for i, tx := range txs {
 		if tx.Type() != types.SetCodeTxType || errs[i] != nil {
 			continue
@@ -834,12 +850,10 @@ func (pool *TxPool) prepareAuthorities(txs []*types.Transaction, local bool) (ma
 		if _, ok := authorities[tx.Hash()]; ok {
 			continue
 		}
-		count := len(tx.SetCodeAuthorizations())
-		if !local && recovered > 0 && recovered+count > maxRemoteAuthorizations {
+		if !local && !budget.Take(tx) {
 			errs[i] = ErrTooManyAuthorizations
 			continue
 		}
-		recovered += count
 		authorities[tx.Hash()] = pool.recoverAuthorities(tx)
 	}
 	return authorities, errs
@@ -1118,23 +1132,25 @@ func (pool *TxPool) addTxs(txs []*types.Transaction, local, sync bool) []error {
 
 	// Recover authorities before obtaining the lock, like the senders above
 	authorities, authErrs := pool.prepareAuthorities(news, local)
-	errs = mergeErrors(errs, authErrs)
-	valid := news[:0]
-	for i, tx := range news {
-		if authErrs[i] == nil {
-			valid = append(valid, tx)
-			continue
+	if authErrs != nil {
+		errs = mergeErrors(errs, authErrs)
+		valid := news[:0]
+		for i, tx := range news {
+			if authErrs[i] == nil {
+				valid = append(valid, tx)
+				continue
+			}
+			log.Trace("Discarding invalid transaction", "hash", tx.Hash(), "err", authErrs[i])
+			invalidTxMeter.Mark(1)
 		}
-		log.Trace("Discarding invalid transaction", "hash", tx.Hash(), "err", authErrs[i])
-		invalidTxMeter.Mark(1)
-	}
-	if len(valid) == 0 {
-		return errs
+		if news = valid; len(news) == 0 {
+			return errs
+		}
 	}
 
 	// Process all the new transaction and merge any errors into the original slice
 	pool.mu.Lock()
-	newErrs, dirtyAddrs := pool.addTxsLocked(valid, local, authorities)
+	newErrs, dirtyAddrs := pool.addTxsLocked(news, local, authorities)
 	pool.mu.Unlock()
 	errs = mergeErrors(errs, newErrs)
 
