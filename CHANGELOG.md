@@ -17,9 +17,10 @@
   `admin_startHTTP` and `admin_startWS` calls (and their old names) return an
   error: restart the node with `--http` or `--ws`.
 - fix(rpc): while the HTTP or WebSocket server offers `debug`, the calls that
-  manage the process or the database (profiles, traces, log levels, garbage
-  collection, `debug_chaindb*`) return an error on all servers, IPC included.
-  `debug_trace*` calls still work.
+  manage the process or the database return an error on all servers, IPC
+  included: profiles, Go traces, log levels, garbage collection,
+  `debug_memStats`, `debug_gcStats`, `debug_stacks` and `debug_chaindb*`. The
+  `trace` module is not affected.
 - fix(rpc): while the HTTP or WebSocket server is on, `personal_newAccount`,
   `personal_deriveAccount`, `personal_initializeWallet` and `personal_unpair`
   return an error on all servers, IPC included: use `opera account new`.

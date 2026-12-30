@@ -629,7 +629,7 @@ func (s *PrivateAccountAPI) SignTransaction(ctx context.Context, args Transactio
 // https://github.com/ethereum/go-ethereum/wiki/Management-APIs#personal_sign
 func (s *PrivateAccountAPI) Sign(ctx context.Context, data hexutil.Bytes, addr common.Address, passwd string) (hexutil.Bytes, error) {
 	if s.b.ExtRPCEnabled() {
-		return nil, errors.New("method " + disabledByServer)
+		return nil, errors.New("personal_sign " + disabledByServer)
 	}
 	// Look up the wallet containing the requested signer
 	account := accounts.Account{Address: addr}
@@ -680,7 +680,7 @@ func (s *PrivateAccountAPI) EcRecover(ctx context.Context, data, sig hexutil.Byt
 // and will be removed in the future. It primary goal is to give clients time to update.
 func (s *PrivateAccountAPI) SignAndSendTransaction(ctx context.Context, args TransactionArgs, passwd string) (common.Hash, error) {
 	if s.b.ExtRPCEnabled() {
-		return common.Hash{}, errors.New("method " + disabledByServer)
+		return common.Hash{}, errors.New("personal_signAndSendTransaction " + disabledByServer)
 	}
 	return s.SendTransaction(ctx, args, passwd)
 }

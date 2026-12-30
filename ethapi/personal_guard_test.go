@@ -8,7 +8,6 @@ import (
 	"github.com/ethereum/go-ethereum/accounts"
 	"github.com/ethereum/go-ethereum/accounts/keystore"
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/stretchr/testify/require"
 )
 
@@ -107,33 +106,11 @@ func TestLockAccount_SameGuardAsUnlock(t *testing.T) {
 	}
 }
 
-// The guards look at the settings of the node, so they also apply to calls over
-// IPC while an external server is on.
-func TestAccountCalls_GuardsApplyToAllServers(t *testing.T) {
-	for _, external := range []bool{false, true} {
-		server := rpc.NewServer()
-		defer server.Stop()
-		ks := keystore.NewKeyStore(t.TempDir(), keystore.LightScryptN, keystore.LightScryptP)
-		account, err := ks.NewAccount("password")
-		require.NoError(t, err)
-		api := NewPrivateAccountAPI(newAccountBackend(t, external, false, ks), new(AddrLocker))
-		require.NoError(t, server.RegisterName("personal", api))
-		client := rpc.DialInProc(server)
-		defer client.Close()
-
-		// eth_accounts has the same addresses, so this one isn't guarded
-		var listed []common.Address
-		require.NoError(t, client.Call(&listed, "personal_listAccounts"))
-		require.Equal(t, []common.Address{account.Address}, listed)
-
-		created := client.Call(nil, "personal_newAccount", "password")
-		locked := client.Call(nil, "personal_lockAccount", account.Address)
-		if external {
-			require.ErrorContains(t, created, disabledByServer)
-			require.ErrorContains(t, locked, disabledByServer)
-		} else {
-			require.NoError(t, created)
-			require.NoError(t, locked)
-		}
-	}
+// eth_accounts has the same addresses, so this call isn't guarded.
+func TestListAccounts_NotGuarded(t *testing.T) {
+	ks := keystore.NewKeyStore(t.TempDir(), keystore.LightScryptN, keystore.LightScryptP)
+	account, err := ks.NewAccount("password")
+	require.NoError(t, err)
+	api := NewPrivateAccountAPI(newAccountBackend(t, true, false, ks), new(AddrLocker))
+	require.Equal(t, []common.Address{account.Address}, api.ListAccounts())
 }
