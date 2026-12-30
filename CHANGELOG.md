@@ -5,21 +5,23 @@
 > Generated from the `vX.Y.Z-elemont` git tag history. Each entry lists the
 > user- and operator-facing changes shipped in that release.
 
-### v2.0.50-elemont — unreleased
+### v2.0.50-elemont — 2026-12-31
 
 - fix(txpool): keep the authorities of pooled set-code transactions in an index,
   and don't recover them while the pool is locked, except when transactions
-  return to the pool after a reorg. A batch of transactions from a peer can have
-  up to 1,000 authorizations: set-code transactions that would exceed this are
-  dropped and can be sent again. Nodes split the batches they send accordingly.
-  Until all nodes are updated, some set-code transactions can take longer to
-  spread.
+  return to the pool after a reorg. After the first 1,000 authorizations of a
+  message from a peer, the other transactions with authorizations wait in a
+  queue, so that a flood of them can't block the node. The queue holds up to
+  20 MiB, at most half of it from one peer. What doesn't fit is requested again
+  if a peer has announced it.
 - fix(rpc): offer the `admin` module only over IPC. HTTP and WebSocket drop it,
   with a warning if it is in their module list, so remote calls such as
   `admin_peers`, `admin_nodeInfo` and `admin_addPeer` stop working: use
   `opera attach` on the node's IPC socket. The `admin_startHTTP`,
   `admin_startRPC` and `admin_startWS` calls return an error: restart the node
-  with `--http` or `--ws`.
+  with `--http` or `--ws`. With `--ipcdisable`, only `opera console` and
+  `opera js`, which start their own node, offer `admin`: restart the node
+  without this flag to use `opera attach`.
 - fix(rpc): on a node started with an HTTP or WebSocket server that offers
   `debug`, the calls that manage the process or the database return an error on
   all servers, IPC included: profiles, Go traces, log levels, garbage

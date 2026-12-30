@@ -54,12 +54,6 @@ const (
 	// more expensive to propagate; larger transactions also take more resources
 	// to validate whether they fit into the pool or not.
 	txMaxSize = 4 * txSlotSize // 128KB
-
-	// maxRemoteAuthorizations limits how many authorizations of a batch of
-	// remote transactions are recovered. It equals the number of transactions
-	// that a peer can send in a message, so a message takes at most about twice
-	// the signature work of ordinary transactions.
-	maxRemoteAuthorizations = 1000
 )
 
 var (
@@ -77,10 +71,6 @@ var (
 	// ErrAuthorityReserved is returned when a set-code transaction authorizes
 	// an account that is already reserved by pooled transactions.
 	ErrAuthorityReserved = errors.New("authority already reserved")
-
-	// ErrTooManyAuthorizations is returned for a remote set-code transaction if
-	// the transactions before it in the batch used up the authorizations limit.
-	ErrTooManyAuthorizations = errors.New("too many authorizations in batch")
 
 	// ErrUnderpriced is returned if a transaction's gas price is below the minimum
 	// configured for the transaction pool.
@@ -807,22 +797,6 @@ func (pool *TxPool) recoverAuthorities(tx *types.Transaction) []common.Address {
 	return authorities
 }
 
-// AuthorizationBudget counts the authorizations in a batch of transactions that
-// is sent between peers. Senders split their batches with it, so that receivers
-// don't drop a transaction.
-type AuthorizationBudget int
-
-// Take reports whether the batch can have this transaction too, and counts it.
-// The first set-code transaction always fits, so none is too large on its own.
-func (used *AuthorizationBudget) Take(tx *types.Transaction) bool {
-	count := AuthorizationBudget(len(tx.SetCodeAuthorizations()))
-	if count > 0 && *used > 0 && *used+count > maxRemoteAuthorizations {
-		return false
-	}
-	*used += count
-	return true
-}
-
 // prepareAuthorities recovers the authorities of the set-code transactions in
 // txs that pass all other checks. It holds the pool lock only for these checks.
 // The caller must drop the transactions that get an error: if they passed the
@@ -842,16 +816,11 @@ func (pool *TxPool) prepareAuthorities(txs []*types.Transaction, local bool) (ma
 	pool.mu.Unlock()
 
 	authorities := make(map[common.Hash][]common.Address)
-	var budget AuthorizationBudget
 	for i, tx := range txs {
 		if tx.Type() != types.SetCodeTxType || errs[i] != nil {
 			continue
 		}
 		if _, ok := authorities[tx.Hash()]; ok {
-			continue
-		}
-		if !local && !budget.Take(tx) {
-			errs[i] = ErrTooManyAuthorizations
 			continue
 		}
 		authorities[tx.Hash()] = pool.recoverAuthorities(tx)
@@ -1140,10 +1109,8 @@ func (pool *TxPool) addTxs(txs []*types.Transaction, local, sync bool) []error {
 				valid = append(valid, tx)
 				continue
 			}
-			log.Trace("Discarding transaction", "hash", tx.Hash(), "err", authErrs[i])
-			if !errors.Is(authErrs[i], ErrTooManyAuthorizations) {
-				invalidTxMeter.Mark(1)
-			}
+			log.Trace("Discarding invalid transaction", "hash", tx.Hash(), "err", authErrs[i])
+			invalidTxMeter.Mark(1)
 		}
 		if news = valid; len(news) == 0 {
 			return errs

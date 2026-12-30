@@ -2,7 +2,6 @@ package gossip
 
 import (
 	"math"
-	"slices"
 	"time"
 
 	"github.com/Fantom-foundation/lachesis-base/hash"
@@ -107,19 +106,19 @@ func (h *handler) BroadcastTxs(txs types.Transactions) {
 			continue
 		}
 		sendFull := fullSent < fullRecipients
-		if sendFull {
-			SplitTransactions(peerTxs, func(batch types.Transactions) {
+		SplitTransactions(peerTxs, func(batch types.Transactions) {
+			if sendFull {
 				p.AsyncSendTransactions(batch, p.queue)
-			})
-			fullSent++
-		} else {
-			for batch := range slices.Chunk(peerTxs, softLimitItems) {
+			} else {
 				txids := make([]common.Hash, batch.Len())
 				for j, tx := range batch {
 					txids[j] = tx.Hash()
 				}
 				p.AsyncSendTransactionHashes(txids, p.queue)
 			}
+		})
+		if sendFull {
+			fullSent++
 		}
 	}
 }

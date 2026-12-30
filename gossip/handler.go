@@ -122,8 +122,9 @@ type handler struct {
 
 	syncStatus syncStatus
 
-	txpool   TxPool
-	maxPeers int
+	txpool       TxPool
+	setCodeQueue *setCodeQueue
+	maxPeers     int
 
 	peers *peerSet
 
@@ -201,6 +202,7 @@ func newHandler(
 		config:                c.config,
 		notifier:              c.notifier,
 		txpool:                c.txpool,
+		setCodeQueue:          newSetCodeQueue(),
 		msgSemaphore:          datasemaphore.New(c.config.Protocol.MsgsSemaphoreLimit, getSemaphoreWarningFn("P2P messages")),
 		peerRateLimit:         newPeerRateLimiter(),
 		peerEventQuota:        newPeerEventQuota(),
@@ -253,14 +255,7 @@ func newHandler(
 			return false
 		},
 	})
-	h.txFetcher = itemsfetcher.New(h.config.Protocol.TxFetcher, itemsfetcher.Callback{
-		OnlyInterested: func(txids []interface{}) []interface{} {
-			return txidsToInterfaces(h.txpool.OnlyNotExisting(interfacesToTxids(txids)))
-		},
-		Suspend: func() bool {
-			return false
-		},
-	})
+	h.txFetcher = h.makeTxFetcher()
 
 	h.dagProcessor = h.makeDagProcessor(c.checkers)
 	h.dagLeecher = dagstreamleecher.New(h.store.GetEpoch(), h.store.GetHighestLamport() == 0, h.config.Protocol.DagStreamLeecher, dagstreamleecher.Callbacks{
@@ -482,7 +477,8 @@ func (h *handler) Start(maxPeers int) {
 		defer h.wg.Done()
 		h.txsyncLoop()
 	}()
-	h.loopsWg.Add(2)
+	h.loopsWg.Add(3)
+	go h.setCodeLoop()
 	go h.snapsyncStateLoop()
 	go h.snapsyncStageLoop()
 	h.dagFetcher.Start()

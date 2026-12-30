@@ -18,7 +18,6 @@ import (
 	"github.com/ethereum/go-ethereum/p2p"
 	"github.com/ethereum/go-ethereum/rlp"
 
-	"github.com/Fantom-foundation/go-opera/evmcore"
 	"github.com/Fantom-foundation/go-opera/gossip/protocols/blockrecords/brstream"
 	"github.com/Fantom-foundation/go-opera/gossip/protocols/blockvotes/bvstream"
 	"github.com/Fantom-foundation/go-opera/gossip/protocols/dag/dagstream"
@@ -271,12 +270,8 @@ func SplitTransactions(txs types.Transactions, fn func(types.Transactions)) {
 	// divide big batch into smaller ones
 	for len(txs) > 0 {
 		batchSize := 0
-		var authorizations evmcore.AuthorizationBudget
 		var batch types.Transactions
 		for i, tx := range txs {
-			if !authorizations.Take(tx) {
-				break
-			}
 			batchSize += int(tx.Size()) + 1024
 			batch = txs[:i+1]
 			if batchSize >= softResponseLimitSize || i+1 >= softLimitItems {

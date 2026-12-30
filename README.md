@@ -87,6 +87,8 @@ The `admin` module is only available over IPC, not over HTTP or WebSocket:
 $ opera attach /path/to/datadir/opera.ipc
 ```
 
+With `--ipcdisable`, only `opera console` and `opera js`, which start their own node, offer it.
+
 A node that was started with `--http` or `--ws` refuses calls that manage accounts, such as
 `personal_newAccount`, on all its servers, IPC included. If one of these servers offers `debug`,
 the node also refuses the `debug` calls that manage the process or the database. For the `personal`

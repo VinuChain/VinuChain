@@ -16,7 +16,6 @@ import (
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
-	"github.com/ethereum/go-ethereum/metrics"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/stretchr/testify/require"
 )
@@ -199,47 +198,6 @@ func TestSetCodeTxFundedDuringRecovery(t *testing.T) {
 	require.Equal(t, 1, recovered)
 	require.NoError(t, pool.addRemoteSync(txs[1]), "it can be sent again")
 	require.NoError(t, validateTxPoolInternals(pool))
-}
-
-// A batch of remote transactions has a limit for authorizations, but no
-// transaction is too large on its own.
-func TestRemoteAuthorizationsLimit(t *testing.T) {
-	const count = maxRemoteAuthorizations*3/10 + 1 // the limit is within the fourth transaction
-	batch := func(pool *TxPool) (txs []*types.Transaction) {
-		for i := 0; i < 5; i++ {
-			key, _ := fundedKey(t, pool)
-			auths := slices.Repeat([]types.SetCodeAuthorization{signedAuth(t, newKey(t))}, count)
-			if i == 4 {
-				auths = auths[:1]
-			}
-			txs = append(txs, pricedSetCodeTx(t, 0, 1, key, auths...))
-		}
-		return txs
-	}
-
-	defer func(meter metrics.Meter) { invalidTxMeter = meter }(invalidTxMeter)
-	invalidTxMeter = metrics.NewMeterForced()
-	defer invalidTxMeter.Stop()
-
-	pool, recovered := authorityPool(t)
-	txs := batch(pool)
-	errs := pool.AddRemotesSync(txs)
-	for i, err := range errs {
-		if i == 3 {
-			require.ErrorIs(t, err, ErrTooManyAuthorizations)
-		} else {
-			require.NoError(t, err)
-		}
-	}
-	require.LessOrEqual(t, recovered.Load(), int64(maxRemoteAuthorizations))
-	require.Zero(t, invalidTxMeter.Count(), "it is not known to be invalid")
-	require.NoError(t, pool.addRemoteSync(txs[3]))
-	require.NoError(t, validateTxPoolInternals(pool))
-
-	pool, _ = authorityPool(t)
-	for _, err := range pool.addTxs(batch(pool), true, true) {
-		require.NoError(t, err, "local transactions have no limit")
-	}
 }
 
 // Each error must be at the position of its transaction, whichever step finds it.
