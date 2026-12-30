@@ -4,14 +4,19 @@ import (
 	"crypto/ecdsa"
 	"fmt"
 	"math/big"
+	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/event"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/stretchr/testify/require"
 )
@@ -83,10 +88,19 @@ func pricedSetCodeTx(t testing.TB, nonce uint64, price int64, key *ecdsa.Private
 	return tx
 }
 
+func configuredPool(t testing.TB, configure func(*TxPoolConfig)) *TxPool {
+	statedb, err := state.New(common.Hash{}, state.NewDatabase(rawdb.NewMemoryDatabase()), nil)
+	require.NoError(t, err)
+	config := testTxPoolConfig
+	configure(&config)
+	pool := NewTxPool(config, pragueTxPoolConfig(), &testBlockChain{statedb, 10_000_000, new(event.Feed)})
+	t.Cleanup(pool.Stop)
+	return pool
+}
+
 // authorityPool is a pool that counts the authorities it recovers.
 func authorityPool(t testing.TB) (*TxPool, *atomic.Int64) {
-	pool, _ := setupTxPoolWithConfig(pragueTxPoolConfig())
-	t.Cleanup(pool.Stop)
+	pool := configuredPool(t, func(*TxPoolConfig) {})
 	recovered := new(atomic.Int64)
 	pool.mu.Lock()
 	pool.recoverAuthority = func(auth *types.SetCodeAuthorization) (common.Address, error) {
@@ -153,6 +167,73 @@ func TestSetCodeAuthoritiesRecoveredWithoutLock(t *testing.T) {
 	require.False(t, locked)
 }
 
+// A transaction that fails the checks before the recovery must stay rejected if
+// it would pass them later. Its authorities would be recovered under the lock.
+func TestSetCodeTxFundedDuringRecovery(t *testing.T) {
+	pool, _ := authorityPool(t)
+	funded, _ := fundedKey(t, pool)
+	late := newKey(t)
+
+	txs := []*types.Transaction{pricedSetCodeTx(t, 0, 1, funded, signedAuth(t, newKey(t)))}
+	for nonce := uint64(0); nonce < 5; nonce++ {
+		txs = append(txs, pricedSetCodeTx(t, nonce, 1, late, signedAuth(t, newKey(t))))
+	}
+	recovered := 0
+	pool.mu.Lock()
+	pool.recoverAuthority = func(auth *types.SetCodeAuthorization) (common.Address, error) {
+		if recovered++; recovered == 1 {
+			testAddBalance(pool, crypto.PubkeyToAddress(late.PublicKey), big.NewInt(1_000_000_000_000))
+		}
+		return auth.Authority()
+	}
+	pool.mu.Unlock()
+
+	errs := pool.AddRemotesSync(txs)
+	require.NoError(t, errs[0])
+	for _, err := range errs[1:] {
+		require.ErrorIs(t, err, ErrInsufficientFunds)
+	}
+	require.Equal(t, 1, recovered)
+	require.NoError(t, pool.addRemoteSync(txs[1]), "it can be sent again")
+	require.NoError(t, validateTxPoolInternals(pool))
+}
+
+// A batch of remote transactions has a limit for authorizations, but no
+// transaction is too large on its own.
+func TestRemoteAuthorizationsLimit(t *testing.T) {
+	const count = maxRemoteAuthorizations*3/10 + 1 // the limit is within the fourth transaction
+	batch := func(pool *TxPool) (txs []*types.Transaction) {
+		for i := 0; i < 5; i++ {
+			key, _ := fundedKey(t, pool)
+			auths := slices.Repeat([]types.SetCodeAuthorization{signedAuth(t, newKey(t))}, count)
+			if i == 4 {
+				auths = auths[:1]
+			}
+			txs = append(txs, pricedSetCodeTx(t, 0, 1, key, auths...))
+		}
+		return txs
+	}
+
+	pool, recovered := authorityPool(t)
+	txs := batch(pool)
+	errs := pool.AddRemotesSync(txs)
+	for i, err := range errs {
+		if i == 3 {
+			require.ErrorIs(t, err, ErrTooManyAuthorizations)
+		} else {
+			require.NoError(t, err)
+		}
+	}
+	require.LessOrEqual(t, recovered.Load(), int64(maxRemoteAuthorizations))
+	require.NoError(t, pool.addRemoteSync(txs[3]))
+	require.NoError(t, validateTxPoolInternals(pool))
+
+	pool, _ = authorityPool(t)
+	for _, err := range pool.addTxs(batch(pool), true, true) {
+		require.NoError(t, err, "local transactions have no limit")
+	}
+}
+
 // Transactions that are added under the lock, such as after a reset, must get
 // into the index too.
 func TestSetCodeAuthoritiesAddedUnderLock(t *testing.T) {
@@ -161,7 +242,7 @@ func TestSetCodeAuthoritiesAddedUnderLock(t *testing.T) {
 	auth := signedAuth(t, newKey(t))
 
 	pool.mu.Lock()
-	errs, _ := pool.addTxsLocked([]*types.Transaction{pricedSetCodeTx(t, 0, 1, key, auth)}, false)
+	errs, _ := pool.addTxsLocked([]*types.Transaction{pricedSetCodeTx(t, 0, 1, key, auth)}, false, nil)
 	pool.mu.Unlock()
 	require.NoError(t, errs[0])
 	require.EqualValues(t, 1, recovered.Load())
@@ -265,6 +346,82 @@ func TestSetCodeAuthorityIndex(t *testing.T) {
 		require.NoError(t, pool.AddLocal(pricedSetCodeTx(t, 1, 1, key, signedAuth(t, second))))
 		require.Zero(t, pool.all.RemoteCount())
 		other(t, pool, first, ErrAuthorityReserved)
+		other(t, pool, second, ErrAuthorityReserved)
+	})
+
+	t.Run("journal", func(t *testing.T) {
+		journal := func(config *TxPoolConfig) {
+			config.NoLocals, config.Journal = false, filepath.Join(t.TempDir(), "transactions.rlp")
+		}
+		pool := configuredPool(t, journal)
+		key, _ := fundedKey(t, pool)
+		require.NoError(t, pool.AddLocal(pricedSetCodeTx(t, 0, 1, key, signedAuth(t, first))))
+		// The same configuration and state, as after a restart
+		restarted := NewTxPool(pool.config, pool.chainconfig, pool.chain)
+		defer restarted.Stop()
+		require.Equal(t, 1, restarted.all.Count())
+		other(t, restarted, first, ErrAuthorityReserved)
+	})
+
+	t.Run("full pool", func(t *testing.T) {
+		pool := configuredPool(t, func(config *TxPoolConfig) { config.GlobalSlots, config.GlobalQueue = 1, 1 })
+		for i, authority := range []*ecdsa.PrivateKey{first, second, newKey(t)} {
+			key, _ := fundedKey(t, pool)
+			require.NoError(t, pool.addRemoteSync(pricedSetCodeTx(t, 0, int64(1+i), key, signedAuth(t, authority))))
+		}
+		require.Equal(t, 2, pool.all.Count())
+		require.NoError(t, validateTxPoolInternals(pool))
+		require.NotContains(t, pool.all.byAuthority, crypto.PubkeyToAddress(first.PublicKey))
+		require.Contains(t, pool.all.byAuthority, crypto.PubkeyToAddress(second.PublicKey))
+	})
+
+	t.Run("queue expiry", func(t *testing.T) {
+		defer func(old time.Duration) { evictionInterval = old }(evictionInterval)
+		evictionInterval = 20 * time.Millisecond
+		pool := configuredPool(t, func(config *TxPoolConfig) { config.Lifetime = time.Second })
+		key, _ := fundedKey(t, pool)
+		require.NoError(t, pool.addRemoteSync(pricedSetCodeTx(t, 1, 1, key, signedAuth(t, first))))
+		require.Eventually(t, func() bool { return pool.all.Count() == 0 }, 10*time.Second, 10*time.Millisecond)
+		other(t, pool, first, nil)
+	})
+
+	t.Run("queue truncation", func(t *testing.T) {
+		pool := configuredPool(t, func(config *TxPoolConfig) { config.AccountQueue = 1 })
+		key, _ := fundedKey(t, pool)
+		require.NoError(t, pool.addRemoteSync(pricedSetCodeTx(t, 1, 1, key, signedAuth(t, first))))
+		require.NoError(t, pool.addRemoteSync(pricedSetCodeTx(t, 2, 1, key, signedAuth(t, second))))
+		require.Equal(t, 1, pool.all.Count())
+		other(t, pool, first, ErrAuthorityReserved)
+		other(t, pool, second, nil)
+	})
+
+	t.Run("pending truncation", func(t *testing.T) {
+		pool := configuredPool(t, func(config *TxPoolConfig) { config.AccountSlots, config.GlobalSlots = 1, 1 })
+		key, _ := fundedKey(t, pool)
+		require.NoError(t, pool.addRemoteSync(pricedSetCodeTx(t, 0, 1, key, signedAuth(t, first))))
+		// Truncation compares accounts, so it needs a second one
+		neighbor, _ := fundedKey(t, pool)
+		require.NoError(t, pool.addRemoteSync(pricedSetCodeTx(t, 0, 1, neighbor, signedAuth(t, newKey(t)))))
+		require.NoError(t, pool.addRemoteSync(pricedSetCodeTx(t, 1, 1, key, signedAuth(t, second))))
+		require.Equal(t, 2, pool.all.Count())
+		require.NoError(t, validateTxPoolInternals(pool))
+		require.Contains(t, pool.all.byAuthority, crypto.PubkeyToAddress(first.PublicKey))
+		require.NotContains(t, pool.all.byAuthority, crypto.PubkeyToAddress(second.PublicKey))
+	})
+
+	t.Run("demotion", func(t *testing.T) {
+		pool, _ := authorityPool(t)
+		key, addr := fundedKey(t, pool)
+		cheap := pricedSetCodeTx(t, 1, 1, key, signedAuth(t, second))
+		require.NoError(t, pool.addRemoteSync(pricedSetCodeTx(t, 0, 1, key, signedAuth(t, first), signedAuth(t, first))))
+		require.NoError(t, pool.addRemoteSync(cheap))
+		pool.mu.Lock()
+		pool.currentState.SetBalance(addr, cheap.Cost())
+		pool.mu.Unlock()
+		<-pool.requestReset(nil, nil)
+		pending, queued := pool.Stats()
+		require.Equal(t, []int{0, 1}, []int{pending, queued})
+		other(t, pool, first, nil)
 		other(t, pool, second, ErrAuthorityReserved)
 	})
 }
