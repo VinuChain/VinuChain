@@ -17,6 +17,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/event"
+	"github.com/ethereum/go-ethereum/metrics"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/stretchr/testify/require"
 )
@@ -217,6 +218,9 @@ func TestRemoteAuthorizationsLimit(t *testing.T) {
 		return txs
 	}
 
+	defer func(meter metrics.Meter) { invalidTxMeter = meter }(invalidTxMeter)
+	invalidTxMeter = metrics.NewMeterForced()
+
 	pool, recovered := authorityPool(t)
 	txs := batch(pool)
 	errs := pool.AddRemotesSync(txs)
@@ -228,6 +232,7 @@ func TestRemoteAuthorizationsLimit(t *testing.T) {
 		}
 	}
 	require.LessOrEqual(t, recovered.Load(), int64(maxRemoteAuthorizations))
+	require.Zero(t, invalidTxMeter.Count(), "it is not known to be invalid")
 	require.NoError(t, pool.addRemoteSync(txs[3]))
 	require.NoError(t, validateTxPoolInternals(pool))
 
