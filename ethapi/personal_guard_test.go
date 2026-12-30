@@ -73,6 +73,14 @@ func TestAccountCalls_BlockedOnExtRPC(t *testing.T) {
 	}
 }
 
+func TestNewAccount_AllowedWithoutServer(t *testing.T) {
+	ks := keystore.NewKeyStore(t.TempDir(), keystore.LightScryptN, keystore.LightScryptP)
+	api := NewPrivateAccountAPI(newAccountBackend(t, false, false, ks), new(AddrLocker))
+	address, err := api.NewAccount("password")
+	require.NoError(t, err)
+	require.True(t, ks.HasAddress(address))
+}
+
 // An account can be locked over the same servers that can unlock it.
 func TestLockAccount_SameGuardAsUnlock(t *testing.T) {
 	for _, test := range []struct{ external, insecureUnlock, allowed bool }{

@@ -2204,7 +2204,7 @@ func NewPublicDebugAPI(b Backend) *PublicDebugAPI {
 // GetBlockRlp retrieves the RLP encoded for of a single block.
 func (api *PublicDebugAPI) GetBlockRlp(ctx context.Context, number uint64) (string, error) {
 	if api.b.ExtRPCEnabled() {
-		return "", errors.New("debug method " + disabledByServer)
+		return "", errors.New("debug_getBlockRlp " + disabledByServer)
 	}
 	block, _ := api.b.BlockByNumber(ctx, rpc.BlockNumber(number))
 	if block == nil {
@@ -2228,7 +2228,7 @@ func (api *PublicDebugAPI) TestSignCliqueBlock(ctx context.Context, address comm
 // PrintBlock retrieves a block and returns its pretty printed form.
 func (api *PublicDebugAPI) PrintBlock(ctx context.Context, number uint64) (string, error) {
 	if api.b.ExtRPCEnabled() {
-		return "", errors.New("debug method " + disabledByServer)
+		return "", errors.New("debug_printBlock " + disabledByServer)
 	}
 	block, err := api.b.BlockByNumber(ctx, rpc.BlockNumber(number))
 	if err != nil {
@@ -2261,7 +2261,7 @@ func (api *PublicDebugAPI) SeedHash(ctx context.Context, number uint64) (string,
 // This data may be used to draw a histogram to calculate a peak TPS of a range of blocks
 func (api *PublicDebugAPI) BlocksTransactionTimes(ctx context.Context, untilBlock rpc.BlockNumber, maxBlocks hexutil.Uint64) (map[hexutil.Uint64]hexutil.Uint, error) {
 	if api.b.ExtRPCEnabled() {
-		return nil, errors.New("debug method " + disabledByServer)
+		return nil, errors.New("debug_blocksTransactionTimes " + disabledByServer)
 	}
 	if maxBlocks > 10000 {
 		maxBlocks = 10000
