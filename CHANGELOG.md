@@ -27,7 +27,8 @@
   `personal_deriveAccount`, `personal_initializeWallet` and `personal_unpair`
   return an error on all servers, IPC included. Use `opera account new` for new
   accounts, and a node without these servers for the wallet calls.
-  `personal_lockAccount` does too, unless `--allow-insecure-unlock` is set.
+  `personal_lockAccount` also returns an error, unless `--allow-insecure-unlock`
+  is set.
 - There are no EVM, state-transition, chain-rule or protocol changes relative to
   v2.0.49-elemont, so nodes can be updated one at a time.
 
