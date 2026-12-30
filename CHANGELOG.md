@@ -35,8 +35,10 @@
   refused calls back. For the `personal` calls, restart the node without
   `--http` and `--ws`. For the `debug` calls, it is enough to leave `debug` out
   of `--http.api` and `--ws.api`.
-- There are no EVM, state-transition, chain-rule or protocol changes relative to
-  v2.0.49-elemont, so nodes can be updated one at a time.
+- This release is v2.0.49-elemont plus the changes above. It has no EVM,
+  state-transition, chain-rule or protocol changes, so nodes can be updated one
+  at a time. Other changes on the `elemont` branch since v2.0.49-elemont are not
+  part of it.
 
 ### v2.0.49-elemont — 2026-08-24
 
