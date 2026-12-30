@@ -5,6 +5,28 @@
 > Generated from the `vX.Y.Z-elemont` git tag history. Each entry lists the
 > user- and operator-facing changes shipped in that release.
 
+### v2.0.50-elemont — unreleased
+
+- fix(txpool): keep the authorities of pooled set-code transactions in an index,
+  and never recover them while the pool is locked. A batch of transactions from
+  a peer can have up to 1,000 authorizations; the rest of its set-code
+  transactions are dropped and can be sent again.
+- fix(rpc): offer the `admin` module only over IPC. HTTP and WebSocket drop it
+  with a warning, so remote calls such as `admin_peers`, `admin_nodeInfo` and
+  `admin_addPeer` stop working: use `opera attach` on the node's IPC socket. The
+  `admin_startHTTP` and `admin_startWS` calls (and their old names) return an
+  error: restart the node with `--http` or `--ws`.
+- fix(rpc): while the HTTP or WebSocket server offers `debug`, the calls that
+  manage the process or the database (profiles, traces, log levels, garbage
+  collection, `debug_chaindb*`) return an error on all servers, IPC included.
+  `debug_trace*` calls still work.
+- fix(rpc): while the HTTP or WebSocket server is on, `personal_newAccount`,
+  `personal_deriveAccount`, `personal_initializeWallet` and `personal_unpair`
+  return an error on all servers, IPC included: use `opera account new`.
+  `personal_lockAccount` does too, unless `--allow-insecure-unlock` is set.
+- There are no EVM, state-transition, chain-rule or protocol changes relative to
+  v2.0.49-elemont, so nodes can be updated one at a time.
+
 ### v2.0.49-elemont — 2026-08-24
 
 - fix(deps): raise the audited go-ethereum advisory floor to v1.17.0 and use
