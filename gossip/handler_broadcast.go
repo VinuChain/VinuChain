@@ -111,6 +111,7 @@ func (h *handler) BroadcastTxs(txs types.Transactions) {
 			SplitTransactions(peerTxs, func(batch types.Transactions) {
 				p.AsyncSendTransactions(batch, p.queue)
 			})
+			fullSent++
 		} else {
 			for batch := range slices.Chunk(peerTxs, softLimitItems) {
 				txids := make([]common.Hash, batch.Len())
@@ -119,10 +120,6 @@ func (h *handler) BroadcastTxs(txs types.Transactions) {
 				}
 				p.AsyncSendTransactionHashes(txids, p.queue)
 			}
-		}
-
-		if sendFull {
-			fullSent++
 		}
 	}
 }
