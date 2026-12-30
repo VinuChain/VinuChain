@@ -220,6 +220,7 @@ func TestRemoteAuthorizationsLimit(t *testing.T) {
 
 	defer func(meter metrics.Meter) { invalidTxMeter = meter }(invalidTxMeter)
 	invalidTxMeter = metrics.NewMeterForced()
+	defer invalidTxMeter.Stop()
 
 	pool, recovered := authorityPool(t)
 	txs := batch(pool)

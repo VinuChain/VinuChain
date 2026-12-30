@@ -1140,7 +1140,7 @@ func (pool *TxPool) addTxs(txs []*types.Transaction, local, sync bool) []error {
 				valid = append(valid, tx)
 				continue
 			}
-			log.Trace("Discarding invalid transaction", "hash", tx.Hash(), "err", authErrs[i])
+			log.Trace("Discarding transaction", "hash", tx.Hash(), "err", authErrs[i])
 			if !errors.Is(authErrs[i], ErrTooManyAuthorizations) {
 				invalidTxMeter.Mark(1)
 			}
