@@ -89,9 +89,9 @@ $ opera attach /path/to/datadir/opera.ipc
 
 A node that was started with `--http` or `--ws` refuses calls that manage accounts, such as
 `personal_newAccount`, on all its servers, IPC included. If one of these servers offers `debug`,
-the node also refuses the `debug` calls that manage the process or the database. To use these calls,
-restart the node without `--http` and `--ws`, or without `debug` in `--http.api` and `--ws.api`.
-Use `opera account new` to create an account.
+the node also refuses the `debug` calls that manage the process or the database. For the `personal`
+calls, restart the node without `--http` and `--ws`. For the `debug` calls, it is enough to leave
+`debug` out of `--http.api` and `--ws.api`. Use `opera account new` to create an account.
 
 ### Validator
 

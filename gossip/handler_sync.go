@@ -21,6 +21,7 @@ import (
 	"github.com/Fantom-foundation/go-opera/eventcheck/evallcheck"
 	"github.com/Fantom-foundation/go-opera/eventcheck/heavycheck"
 	"github.com/Fantom-foundation/go-opera/eventcheck/parentlesscheck"
+	"github.com/Fantom-foundation/go-opera/evmcore"
 	"github.com/Fantom-foundation/go-opera/gossip/protocols/blockrecords/brprocessor"
 	"github.com/Fantom-foundation/go-opera/gossip/protocols/blockrecords/brstream"
 	"github.com/Fantom-foundation/go-opera/gossip/protocols/blockrecords/brstream/brstreamseeder"
@@ -335,7 +336,15 @@ func (h *handler) handleTxs(p *peer, txs types.Transactions) {
 	for _, tx := range txs {
 		p.MarkTransaction(tx.Hash())
 	}
-	h.txpool.AddRemotes(txs)
+	errs := h.txpool.AddRemotes(txs)
+	// The fetcher must ask again for the transactions that didn't fit the budget
+	received := make([]interface{}, 0, len(txs))
+	for i, tx := range txs {
+		if !errors.Is(errs[i], evmcore.ErrTooManyAuthorizations) {
+			received = append(received, tx.Hash())
+		}
+	}
+	_ = h.txFetcher.NotifyReceived(received)
 }
 
 func (h *handler) handleEventHashes(p *peer, announces hash.Events) {
@@ -476,11 +485,6 @@ func (h *handler) handleMsg(p *peer) error {
 		if err := checkLenLimits(len(txs), txs); err != nil {
 			return err
 		}
-		txids := make([]interface{}, txs.Len())
-		for i, tx := range txs {
-			txids[i] = tx.Hash()
-		}
-		_ = h.txFetcher.NotifyReceived(txids)
 		h.handleTxs(p, txs)
 
 	case NewEvmTxHashesMsg:

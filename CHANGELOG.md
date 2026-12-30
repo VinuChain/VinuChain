@@ -12,6 +12,8 @@
   return to the pool after a reorg. A batch of transactions from a peer can have
   up to 1,000 authorizations: set-code transactions that would exceed this are
   dropped and can be sent again. Nodes split the batches they send accordingly.
+  Until all nodes are updated, some set-code transactions can take longer to
+  spread.
 - fix(rpc): offer the `admin` module only over IPC. HTTP and WebSocket drop it,
   with a warning if it is in their module list, so remote calls such as
   `admin_peers`, `admin_nodeInfo` and `admin_addPeer` stop working: use
@@ -30,8 +32,9 @@
   calls. `personal_lockAccount` also returns an error, unless
   `--allow-insecure-unlock` is set.
 - Stopping a server with `admin_stopHTTP` or `admin_stopWS` doesn't bring the
-  refused `debug` and `personal` calls back: restart the node without the
-  server, or without `debug` in its modules.
+  refused calls back. For the `personal` calls, restart the node without
+  `--http` and `--ws`. For the `debug` calls, it is enough to leave `debug` out
+  of `--http.api` and `--ws.api`.
 - There are no EVM, state-transition, chain-rule or protocol changes relative to
   v2.0.49-elemont, so nodes can be updated one at a time.
 
