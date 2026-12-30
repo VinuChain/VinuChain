@@ -92,6 +92,23 @@ $ opera --your-favourite-flags dumpconfig
 
 `--tracenode` enables transaction trace recording. `--tracenode=false` disables it, even if `[OperaStore]` sets `TraceTransactions = true`. Earlier versions enabled recording whenever the flag was present.
 
+### Node management calls
+
+The `admin` module is only available over IPC, not over HTTP or WebSocket:
+
+```shell
+$ opera attach /path/to/datadir/opera.ipc
+```
+
+With `--ipcdisable`, only `opera console` and `opera js`, which start their own node, offer it.
+
+A node that was started with `--http` or `--ws` refuses calls that manage accounts, such as
+`personal_newAccount`, on all its servers, IPC included. If one of these servers offers `debug`,
+the node also refuses the `debug` calls that manage the process or the database. For the `personal`
+calls, restart the node without `--http` and `--ws`. For the `debug` calls, it is enough to leave
+`debug` out of `--http.api` and `--ws.api`. If you use a config file, also change `HTTPHost`, `WSHost`,
+`HTTPModules` or `WSModules` there. Use `opera account new` to create an account.
+
 ### Validator
 
 Create a new validator private key:

@@ -3,9 +3,11 @@ package gossip
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/Fantom-foundation/lachesis-base/gossip/dagprocessor"
+	"github.com/Fantom-foundation/lachesis-base/gossip/itemsfetcher"
 	"github.com/Fantom-foundation/lachesis-base/hash"
 	"github.com/Fantom-foundation/lachesis-base/inter/dag"
 	"github.com/Fantom-foundation/lachesis-base/inter/idx"
@@ -59,6 +61,17 @@ func (h *handler) highestPeerProgress() PeerProgress {
 		}
 	}
 	return max
+}
+
+func (h *handler) makeTxFetcher() *itemsfetcher.Fetcher {
+	return itemsfetcher.New(h.config.Protocol.TxFetcher, itemsfetcher.Callback{
+		OnlyInterested: func(txids []interface{}) []interface{} {
+			return txidsToInterfaces(h.txpool.OnlyNotExisting(h.setCodeQueue.onlyNotQueued(interfacesToTxids(txids))))
+		},
+		Suspend: func() bool {
+			return false
+		},
+	})
 }
 
 func (h *handler) makeDagProcessor(checkers *eventcheck.Checkers) *dagprocessor.Processor {
@@ -316,7 +329,27 @@ func (h *handler) handleTxs(p *peer, txs types.Transactions) {
 	for _, tx := range txs {
 		p.MarkTransaction(tx.Hash())
 	}
-	h.txpool.AddRemotes(txs)
+	// Queue the set-code transactions with too many authorizations to recover now
+	n := leadingTxsAtOnce(txs)
+	now, later := txs[:n:n], types.Transactions(nil)
+	for _, tx := range txs[n:] {
+		if len(tx.SetCodeAuthorizations()) > 0 {
+			later = append(later, tx)
+		} else {
+			now = append(now, tx)
+		}
+	}
+	rejected := h.setCodeQueue.add(p.id, later)
+
+	// The fetcher must ask again for those that don't fit in the queue
+	received := make([]interface{}, 0, len(txs))
+	for _, tx := range txs {
+		if !slices.Contains(rejected, tx) {
+			received = append(received, tx.Hash())
+		}
+	}
+	_ = h.txFetcher.NotifyReceived(received)
+	h.txpool.AddRemotes(now)
 }
 
 func (h *handler) handleEventHashes(p *peer, announces hash.Events) {
@@ -455,11 +488,6 @@ func (h *handler) handleMsg(p *peer) error {
 		if err := checkLenLimits(len(txs), txs); err != nil {
 			return err
 		}
-		txids := make([]interface{}, txs.Len())
-		for i, tx := range txs {
-			txids[i] = tx.Hash()
-		}
-		_ = h.txFetcher.NotifyReceived(txids)
 		h.handleTxs(p, txs)
 
 	case NewEvmTxHashesMsg:

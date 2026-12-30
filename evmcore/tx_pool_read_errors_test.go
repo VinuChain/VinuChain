@@ -206,7 +206,7 @@ func TestPoolKeepsQueuedTransactionsWithUnknownPendingNonce(t *testing.T) {
 	}
 
 	pool.mu.Lock()
-	errs, _ := pool.addTxsLocked(txs, false) // reads the account, but not the pending nonce
+	errs, _ := pool.addTxsLocked(txs, false, nil) // reads the account, but not the pending nonce
 	db.fail.Store(true)
 	promoted := pool.promoteExecutables([]common.Address{addr})
 	pool.mu.Unlock()
@@ -477,4 +477,51 @@ func TestLocalTransactionsGauge(t *testing.T) {
 	}
 	pool.mu.Unlock()
 	check(0, "all are removed")
+}
+
+// The same must hold for a set-code transaction. The pool must not recover its
+// authorities before it can read the account, and must then reserve them.
+func TestPoolKeepsSetCodeJournalAfterReadErrors(t *testing.T) {
+	defer func(meter metrics.Meter) { invalidTxMeter = meter }(invalidTxMeter)
+	invalidTxMeter = metrics.NewMeterForced()
+	defer invalidTxMeter.Stop()
+	chain, keys := newUnreliableChain(t)
+	auth := signedAuth(t, newKey(t))
+	setCode := pricedSetCodeTx(t, readErrorsNonce, 1, keys[0], auth)
+	legacy := transaction(readErrorsNonce, 100000, keys[1])
+	both := []common.Hash{setCode.Hash(), legacy.Hash()}
+
+	config := testTxPoolConfig
+	config.Journal = filepath.Join(t.TempDir(), "transactions.rlp")
+	journal := newTxJournal(config.Journal)
+	require.NoError(t, journal.rotate(map[common.Address]types.Transactions{{}: {setCode, legacy}}))
+	require.NoError(t, journal.close())
+
+	chain.db.fail.Store(true)
+	pool := NewTxPool(config, pragueTxPoolConfig(), chain)
+	defer pool.Stop()
+	recovered := new(atomic.Int64)
+	pool.mu.Lock()
+	pool.recoverAuthority = func(auth *types.SetCodeAuthorization) (common.Address, error) {
+		recovered.Add(1)
+		return auth.Authority()
+	}
+	pool.mu.Unlock()
+	<-pool.requestReset(nil, nil)
+	require.ErrorContains(t, pool.addRemoteSync(setCode), readError)
+	requireStats(t, pool, 0, 0)
+	pool.mu.Lock()
+	unchecked := len(pool.journal.unchecked)
+	pool.mu.Unlock()
+	require.Equal(t, 2, unchecked)
+	require.ElementsMatch(t, both, journaledTxs(t, config.Journal))
+	require.Zero(t, recovered.Load())
+	require.Zero(t, invalidTxMeter.Count(), "they are not known to be invalid")
+
+	chain.db.fail.Store(false)
+	<-pool.requestReset(nil, nil)
+	requireStats(t, pool, 2, 0)
+	require.EqualValues(t, 1, recovered.Load())
+	require.NotNil(t, pool.all.GetLocal(setCode.Hash()))
+	require.ErrorIs(t, pool.addRemoteSync(pricedSetCodeTx(t, 0, 1, keys[2], auth)), ErrAuthorityReserved)
 }

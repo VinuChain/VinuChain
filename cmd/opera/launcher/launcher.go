@@ -33,6 +33,7 @@ import (
 	"github.com/Fantom-foundation/go-opera/opera/genesis"
 	"github.com/Fantom-foundation/go-opera/opera/genesisstore"
 	"github.com/Fantom-foundation/go-opera/utils/errlock"
+	"github.com/Fantom-foundation/go-opera/utils/rpcguard"
 	"github.com/Fantom-foundation/go-opera/valkeystore"
 	_ "github.com/Fantom-foundation/go-opera/version"
 )
@@ -425,6 +426,7 @@ func makeNodeFromGenesis(ctx *cli.Context, cfg *config, genesisStore *genesissto
 	}
 
 	stack.RegisterAPIs(svc.APIs())
+	rpcguard.ProtectDebug(stack) // after all other debug services
 	stack.RegisterProtocols(svc.Protocols())
 	stack.RegisterLifecycle(svc)
 
@@ -444,10 +446,12 @@ func makeNodeFromGenesis(ctx *cli.Context, cfg *config, genesisStore *genesissto
 }
 
 func makeConfigNode(ctx *cli.Context, cfg *node.Config) *node.Node {
+	rpcguard.RemoveAdmin(cfg)
 	stack, err := node.New(cfg)
 	if err != nil {
 		utils.Fatalf("Failed to create the protocol stack: %v", err)
 	}
+	rpcguard.RefuseNewServers(stack)
 
 	return stack
 }
