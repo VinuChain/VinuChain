@@ -1130,7 +1130,8 @@ func (b cancelOnSave) TxTraceSave(ctx context.Context, h common.Hash, data []byt
 // answer must still have all of them.
 func TestTraceReplayTimeLimitWhileSaving(t *testing.T) {
 	env := newReplayEnv(t)
-	block, _ := env.processBlock(t, time.Second, env.Transfer(1, 2, common.Big1), env.Transfer(1, 2, common.Big1))
+	block, _ := env.processBlock(t, time.Second,
+		env.Transfer(1, 2, common.Big1), env.Transfer(1, 2, common.Big1), env.Transfer(1, 2, common.Big1))
 	env.store.txtraceStore = newTraceStore()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
