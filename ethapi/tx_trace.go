@@ -96,8 +96,9 @@ func (s *PublicTxTraceAPI) traceBlock(ctx context.Context, block *evmcore.EvmBlo
 			if ctx.Err() != nil {
 				// the request's own time limit already passed; stop saving,
 				// don't pay for marshalling and writing what it computed too
-				// late. TxTraceSave also checks this itself, per save.
-				break
+				// late. TxTraceSave also checks this itself, per save. The other
+				// traces still belong in the answer.
+				continue
 			}
 			if data, err := json.Marshal(replayed[i]); err != nil {
 				log.Error("Cannot marshal tx traces for storage", "txHash", tx.Hash(), "err", err)

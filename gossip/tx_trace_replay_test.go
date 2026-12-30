@@ -1131,3 +1131,29 @@ func TestTraceReplayHasOwnEvmWriter(t *testing.T) {
 	require.NoError(t, run(processing))
 	require.ErrorIs(t, run(replay.VMConfig.StatePrecompiles[evmwriter.ContractAddress]), vm.ErrExecutionReverted, "the payback contract is protected")
 }
+
+// cancelOnSave cancels the request once the first trace is saved.
+type cancelOnSave struct {
+	*EthAPIBackend
+	cancel context.CancelFunc
+}
+
+func (b cancelOnSave) TxTraceSave(ctx context.Context, h common.Hash, data []byte) error {
+	defer b.cancel()
+	return b.EthAPIBackend.TxTraceSave(ctx, h, data)
+}
+
+// The time can run out while the traces of a replayed block are saved. The
+// answer must still have all of them.
+func TestTraceReplayTimeLimitWhileSaving(t *testing.T) {
+	env := newReplayEnv(t)
+	block, _ := env.processBlock(t, time.Second, env.Transfer(1, 2, common.Big1), env.Transfer(1, 2, common.Big1))
+	env.store.txtraceStore = newTraceStore()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	traces, err := ethapi.NewPublicTxTraceAPI(cancelOnSave{env.EthAPI, cancel}).Block(ctx, numberOf(block))
+
+	require.NoError(t, err)
+	require.Len(t, *traces, len(block.Transactions))
+}
