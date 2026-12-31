@@ -620,7 +620,7 @@ func (b fourthBlockFails) BlockByNumber(ctx context.Context, n rpc.BlockNumber) 
 	return b.savedTracesBackend.BlockByNumber(ctx, n)
 }
 
-// Exactly 10,000 matches don't end the range: a later block that fails still
+// Exactly 10,000 results don't end the range: a later block that fails still
 // fails the request, unless count asked for no more than those.
 func TestFilterFailureAfterTheLimit(t *testing.T) {
 	defer func(count func() int) { filterWorkerCount = count }(filterWorkerCount)
