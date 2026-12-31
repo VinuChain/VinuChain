@@ -32,7 +32,9 @@ func (b *EthAPIBackend) BlockReplay(evmBlock *evmcore.EvmBlock) (*ethapi.BlockRe
 		return nil, fmt.Errorf("block %d not found", n)
 	}
 	// The genesis transactions ran on a state that no block holds, so the block
-	// they made can't be replayed. No epoch is recorded for it.
+	// they made can't be replayed. No epoch is recorded for it. A genesis file
+	// that starts at a later epoch has such a first block too, without its
+	// parent.
 	if genesis := store.GetGenesisBlockIndex(); genesis != nil && n <= *genesis && store.FindBlockEpoch(n) == 0 {
 		return nil, ethapi.ErrGenesisBlock
 	}
@@ -206,13 +208,9 @@ func (b *EthAPIBackend) processingBaseFee(evmBlock *evmcore.EvmBlock, rules oper
 	}
 	minFee := new(big.Int).Set(rules.Economy.MinGasPrice)
 	parentNum := idx.Block(evmBlock.NumberU64() - 1)
-	// GetHeader silently falls back to empty rules, and so to a nil BaseFee, when
-	// the parent's own epoch's rules are gone from history (they're pruned after
-	// enough epochs pass); that looks exactly like a real pre-London parent, and
-	// either way a plain nil would make this candidate the only one tried. Tell
-	// the two apart first, so a missing history doesn't get silently treated as
-	// London never having activated.
-	// the same epoch that GetHeader takes the rules from
+	// GetHeader takes empty rules for a parent whose epoch's rules are pruned,
+	// which looks like a parent from before London. Don't replay on that.
+	// The epoch is the one GetHeader takes the rules from.
 	parentBlock := b.svc.store.GetBlock(parentNum)
 	if parentBlock == nil {
 		return nil, fmt.Errorf("parent of block %d not found", evmBlock.NumberU64())

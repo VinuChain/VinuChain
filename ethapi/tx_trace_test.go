@@ -301,15 +301,41 @@ func TestFilterEmptyAddressLists(t *testing.T) {
 	}
 }
 
-func TestMatchesAddressesWithoutAnAction(t *testing.T) {
+// An address list filters the sender or the recipient; an empty one nothing.
+func TestMatchesAddresses(t *testing.T) {
+	sender, recipient := common.Address{1}, common.Address{2}
 	none := map[common.Address]struct{}{}
-	some := map[common.Address]struct{}{{1}: {}}
-	trace := &txtrace.ActionTrace{}
+	from := map[common.Address]struct{}{sender: {}}
+	to := map[common.Address]struct{}{recipient: {}}
 
-	require.True(t, matchesAddresses(trace, nil, nil))
-	require.True(t, matchesAddresses(trace, none, none))
-	require.False(t, matchesAddresses(trace, some, nil))
-	require.False(t, matchesAddresses(trace, nil, some))
+	call := &txtrace.ActionTrace{Action: &txtrace.AddressAction{From: &sender, To: &recipient}}
+	noSender := &txtrace.ActionTrace{Action: &txtrace.AddressAction{To: &recipient}}
+	noRecipient := &txtrace.ActionTrace{Action: &txtrace.AddressAction{From: &sender}}
+	noAction := &txtrace.ActionTrace{}
+
+	for _, test := range []struct {
+		name     string
+		trace    *txtrace.ActionTrace
+		from, to map[common.Address]struct{}
+		want     bool
+	}{
+		{"no lists", call, nil, nil, true},
+		{"empty lists", call, none, none, true},
+		{"from", call, from, nil, true},
+		{"other sender", call, to, nil, false},
+		{"to", call, nil, to, true},
+		{"other recipient", call, nil, from, false},
+		{"both", call, from, to, true},
+		{"only the sender", call, from, from, false},
+		{"only the recipient", call, to, to, false},
+		{"no sender", noSender, from, nil, false},
+		{"no recipient", noRecipient, nil, to, false},
+		{"no action, no lists", noAction, nil, nil, true},
+		{"no action, from", noAction, from, nil, false},
+		{"no action, to", noAction, nil, to, false},
+	} {
+		require.Equal(t, test.want, matchesAddresses(test.trace, test.from, test.to), test.name)
+	}
 }
 
 // receiptMismatchBackend is a minimal Backend stub for TestTraceBlock_ReceiptCountMismatch.
