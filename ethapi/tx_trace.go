@@ -112,7 +112,8 @@ func (s *PublicTxTraceAPI) traceTx(
 	}
 	// A transaction that was cut off leaves a wrong state for the ones after it.
 	if ctx.Err() != nil {
-		// a request that ended is the client's doing, and no reason to warn
+		// The request ended: the client left or its time limit passed, and the
+		// caller gets that error. No reason to warn.
 		logCutOff := log.Warn
 		if request.Err() != nil {
 			logCutOff = log.Debug
