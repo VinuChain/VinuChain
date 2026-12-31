@@ -30,6 +30,7 @@ import (
 	"github.com/Fantom-foundation/go-opera/inter/ibr"
 	"github.com/Fantom-foundation/go-opera/inter/ier"
 	"github.com/Fantom-foundation/go-opera/opera"
+	"github.com/Fantom-foundation/go-opera/opera/contracts/sfc"
 	"github.com/Fantom-foundation/go-opera/opera/genesis"
 	"github.com/Fantom-foundation/go-opera/opera/genesisstore"
 	"github.com/Fantom-foundation/go-opera/payback"
@@ -67,13 +68,6 @@ func DefaultBlockProc() BlockProc {
 		EventsModule:     eventmodule.New(),
 		EVMModule:        evmmodule.New(),
 	}
-}
-
-func (b *GenesisBuilder) GetStateDB() *state.StateDB {
-	if b.tmpStateDB == nil {
-		panic("GetStateDB called before NewGenesisBuilder initialized tmpStateDB")
-	}
-	return b.tmpStateDB
 }
 
 func (b *GenesisBuilder) AddBalance(acc common.Address, balance *big.Int) {
@@ -187,6 +181,15 @@ func (b *GenesisBuilder) ExecuteGenesisTxs(blockProc BlockProc, genesisTxs types
 		sealer.Update(bs, es)
 		bs, es = sealer.SealEpoch()
 		txListener.Update(bs, es)
+	}
+
+	// The transactions above need the V1 staking contract. A network that starts with
+	// SfcV2 on never switches it on at an epoch seal, so install the latest contract
+	// here, at the same step as that seal. It must come before the post-internal
+	// transactions: they record the epoch, and with V1's records the validators would
+	// lose their commission for it.
+	if es.Rules.Upgrades.SfcV2 {
+		b.tmpStateDB.SetCode(sfc.ContractAddress, sfc.GetLatestContractBin())
 	}
 
 	// Execute post-internal transactions
