@@ -544,11 +544,15 @@ func TestFilterResultCountWithAddresses(t *testing.T) {
 			(*traces)[j].Action = &txtrace.AddressAction{From: &sender}
 		}
 	}
-	for count, want := range map[uint]int{0: 12, 5: 5} {
+	// above 12, so that all traces are read
+	for _, test := range []struct {
+		count, after uint
+		want         int
+	}{{0, 0, 12}, {5, 0, 5}, {20, 0, 12}, {20, 7, 5}} {
 		traces, err := NewPublicTxTraceAPI(backend).Filter(context.Background(),
-			FilterArgs{FromBlock: &from, ToBlock: &to, FromAddress: &[]common.Address{sender}, Count: count})
-		require.NoError(t, err, "count %d", count)
-		require.Len(t, *traces, want, "count %d", count)
+			FilterArgs{FromBlock: &from, ToBlock: &to, FromAddress: &[]common.Address{sender}, Count: test.count, After: test.after})
+		require.NoError(t, err, "count %d after %d", test.count, test.after)
+		require.Len(t, *traces, test.want, "count %d after %d", test.count, test.after)
 	}
 }
 
