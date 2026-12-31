@@ -33,8 +33,8 @@ func (b *EthAPIBackend) BlockReplay(evmBlock *evmcore.EvmBlock) (*ethapi.BlockRe
 	}
 	// The genesis transactions ran on a state that no block holds, so the block
 	// they made can't be replayed. No epoch is recorded for it. A genesis file
-	// that starts at a later epoch has such a first block too, without its
-	// parent.
+	// that starts at a later epoch can hold blocks without a recorded epoch
+	// too, which can't be replayed either.
 	if genesis := store.GetGenesisBlockIndex(); genesis != nil && n <= *genesis && store.FindBlockEpoch(n) == 0 {
 		return nil, ethapi.ErrGenesisBlock
 	}
