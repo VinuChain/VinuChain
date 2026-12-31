@@ -731,6 +731,31 @@ func TestTraceReplayBeforeElemont(t *testing.T) {
 	check(block, processed, 3)
 }
 
+// Without Podgorica there are no stake reads, so a replay before Elemont has no
+// third way to run the block.
+func TestReplayConditionsWithoutPodgorica(t *testing.T) {
+	env := newReplayEnv(t)
+	env.changeRules(func(rules *opera.Rules) { rules.Blocks.MaxBlockGas = 8000000 })
+	block, _ := env.processEvents(t, time.Second,
+		types.Transactions{callTxWithGas(t, env.testEnv, env.looper, maxGasLimit)},
+		types.Transactions{dynamicFeeCallTx(t, env.testEnv, env.blockReader)})
+	require.Equal(t, 1, block.BaseFee.Cmp(env.store.GetRules().Economy.MinGasPrice), "raised base fee")
+
+	rules := env.store.GetRules()
+	rules.Upgrades.Elemont = false
+	after := rules.Upgrades
+	after.Elemont = true
+	setUpgrades(env.testEnv, opera.UpgradeHeight{Upgrades: rules.Upgrades},
+		opera.UpgradeHeight{Upgrades: after, Height: idx.Block(block.NumberU64()) + upgradeDistance - 1})
+
+	for podgorica, want := range map[bool]int{true: 3, false: 2} {
+		rules.Upgrades.Podgorica = podgorica
+		conditions, err := env.EthAPI.replayConditions(block, rules)
+		require.NoError(t, err)
+		require.Len(t, conditions, want, "podgorica %v", podgorica)
+	}
+}
+
 // A contract can pass BASEFEE to another call that doesn't log or return it,
 // so a wrong base fee isn't caught by the receipt, the logs or the state root
 // either. Close to an upgrade, where more than one base fee is tried, this
