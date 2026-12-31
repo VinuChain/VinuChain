@@ -364,12 +364,11 @@ func TestVinuChainMainNetRulesQuotaCacheAddress(t *testing.T) {
 		"mainnet QuotaCacheAddress must not be the stale implementation address")
 }
 
-// TestVinuChainMainNetRulesUpgradeFlags pins the staged mainnet full-parity
-// upgrade set for the release scheduled 2026-08-29 10:00 UTC. It is the single
-// guardrail that documents exactly which flags the next mainnet binary will
-// carry, and it covers all 24 fields of opera.Upgrades. Update it deliberately
-// when the mainnet upgrade scope changes — never to make a build pass by
-// accident.
+// TestVinuChainMainNetRulesUpgradeFlags pins the mainnet full-parity upgrade
+// set of the 2026-08-29 release. It is the single guardrail that documents
+// exactly which flags mainnet runs, and it covers all 24 fields of
+// opera.Upgrades. Update it deliberately when the mainnet upgrade scope
+// changes — never to make a build pass by accident.
 func TestVinuChainMainNetRulesUpgradeFlags(t *testing.T) {
 	require := require.New(t)
 	up := VinuChainMainNetRules().Upgrades

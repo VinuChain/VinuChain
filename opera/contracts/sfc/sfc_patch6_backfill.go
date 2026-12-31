@@ -79,8 +79,8 @@ var patch6TestnetDelegationBackfill = []patch6DelegationBackfill{
 // seal. If a pair is missing from this list at that seal, there is no
 // post-activation fix.
 //
-// Re-derive and re-verify this list immediately before any mainnet SfcV2
-// activation release. Do not trust a prior snapshot.
+// Mainnet applied this list when it activated SfcV2 at epoch 7889. Don't change
+// it: a node that replays that seal must make the same corrections.
 var mainnetSfcV2DelegationBackfill = []patch6DelegationBackfill{
 	// --- added 2026-08-19 re-derivation (55,251,965.15 VC) ---
 	patch6Backfill("0x92a5e5e1d49Ee352F6f22854C29976599de7b21a", 13),

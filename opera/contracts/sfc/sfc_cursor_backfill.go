@@ -83,9 +83,9 @@ var testnetCursorBackfill = []cursorBackfillPair{
 	cursorPair("0xfe62bd156e62214fbdd18233d9a101526b9f4dde", 18, 5933),
 }
 
-// mainnetCursorBackfill is intentionally empty: mainnet has not activated SfcV2
-// and ships the permanent reward-cursor fix via GetLatestContractBin() on its
-// first activation, so there are no already-corrupted mainnet pairs to correct.
+// mainnetCursorBackfill is intentionally empty: mainnet's first SfcV2 activation
+// installed GetLatestContractBin(), which already had the permanent reward-cursor
+// fix, so there are no corrupted mainnet pairs to correct.
 var mainnetCursorBackfill = []cursorBackfillPair{}
 
 // CursorBackfillStats reports the deterministic cursor corrections applied at
