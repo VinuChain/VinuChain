@@ -603,8 +603,8 @@ func (b *EthAPIBackend) TxTraceByHash(ctx context.Context, h common.Hash) (*[]tx
 }
 
 // TxTraceSave saves transaction traces for the given tx hash. It does nothing
-// once the request's own time limit has passed, so a reply that already missed
-// its deadline doesn't still write what it computed.
+// once the request's time limit has passed or it was cancelled, so a reply that
+// already failed doesn't still write what it computed.
 func (b *EthAPIBackend) TxTraceSave(ctx context.Context, h common.Hash, traceBytes []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
