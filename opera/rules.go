@@ -334,9 +334,9 @@ type Upgrades struct {
 	//
 	// Testnet-only at activation time: mainnet has not yet activated any SfcV2*
 	// flag and will consume the latest available bytecode directly on its first
-	// SfcV2 activation via GetLatestContractBin(), which already points at the
-	// Cycle-162 reward-cursor bytecode — so mainnet's first SfcV2 activation
-	// ships the permanent fix without needing this re-flash flag.
+	// SfcV2 activation via GetLatestContractBin(), which includes this fix —
+	// so mainnet's first SfcV2 activation ships the permanent fix without needing
+	// this re-flash flag.
 	//
 	// The bytecode comes from sfc.GetPatch7ContractBin(). The node refuses to
 	// start if it is invalid (see sfc.EnforcePatchStartupCheck).
@@ -358,9 +358,9 @@ type Upgrades struct {
 	//
 	// Testnet-only at activation time: mainnet has not yet activated any SfcV2*
 	// flag and will consume the latest available bytecode directly on its first
-	// SfcV2 activation via GetLatestContractBin(), which points at the Cycle-163
-	// reactivation bytecode — so mainnet's first SfcV2 activation ships the
-	// permanent fix without needing this re-flash flag.
+	// SfcV2 activation via GetLatestContractBin(), which includes this fix —
+	// so mainnet's first SfcV2 activation ships the permanent fix without needing
+	// this re-flash flag.
 	//
 	// A one-shot storage backfill for any PRE-upgrade stranded reactivation-gap
 	// pairs (sfc_patch8_backfill.go) is gated to NetworkID 206 at the activation
@@ -382,9 +382,9 @@ type Upgrades struct {
 	//
 	// Testnet-only at activation time: mainnet has not yet activated any SfcV2*
 	// flag and will consume the latest available bytecode directly on its first
-	// SfcV2 activation via GetLatestContractBin(), which points at the Cycle-164
-	// two-reward-fix bytecode — so mainnet's first SfcV2 activation ships the
-	// permanent fix without needing this re-flash flag.
+	// SfcV2 activation via GetLatestContractBin(), which includes these fixes —
+	// so mainnet's first SfcV2 activation ships them without needing this re-flash
+	// flag.
 	//
 	// A one-shot storage backfill for any PRE-upgrade stranded pairs
 	// (sfc_patch9_backfill.go) is gated to NetworkID 206 at the activation
@@ -652,11 +652,11 @@ func VinuChainTestNetRules() Rules {
 // already picks up every subsequent correctness fix to the V2 bytecode.
 //
 // This is provable, not assumed: sfc.GetLatestContractBin() and
-// sfc.GetPatch9ContractBin() are byte-identical (both 48,336 bytes, sha256
-// b25a749fe4fa4191bafc2f48d62f046176e1c9ba8fb914fa4a6f81651c4344af — the
-// Cycle-164 blob live on testnet after all nine patches). The activation
+// sfc.GetPatch10ContractBin() are byte-identical (both 48,757 bytes, sha256
+// 134a508b13d46647052b64f8d6691f0b939d2afaa0fa400882c6653a40a77887 — the
+// Cycle-165 blob live on testnet after all ten patches). The activation
 // branches in gossip/block_processor.go run in declaration order, so setting
-// SfcV2Patch1-9 here would issue nine redundant SetCode calls ending at exactly
+// SfcV2Patch1-10 here would issue ten redundant SetCode calls ending at exactly
 // the bytes SfcV2 alone installs, while tripping the "Multiple SfcV2Patch* flags
 // activating in the same epoch seal" divergence warning. Same end state, worse
 // signal. PaybackV2Patch is unset for the same reason: it repairs a chain that

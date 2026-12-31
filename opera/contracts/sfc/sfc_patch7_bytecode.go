@@ -5,8 +5,7 @@ import "github.com/ethereum/go-ethereum/common/hexutil"
 // GetPatch7ContractBin returns the Cycle-162 reward-cursor SFC bytecode
 // re-flashed by the SfcV2Patch7 upgrade. It is distinct from the historical
 // Patch4/Patch5/Patch6 accessors so each sealed testnet re-flash remains
-// reproducible, while fresh SfcV2 activations consume this bytecode through
-// GetLatestContractBin().
+// reproducible.
 //
 // Cycle-162 source: VinuChain/vinuchain-lists contracts/vinuchain/SFC.sol.
 // Compiled with solc 0.5.17+commit.d19bba13 --optimize --optimize-runs=10000

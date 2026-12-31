@@ -5,8 +5,7 @@ import "github.com/ethereum/go-ethereum/common/hexutil"
 // GetPatch8ContractBin returns the Cycle-163 self-service-reactivation SFC
 // bytecode re-flashed by the SfcV2Patch8 upgrade. It is distinct from the
 // historical Patch4/Patch5/Patch6/Patch7 accessors so each sealed testnet
-// re-flash remains reproducible, while fresh SfcV2 activations consume this
-// bytecode through GetLatestContractBin().
+// re-flash remains reproducible.
 //
 // Cycle-163 source: VinuChain/vinuchain-lists contracts/vinuchain/SFC.sol.
 // Compile it with the pinned toolchain, byte-for-byte:

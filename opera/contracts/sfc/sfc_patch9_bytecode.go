@@ -5,8 +5,7 @@ import "github.com/ethereum/go-ethereum/common/hexutil"
 // GetPatch9ContractBin returns the Cycle-164 two-reward-fix SFC bytecode
 // re-flashed by the SfcV2Patch9 upgrade. It is distinct from the historical
 // Patch4/Patch5/Patch6/Patch7/Patch8 accessors so each sealed testnet
-// re-flash remains reproducible, while fresh SfcV2 activations consume this
-// bytecode through GetLatestContractBin().
+// re-flash remains reproducible.
 //
 // Cycle-164 source: VinuChain/vinuchain-lists contracts/vinuchain/SFC.sol.
 // Compile it with the pinned toolchain, byte-for-byte:
