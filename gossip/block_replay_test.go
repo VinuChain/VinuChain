@@ -5,10 +5,12 @@ import (
 	"testing"
 
 	"github.com/Fantom-foundation/lachesis-base/inter/idx"
+	"github.com/ethereum/go-ethereum/params"
 	"github.com/stretchr/testify/require"
 
 	"github.com/Fantom-foundation/go-opera/evmcore"
 	"github.com/Fantom-foundation/go-opera/inter"
+	"github.com/Fantom-foundation/go-opera/inter/iblockproc"
 	"github.com/Fantom-foundation/go-opera/opera"
 )
 
@@ -39,4 +41,38 @@ func TestProcessingBaseFeeWithoutParentEpochState(t *testing.T) {
 
 	_, err := b.processingBaseFee(block, rules)
 	require.ErrorContains(t, err, "the rules of epoch 5, the parent of block 100, are not available")
+}
+
+// The first London block's parent has no base fee, and gets the initial one.
+// A parent that the chain says is a London block must have one. The store is
+// filled by hand, as above.
+func TestProcessingBaseFeeAfterParentWithoutOne(t *testing.T) {
+	const parentEpoch, blockNum = idx.Epoch(5), idx.Block(100)
+	rules := opera.Rules{}
+	rules.Upgrades.Berlin, rules.Upgrades.London = true, true
+	rules.Economy.MinGasPrice = big.NewInt(1000)
+	before := rules
+	before.Upgrades.London = false
+
+	for _, londonAt := range []idx.Block{blockNum, 0} {
+		store := NewMemStore()
+		store.SetBlockEpochState(iblockproc.BlockState{}, iblockproc.EpochState{Epoch: parentEpoch + 1, Rules: rules})
+		store.SetHistoryBlockEpochState(parentEpoch, iblockproc.BlockState{}, iblockproc.EpochState{Epoch: parentEpoch, Rules: before})
+		if londonAt != 0 {
+			store.AddUpgradeHeight(opera.UpgradeHeight{Upgrades: before.Upgrades})
+		}
+		store.AddUpgradeHeight(opera.UpgradeHeight{Upgrades: rules.Upgrades, Height: londonAt})
+		store.SetBlock(blockNum-1, &inter.Block{Atropos: fakeEventForEpoch(parentEpoch).ID()})
+
+		b := &EthAPIBackend{svc: &Service{store: store}, state: NewEvmStateReader(store)}
+		block := &evmcore.EvmBlock{EvmHeader: evmcore.EvmHeader{Number: big.NewInt(int64(blockNum))}}
+		fee, err := b.processingBaseFee(block, rules)
+		if londonAt == blockNum {
+			require.NoError(t, err)
+			require.Equal(t, big.NewInt(params.InitialBaseFee), fee)
+		} else {
+			require.ErrorContains(t, err, "parent of block 100 has no base fee")
+		}
+		store.Close()
+	}
 }
