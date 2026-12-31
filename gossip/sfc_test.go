@@ -2,7 +2,7 @@ package gossip
 
 // go-opera built these four bindings with the commands below. They are kept only for
 // reference: they build Fantom's contracts, and the bindings here hold VinuChain's.
-// $DOLLAR is how go generate writes a $, so replace it before running one in a shell.
+// $DOLLAR is how go generate writes a $. To run one of these in a shell, write \$ instead.
 //
 // compile SFC with truffle
 //	bash -c "cd ../../opera-sfc && git checkout c1d33c81f74abf82c0e22807f16e609578e10ad8"
