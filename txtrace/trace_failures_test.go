@@ -89,7 +89,7 @@ func TestTraceOfFailedInnerCalls(t *testing.T) {
 		callee     []byte
 		message    string
 	}{
-		{"invalid opcode", allGas, noValue, invalid, "invalid opcode: INVALID"},
+		{"invalid opcode", allGas, noValue, invalid, "invalid opcode: opcode 0xfe not defined"},
 		{"out of gas", []byte{0x03, 0xe8}, noValue, loop, "out of gas"},
 		{"revert", allGas, noValue, concat(push([]byte{0}, []byte{0}), []byte{byte(vm.REVERT)}), "Reverted"},
 		{"insufficient balance", allGas, oneValue, stop, "insufficient balance for transfer"},
@@ -136,7 +136,7 @@ func TestTraceOfFailedCreate(t *testing.T) {
 	traces := traceCall(t, code, stop)
 	require.Len(t, traces, 3)
 	requireSucceeded(t, traces[0])
-	requireFailed(t, traces[1], "invalid opcode: INVALID")
+	requireFailed(t, traces[1], "invalid opcode: opcode 0xfe not defined")
 	require.NotNil(t, traces[2].Action.From)
 	require.NotEqual(t, common.Address{}, *traces[2].Action.From)
 	require.NotEqual(t, traceCaller, *traces[2].Action.From)
