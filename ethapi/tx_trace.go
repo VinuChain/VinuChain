@@ -41,9 +41,9 @@ import (
 // save failure.
 var ErrNoTraceStore = errors.New("transaction trace store is not initialized")
 
-// ErrGenesisBlock means that a block holds the genesis transactions, which
-// can't be replayed. Their trace entries say so instead.
-var ErrGenesisBlock = errors.New("the genesis block can't be replayed")
+// ErrGenesisBlock means that a block is the first one of the node's genesis,
+// which can't be replayed. Its trace entries say so instead.
+var ErrGenesisBlock = errors.New("the first block of the genesis can't be replayed")
 
 // PublicTxTraceAPI provides an API to access transaction tracing.
 type PublicTxTraceAPI struct {
@@ -101,10 +101,11 @@ func (s *PublicTxTraceAPI) traceBlock(ctx context.Context, block *evmcore.EvmBlo
 			}
 			traces[i] = replayed[i]
 			if genesis || ctx.Err() != nil {
-				// a genesis entry isn't a trace. Else the request's own time limit already passed; stop saving,
-				// don't pay for marshalling and writing what it computed too
-				// late. TxTraceSave also checks this itself, per save. The other
-				// traces still belong in the answer.
+				// A genesis entry isn't a trace, so it isn't saved.
+				// Nothing is saved either once the request's time limit has
+				// passed: don't pay for marshalling and writing that late.
+				// TxTraceSave checks that for each save too. The other traces
+				// still belong in the answer.
 				continue
 			}
 			if data, err := json.Marshal(replayed[i]); err != nil {
