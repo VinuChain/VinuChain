@@ -483,6 +483,10 @@ func TestFilterResultCount(t *testing.T) {
 		{"count over the limit", 6000, 4001, 10001, 0, -1},
 		{"large count, few traces", 6000, 4000, 1000000, 0, 10000},
 		{"large count with after", 6000, 4001, 1000000, 1, 10000},
+		{"after without count", 5, 3, 0, 6, 2},
+		{"after the last trace", 5, 3, 0, 8, 0},
+		{"over the limit but not after it", 6000, 4001, 0, 1, 10000},
+		{"over the limit even after it", 6000, 4002, 0, 1, -1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			api := NewPublicTxTraceAPI(newSavedTracesBackend(test.first, test.second))
