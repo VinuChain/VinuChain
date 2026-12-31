@@ -93,17 +93,18 @@ func TestTraceOfFailedInnerCalls(t *testing.T) {
 		name       string
 		gas, value []byte
 		callee     []byte
+		op         vm.OpCode
 		message    string
 	}{
-		{"invalid opcode", allGas, noValue, invalid, "invalid opcode: opcode 0xfe not defined"},
-		{"out of gas", []byte{0x03, 0xe8}, noValue, loop, "out of gas"},
-		{"revert", allGas, noValue, concat(push([]byte{0}, []byte{0}), []byte{byte(vm.REVERT)}), "Reverted"},
-		{"insufficient balance", allGas, oneValue, stop, "insufficient balance for transfer"},
-		{"write in a static call", allGas, noValue, concat(push([]byte{1}, []byte{0}), []byte{byte(vm.SSTORE)}), "write protection"},
+		{"invalid opcode", allGas, noValue, invalid, vm.CALL, "invalid opcode: opcode 0xfe not defined"},
+		{"out of gas", []byte{0x03, 0xe8}, noValue, loop, vm.CALL, "out of gas"},
+		{"revert", allGas, noValue, concat(push([]byte{0}, []byte{0}), []byte{byte(vm.REVERT)}), vm.CALL, "Reverted"},
+		{"insufficient balance", allGas, oneValue, stop, vm.CALL, "insufficient balance for transfer"},
+		{"write in a static call", allGas, noValue, concat(push([]byte{1}, []byte{0}), []byte{byte(vm.SSTORE)}), vm.STATICCALL, "write protection"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			code := call(test.gas, test.value, noInput)
-			if test.message == "write protection" {
+			if test.op == vm.STATICCALL {
 				code = callWith(vm.STATICCALL, test.gas)
 			}
 			traces := traceCall(t, concat(code, stop), test.callee)
@@ -125,6 +126,12 @@ func TestTraceOfFailedCallGas(t *testing.T) {
 	traces := traceCall(t, concat(call([]byte{0x03, 0xe8}, noValue, noInput), stop), loop)
 	require.Len(t, traces, 2)
 	require.Equal(t, uint64(1000), uint64(traces[1].Action.Gas))
+
+	// a call with value that the caller doesn't have isn't entered, and got
+	// the stipend on top; the code ends without a STOP
+	traces = traceCall(t, call([]byte{0x03, 0xe8}, oneValue, noInput), stop)
+	require.Len(t, traces, 2)
+	require.Equal(t, uint64(3300), uint64(traces[1].Action.Gas))
 }
 
 func TestTraceOfFailedPrecompile(t *testing.T) {
@@ -133,8 +140,7 @@ func TestTraceOfFailedPrecompile(t *testing.T) {
 	code := concat(push(zero, zero, zero, zero, zero, []byte{9}, allGas), []byte{byte(vm.CALL), byte(vm.POP)}, stop)
 	traces := traceCall(t, code, stop)
 	require.Len(t, traces, 2)
-	require.NotEmpty(t, traces[1].Error)
-	require.Nil(t, traces[1].Result)
+	requireFailed(t, traces[1], "invalid input length")
 }
 
 // The entries of a failed call keep their places, and so does the next call.
@@ -167,6 +173,15 @@ func TestTraceOfCallBelowDelegateCall(t *testing.T) {
 	traces := traceCall(t, concat(callWith(vm.DELEGATECALL, allGas), stop), library)
 	require.Len(t, traces, 3)
 	require.Equal(t, traceCaller, *traces[2].Action.From)
+}
+
+// A SELFDESTRUCT in delegated code destroys the contract that delegated.
+func TestTraceOfDelegatedSelfDestruct(t *testing.T) {
+	library := concat(push([]byte{0}), []byte{byte(vm.SELFDESTRUCT)})
+	traces := traceCall(t, concat(callWith(vm.DELEGATECALL, allGas), stop), library)
+	require.Len(t, traces, 3)
+	require.Equal(t, traceCaller, *traces[2].Action.From)
+	require.Equal(t, traceCaller, *traces[2].Action.Address)
 }
 
 func TestTraceOfDepthLimit(t *testing.T) {
@@ -205,11 +220,13 @@ func TestTraceOfFailedCreateKinds(t *testing.T) {
 		}
 		return concat(push(args...), []byte{byte(op), byte(vm.POP)}, stop)
 	}
-	for _, op := range []vm.OpCode{vm.CREATE, vm.CREATE2} {
+	// all but a 64th of what is left after the pushes and the create's 32000
+	for op, gas := range map[vm.OpCode]uint64{vm.CREATE: 165367, vm.CREATE2: 165364} {
 		traces := traceCall(t, create(op, oneValue, zero), stop)
 		require.Len(t, traces, 2, "%s", op)
 		requireFailed(t, traces[1], "insufficient balance for transfer")
 		require.Equal(t, big.NewInt(1), traces[1].Action.Value.ToInt(), "%s", op)
+		require.Equal(t, gas, uint64(traces[1].Action.Gas), "%s", op)
 	}
 
 	// an account is at the address that CREATE takes next

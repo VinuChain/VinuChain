@@ -48,6 +48,16 @@ type TraceStructLogger struct {
 	err          error
 	// frames are the inner calls that are running
 	frames []callFrame
+	// unentered is the last call, if the EVM didn't enter it
+	unentered *unenteredCall
+}
+
+// unenteredCall is a call that the EVM doesn't enter, and so returns the gas of
+// to its caller, which had kept the rest.
+type unenteredCall struct {
+	trace *ActionTrace
+	depth int
+	kept  uint64
 }
 
 // callFrame is the entry of an inner call, and the gas the call got.
@@ -177,6 +187,11 @@ func (tr *TraceStructLogger) CaptureState(env *vm.EVM, pc uint64, op vm.OpCode, 
 	if len(tr.rootTrace.Stack) == 0 {
 		return
 	}
+	// the caller has the gas of its last call back
+	if call := tr.unentered; call != nil && call.depth == depth {
+		call.trace.Action.Gas = hexutil.Uint64(gas - call.kept)
+		tr.unentered = nil
+	}
 	// The opcode failed before it ran, so it did nothing. CaptureExit or
 	// CaptureEnd records the error.
 	if err != nil {
@@ -208,6 +223,8 @@ func (tr *TraceStructLogger) CaptureState(env *vm.EVM, pc uint64, op vm.OpCode, 
 		// the EVM's own checks, in its order: a create that fails them isn't entered
 		if err := canCall(env, depth, from, value); err != nil {
 			setError(trace, err)
+			// the call would have got all the gas left but a 64th
+			trace.Action.Gas = hexutil.Uint64(scope.Contract.Gas - scope.Contract.Gas/64)
 		} else {
 			var address common.Address
 			if op == vm.CREATE2 {
@@ -257,6 +274,7 @@ func (tr *TraceStructLogger) CaptureState(env *vm.EVM, pc uint64, op vm.OpCode, 
 		// a call that fails these checks isn't entered
 		if err := canCall(env, depth, from, value); err != nil {
 			setError(trace, err)
+			tr.unentered = &unenteredCall{trace, depth, scope.Contract.Gas}
 		}
 		fromTrace.childTraces = append(fromTrace.childTraces, trace)
 		tr.rootTrace.Stack = append(tr.rootTrace.Stack, trace)
@@ -300,10 +318,9 @@ func (tr *TraceStructLogger) CaptureState(env *vm.EVM, pc uint64, op vm.OpCode, 
 		tr.traceAddress = addTraceAddress(tr.traceAddress, depth)
 		fromTrace := tr.rootTrace.Stack[len(tr.rootTrace.Stack)-1]
 		trace := NewActionTraceFromTrace(fromTrace, SELFDESTRUCT, tr.traceAddress)
-		action := fromTrace.Action
 
 		from := scope.Contract.Address()
-		traceAction := NewAddressAction(nil, 0, nil, nil, action.Value, nil)
+		traceAction := NewAddressAction(&from, 0, nil, nil, hexutil.Big{}, nil)
 		traceAction.Address = &from
 		refundAddress := common.BytesToAddress(stackPosFromEnd(scope.Stack.Data(), 0).Bytes())
 		traceAction.RefundAddress = &refundAddress
@@ -671,26 +688,11 @@ func (callTrace *CallTrace) processTrace(trace *ActionTrace) {
 	// Snapshot all fields from trace before any AddTrace call, since appending
 	// to callTrace.Actions may reallocate the backing array, invalidating the
 	// pointer for the next loop iteration.
-	traceType := trace.TraceType
-	actionTo := trace.Action.To
 	actionGas := trace.Action.Gas
-	var resultFrom *common.Address
-	if trace.Result != nil {
-		resultFrom = trace.Result.Address
-	}
 	childTraces := trace.childTraces
 	trace.Subtraces = uint64(len(childTraces))
 
 	for _, childTrace := range childTraces {
-		// CaptureState set the sender, except for a SELFDESTRUCT. The parent's
-		// recipient isn't it below a DELEGATECALL or CALLCODE.
-		if childTrace.Action.From == nil {
-			if CALL == traceType {
-				childTrace.Action.From = actionTo
-			} else {
-				childTrace.Action.From = resultFrom
-			}
-		}
 		if childTrace.Result != nil {
 			if actionGas > childTrace.Result.GasUsed {
 				childTrace.Action.Gas = actionGas - childTrace.Result.GasUsed
