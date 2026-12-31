@@ -35,6 +35,7 @@ import (
 	"github.com/Fantom-foundation/go-opera/opera"
 	"github.com/Fantom-foundation/go-opera/opera/contracts/driver"
 	"github.com/Fantom-foundation/go-opera/opera/contracts/evmwriter"
+	"github.com/Fantom-foundation/go-opera/opera/contracts/driverauth"
 	"github.com/Fantom-foundation/go-opera/opera/contracts/sfc"
 	optrace "github.com/Fantom-foundation/go-opera/txtrace"
 	"github.com/Fantom-foundation/go-opera/utils"
@@ -69,10 +70,14 @@ func dynamicFeeCallTx(t *testing.T, env *testEnv, contract common.Address) *type
 
 // delegateTx sends one coin to the SFC contract.
 func delegateTx(t *testing.T, env *testEnv) *types.Transaction {
+	return delegateTxWithGas(t, env, 1000000)
+}
+
+func delegateTxWithGas(t *testing.T, env *testEnv, gas uint64) *types.Transaction {
 	contract, err := sfc100.NewContract(sfc.ContractAddress, env)
 	require.NoError(t, err)
 	opts := env.Pay(1, utils.ToVC(1))
-	opts.GasLimit = 1000000
+	opts.GasLimit = gas
 	tx, err := contract.Delegate(opts, common.Big1)
 	require.NoError(t, err)
 	return tx
@@ -440,7 +445,9 @@ func TestTraceReplaysMatchBlockProcessing(t *testing.T) {
 func TestTraceReplayOfSfcTransaction(t *testing.T) {
 	env := newReplayEnv(t)
 	tx := delegateTx(t, env.testEnv)
-	env.processBlock(t, time.Second, tx)
+	block, _ := env.processBlock(t, time.Second, tx)
+	receipts, err := env.EthAPI.GetReceiptsByNumber(context.Background(), rpc.BlockNumber(block.NumberU64()))
+	require.NoError(t, err)
 	env.store.txtraceStore = newTraceStore()
 	traces, err := ethapi.NewPublicTxTraceAPI(env.EthAPI).Transaction(context.Background(), tx.Hash())
 	require.NoError(t, err)
@@ -450,8 +457,36 @@ func TestTraceReplayOfSfcTransaction(t *testing.T) {
 	require.Equal(t, sfc.ContractAddress, *call.Action.To)
 	require.Equal(t, tx.Value(), call.Action.Value.ToInt())
 	require.Equal(t, tx.Data(), []byte(*call.Action.Input))
-	require.NotZero(t, call.Result.GasUsed)
-	require.Equal(t, sfc.ContractAddress, *(*traces)[1].Action.From)
+	require.Equal(t, receipts[0].GasUsed, uint64(call.Result.GasUsed))
+	require.Equal(t, len(*traces)-1, int(call.Subtraces))
+	inner := (*traces)[1]
+	require.Equal(t, sfc.ContractAddress, *inner.Action.From)
+	require.Equal(t, driverauth.ContractAddress, *inner.Action.To)
+	require.Equal(t, []uint32{0}, inner.TraceAddress)
+}
+
+// An SFC transaction that fails after inner calls keeps them in its trace.
+func TestTraceReplayOfFailedSfcTransaction(t *testing.T) {
+	// what the delegation needs, to give it a little less
+	measure := newReplayEnv(t)
+	block, _ := measure.processBlock(t, time.Second, delegateTx(t, measure.testEnv))
+	receipts, err := measure.EthAPI.GetReceiptsByNumber(context.Background(), rpc.BlockNumber(block.NumberU64()))
+	require.NoError(t, err)
+	require.Equal(t, types.ReceiptStatusSuccessful, receipts[0].Status)
+
+	env := newReplayEnv(t)
+	tx := delegateTxWithGas(t, env.testEnv, receipts[0].GasUsed-2000)
+	block, processed := env.processBlock(t, time.Second, tx)
+	receipts, err = env.EthAPI.GetReceiptsByNumber(context.Background(), rpc.BlockNumber(block.NumberU64()))
+	require.NoError(t, err)
+	require.Equal(t, types.ReceiptStatusFailed, receipts[0].Status)
+	requireSameTraces(t, env.testEnv, block, processed)
+
+	traces, err := ethapi.NewPublicTxTraceAPI(env.EthAPI).Transaction(context.Background(), tx.Hash())
+	require.NoError(t, err)
+	require.Greater(t, len(*traces), 1, "inner calls made before the failure")
+	require.NotEmpty(t, (*traces)[0].Error)
+	require.NotEqual(t, "sfc tx", (*traces)[0].Error)
 }
 
 // The base fee rises after a block that used much gas. Only the header from
