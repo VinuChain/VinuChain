@@ -305,6 +305,17 @@ func TestFilterEmptyAddressLists(t *testing.T) {
 	}
 }
 
+func TestMatchesAddressesWithoutAnAction(t *testing.T) {
+	none := map[common.Address]struct{}{}
+	some := map[common.Address]struct{}{{1}: {}}
+	trace := &txtrace.ActionTrace{}
+
+	require.True(t, matchesAddresses(trace, nil, nil))
+	require.True(t, matchesAddresses(trace, none, none))
+	require.False(t, matchesAddresses(trace, some, nil))
+	require.False(t, matchesAddresses(trace, nil, some))
+}
+
 // receiptMismatchBackend is a minimal Backend stub for TestTraceBlock_ReceiptCountMismatch.
 // It returns a block with one transaction but zero receipts, to trigger the
 // receipts[i] bounds check in traceBlock.
