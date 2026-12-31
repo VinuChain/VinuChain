@@ -161,7 +161,7 @@ jobs:
       # consensus-critical paths are always race-checked even if the full
       # -race run is ever trimmed for time.
       - name: go test -race (fork delta)
-        run: go test -count=1 -race ./payback/... ./opera/... ./evmcore/... ./gossip/... ./valkeystore/...
+        run: go test -count=1 -race ./payback/... ./opera/... ./evmcore/... ./gossip/... ./valkeystore/... ./ethapi/...
 
       # Creates and closes a node, so it sees whether anything still
       # uses its databases while they close.

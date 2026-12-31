@@ -449,6 +449,7 @@ func newSavedTracesBackend(first, second int) *savedTracesBackend {
 		traces := make([]txtrace.ActionTrace, []int{first, second}[i])
 		for j := range traces {
 			traces[j].BlockNumber = *number
+			traces[j].TraceAddress = []uint32{uint32(i + 1), uint32(j)}
 		}
 		b.traces[tx.Hash()] = &traces
 	}
@@ -463,8 +464,9 @@ func (b *savedTracesBackend) TxTraceByHash(_ context.Context, hash common.Hash) 
 	return b.traces[hash], nil
 }
 
-// trace_filter must return all matching traces or an error, never a part of
-// them. With count, the caller asks for a part, of up to 10,000 traces.
+// trace_filter must not cut a result off at the limit and return it as if it
+// were complete. With count, the caller asks for a part, of up to 10,000
+// traces. (Blocks that are missing are still skipped.)
 func TestFilterResultCount(t *testing.T) {
 	from, to := rpc.BlockNumberOrHashWithNumber(1), rpc.BlockNumberOrHashWithNumber(3)
 	for _, test := range []struct {
@@ -486,21 +488,98 @@ func TestFilterResultCount(t *testing.T) {
 			api := NewPublicTxTraceAPI(newSavedTracesBackend(test.first, test.second))
 			traces, err := api.Filter(context.Background(), FilterArgs{FromBlock: &from, ToBlock: &to, Count: test.count, After: test.after})
 			if test.want < 0 {
-				require.EqualError(t, err, "more than 10000 traces match the filter, use a smaller block range, or a smaller count with after")
+				require.EqualError(t, err, "the filter would return more than 10000 traces: use a smaller block range, or page with count (at most 10000) and after")
 				require.Nil(t, traces)
 				return
 			}
 			require.NoError(t, err)
 			require.Len(t, *traces, test.want)
+			// which traces: the block and the place in it
+			at := func(i int) []uint32 {
+				if i < test.first {
+					return []uint32{1, uint32(i)}
+				}
+				return []uint32{2, uint32(i - test.first)}
+			}
+			for i, trace := range *traces {
+				require.Equal(t, at(int(test.after)+i), trace.TraceAddress, "trace %d", i)
+			}
 		})
 	}
 }
 
-// thirdBlockFails fails to read the block after the saved traces.
-type thirdBlockFails struct{ *savedTracesBackend }
+// The limit counts the traces that pass the address filter, not all of them.
+func TestFilterResultCountWithAddresses(t *testing.T) {
+	from, to := rpc.BlockNumberOrHashWithNumber(1), rpc.BlockNumberOrHashWithNumber(3)
+	sender := common.Address{1}
+	backend := newSavedTracesBackend(6000, 6000)
+	for _, traces := range backend.traces {
+		for j := 0; j < len(*traces); j += 1000 {
+			(*traces)[j].Action = &txtrace.AddressAction{From: &sender}
+		}
+	}
+	for count, want := range map[uint]int{0: 12, 5: 5} {
+		traces, err := NewPublicTxTraceAPI(backend).Filter(context.Background(),
+			FilterArgs{FromBlock: &from, ToBlock: &to, FromAddress: &[]common.Address{sender}, Count: count})
+		require.NoError(t, err, "count %d", count)
+		require.Len(t, *traces, want, "count %d", count)
+	}
+}
 
-func (b thirdBlockFails) BlockByNumber(ctx context.Context, n rpc.BlockNumber) (*evmcore.EvmBlock, error) {
-	if n == 3 {
+// overLimitBackend has more traces than the limit in its first block, holds
+// the second block until its request is cancelled, and has empty blocks after.
+type overLimitBackend struct {
+	*savedTracesBackend
+	t       *testing.T
+	read    *atomic.Int64
+	sibling chan struct{}
+}
+
+func (b overLimitBackend) BlockByNumber(ctx context.Context, n rpc.BlockNumber) (*evmcore.EvmBlock, error) {
+	b.read.Add(1)
+	switch n {
+	case 1:
+		select {
+		case <-b.sibling:
+		case <-time.After(10 * time.Second):
+			b.t.Error("the other worker did not start")
+		}
+		return b.blocks[0], nil
+	case 2:
+		close(b.sibling)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(10 * time.Second):
+			b.t.Error("the other worker was not cancelled")
+		}
+	}
+	return b.blocks[2], nil
+}
+
+// Too many results end the replays that run and leave the rest of the range.
+func TestFilterStopsAfterTheLimit(t *testing.T) {
+	defer func(count func() int) { filterWorkerCount = count }(filterWorkerCount)
+	filterWorkerCount = func() int { return 2 }
+
+	// far more than the limit, so that it is passed while the block is sent
+	backend := overLimitBackend{newSavedTracesBackend(20000, 0), t, new(atomic.Int64), make(chan struct{})}
+	got, err := filterRange(context.Background(), backend, 1, 1000)
+
+	require.ErrorIs(t, err, errTooManyTraces)
+	require.Nil(t, got)
+	require.Equal(t, int64(2), backend.read.Load())
+}
+
+// fourthBlockFails has an empty third block that takes a while to read, so
+// that all traces arrive before the next read, and fails to read the fourth.
+type fourthBlockFails struct{ *savedTracesBackend }
+
+func (b fourthBlockFails) BlockByNumber(ctx context.Context, n rpc.BlockNumber) (*evmcore.EvmBlock, error) {
+	switch n {
+	case 3:
+		time.Sleep(200 * time.Millisecond)
+	case 4:
 		return nil, errors.New("block read")
 	}
 	return b.savedTracesBackend.BlockByNumber(ctx, n)
@@ -509,9 +588,12 @@ func (b thirdBlockFails) BlockByNumber(ctx context.Context, n rpc.BlockNumber) (
 // Exactly 10,000 matches don't end the range: a later block that fails still
 // fails the request, unless count asked for no more than those.
 func TestFilterFailureAfterTheLimit(t *testing.T) {
-	from, to := rpc.BlockNumberOrHashWithNumber(1), rpc.BlockNumberOrHashWithNumber(3)
+	defer func(count func() int) { filterWorkerCount = count }(filterWorkerCount)
+	filterWorkerCount = func() int { return 1 }
+
+	from, to := rpc.BlockNumberOrHashWithNumber(1), rpc.BlockNumberOrHashWithNumber(4)
 	for _, count := range []uint{0, 10000, 10001} {
-		api := NewPublicTxTraceAPI(thirdBlockFails{newSavedTracesBackend(6000, 4000)})
+		api := NewPublicTxTraceAPI(fourthBlockFails{newSavedTracesBackend(6000, 4000)})
 		traces, err := api.Filter(context.Background(), FilterArgs{FromBlock: &from, ToBlock: &to, Count: count})
 		if count == 10000 {
 			require.NoError(t, err)

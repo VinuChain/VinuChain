@@ -226,6 +226,11 @@ type FilterArgs struct {
 // map allocations before any block data is read.
 const maxFilterTraceAddresses = 1000
 
+// maxFilterResultCount is the most traces that one trace_filter call returns.
+const maxFilterResultCount = 10000
+
+var errTooManyTraces = fmt.Errorf("the filter would return more than %[1]d traces: use a smaller block range, or page with count (at most %[1]d) and after", maxFilterResultCount)
+
 // validateFilterArgs returns an error if any address list exceeds the cap.
 func validateFilterArgs(args FilterArgs) error {
 	if args.FromAddress != nil && len(*args.FromAddress) > maxFilterTraceAddresses {
@@ -275,7 +280,6 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 	}
 
 	const maxFilterBlockRange = 1000
-	const maxFilterResultCount = 10000
 	if toBlock > fromBlock && uint64(toBlock-fromBlock) >= maxFilterBlockRange {
 		return nil, fmt.Errorf("block range too large: %d blocks requested, maximum is %d", uint64(toBlock-fromBlock)+1, maxFilterBlockRange)
 	}
@@ -299,7 +303,6 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 		Actions: make([]txtrace.ActionTrace, 0),
 	}
 
-	errTooMany := fmt.Errorf("more than %d traces match the filter, use a smaller block range, or a smaller count with after", maxFilterResultCount)
 	if args.Count == 0 {
 		workerCount := filterWorkerCount()
 		blocks := make(chan rpc.BlockNumber, workerCount)
@@ -328,7 +331,8 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 		var stopOnce sync.Once
 		stopAll := func() { stopOnce.Do(func() { close(stopProducer) }) }
 
-		// cancelled when a worker fails, so that the others stop too
+		// cancelled when a worker fails or there are too many results, so that
+		// the other replays stop too
 		workerCtx, cancelWorkers := context.WithCancel(ctx)
 		defer cancelWorkers()
 
@@ -359,6 +363,7 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 				if len(callTrace.Actions) == maxFilterResultCount {
 					tooMany = true
 					stopAll()
+					cancelWorkers()
 					for range results {
 					}
 					return
@@ -373,7 +378,7 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 		wgResult.Wait()
 		close(workerErrCh)
 		if tooMany {
-			return nil, errTooMany
+			return nil, errTooManyTraces
 		}
 		for err := range workerErrCh {
 			if mainErr == nil {
@@ -412,7 +417,7 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 					if matchesAddresses(&trace, fromAddresses, toAddresses) {
 						if traceCount >= args.After {
 							if traceAdded == maxFilterResultCount {
-								return nil, errTooMany
+								return nil, errTooManyTraces
 							}
 							callTrace.AddTrace(&trace)
 							traceAdded++
@@ -473,7 +478,7 @@ func filterWorker(id int,
 	for i := range blocks {
 		current = i
 		// Skip the queued blocks. Closing stop doesn't interrupt a replay that
-		// runs; a failure also cancels ctx, which does.
+		// runs; a failure or too many results also cancel ctx, which does.
 		select {
 		case <-stop:
 			return
