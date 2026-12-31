@@ -19,12 +19,8 @@ import (
 // its Atropos hash, and uses a zero-value opera.Rules, with London false,
 // when that epoch's history is gone. A nil base fee looks exactly like a
 // real pre-London parent, so without the check below, this would be silently
-// treated as one instead of failing the replay. This is the same case as
-// TestTraceReplayWithoutParentEpochState in tx_trace_replay_test.go, with the
-// store filled by hand instead of run through a real chain, because nothing
-// about reaching this check depends on consensus, blocks or emitters: the
-// test only needs processingBaseFee to see a parent epoch whose history
-// lookup comes back nil.
+// treated as one instead of failing the replay. The store is filled by hand,
+// because the check doesn't depend on consensus, blocks or emitters.
 func TestProcessingBaseFeeWithoutParentEpochState(t *testing.T) {
 	store := NewMemStore()
 	defer store.Close()
@@ -34,7 +30,6 @@ func TestProcessingBaseFeeWithoutParentEpochState(t *testing.T) {
 	store.SetBlock(blockNum-1, &inter.Block{Atropos: parent.ID()})
 	// deliberately not calling SetHistoryBlockEpochState for parentEpoch: that
 	// is the pruned history this test is about.
-	store.SetEpochBlock(0, parentEpoch)
 
 	b := &EthAPIBackend{svc: &Service{store: store}, state: NewEvmStateReader(store)}
 	rules := opera.Rules{}
@@ -43,5 +38,5 @@ func TestProcessingBaseFeeWithoutParentEpochState(t *testing.T) {
 	block := &evmcore.EvmBlock{EvmHeader: evmcore.EvmHeader{Number: big.NewInt(int64(blockNum))}}
 
 	_, err := b.processingBaseFee(block, rules)
-	require.ErrorContains(t, err, "parent of block")
+	require.ErrorContains(t, err, "the rules of epoch 5, the parent of block 100, are not available")
 }

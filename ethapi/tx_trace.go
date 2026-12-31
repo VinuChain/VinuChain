@@ -41,6 +41,10 @@ import (
 // save failure.
 var ErrNoTraceStore = errors.New("transaction trace store is not initialized")
 
+// ErrGenesisBlock means that a block holds the genesis transactions, which
+// can't be replayed. Their trace entries say so instead.
+var ErrGenesisBlock = errors.New("the genesis block can't be replayed")
+
 // PublicTxTraceAPI provides an API to access transaction tracing.
 type PublicTxTraceAPI struct {
 	b Backend
@@ -85,7 +89,10 @@ func (s *PublicTxTraceAPI) traceBlock(ctx context.Context, block *evmcore.EvmBlo
 			return nil, fmt.Errorf("receipt count mismatch for block %d: %d txs but %d receipts", number, len(block.Transactions), len(receipts))
 		}
 		replayed, err := s.replayBlock(ctx, block, receipts, missing)
-		if err != nil {
+		genesis := errors.Is(err, ErrGenesisBlock)
+		if genesis {
+			replayed = genesisTraces(block)
+		} else if err != nil {
 			return nil, err
 		}
 		for i, tx := range block.Transactions {
@@ -93,8 +100,8 @@ func (s *PublicTxTraceAPI) traceBlock(ctx context.Context, block *evmcore.EvmBlo
 				continue
 			}
 			traces[i] = replayed[i]
-			if ctx.Err() != nil {
-				// the request's own time limit already passed; stop saving,
+			if genesis || ctx.Err() != nil {
+				// a genesis entry isn't a trace. Else the request's own time limit already passed; stop saving,
 				// don't pay for marshalling and writing what it computed too
 				// late. TxTraceSave also checks this itself, per save. The other
 				// traces still belong in the answer.
@@ -104,7 +111,7 @@ func (s *PublicTxTraceAPI) traceBlock(ctx context.Context, block *evmcore.EvmBlo
 				log.Error("Cannot marshal tx traces for storage", "txHash", tx.Hash(), "err", err)
 			} else if err := s.b.TxTraceSave(ctx, tx.Hash(), data); errors.Is(err, ErrNoTraceStore) {
 				log.Debug("Cannot save tx trace: no trace store", "txHash", tx.Hash())
-			} else if err != nil {
+			} else if err != nil && ctx.Err() == nil {
 				log.Error("Cannot save tx trace to store", "txHash", tx.Hash(), "err", err)
 			}
 		}
@@ -135,6 +142,16 @@ func (s *PublicTxTraceAPI) traceBlock(ctx context.Context, block *evmcore.EvmBlo
 	}
 
 	return &callTrace.Actions, nil
+}
+
+// genesisTraces returns an error entry for each transaction of the genesis block.
+func genesisTraces(block *evmcore.EvmBlock) []*[]txtrace.ActionTrace {
+	res := make([]*[]txtrace.ActionTrace, len(block.Transactions))
+	for i, tx := range block.Transactions {
+		trace := txtrace.GetErrorTrace(block.Hash, *block.Number, nil, tx.To(), tx.Hash(), uint64(i), ErrGenesisBlock)
+		res[i] = &[]txtrace.ActionTrace{*trace}
+	}
+	return res
 }
 
 // Block implements trace_block: returns all transaction traces in the given block.
@@ -386,24 +403,7 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 					break
 				}
 				for _, trace := range *traces {
-					addTrace := true
-					if args.FromAddress != nil || args.ToAddress != nil {
-						if args.FromAddress != nil {
-							if trace.Action.From == nil {
-								addTrace = false
-							} else if _, ok := fromAddresses[*trace.Action.From]; !ok {
-								addTrace = false
-							}
-						}
-						if args.ToAddress != nil {
-							if trace.Action.To == nil {
-								addTrace = false
-							} else if _, ok := toAddresses[*trace.Action.To]; !ok {
-								addTrace = false
-							}
-						}
-					}
-					if addTrace {
+					if matchesAddresses(&trace, fromAddresses, toAddresses) {
 						if traceCount >= args.After {
 							callTrace.AddTrace(&trace)
 							traceAdded++
@@ -419,7 +419,7 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 	}
 
 	// The time can run out inside the last block, which leaves the answer
-	// incomplete or with error traces.
+	// incomplete.
 	if mainErr == nil {
 		mainErr = ctx.Err()
 	}
@@ -495,22 +495,7 @@ func filterWorker(id int,
 				return
 			}
 			for _, trace := range *traces {
-				addTrace := true
-				if len(fromAddresses) > 0 {
-					if trace.Action.From == nil {
-						addTrace = false
-					} else if _, ok := fromAddresses[*trace.Action.From]; !ok {
-						addTrace = false
-					}
-				}
-				if len(toAddresses) > 0 {
-					if trace.Action.To == nil {
-						addTrace = false
-					} else if _, ok := toAddresses[*trace.Action.To]; !ok {
-						addTrace = false
-					}
-				}
-				if addTrace {
+				if matchesAddresses(&trace, fromAddresses, toAddresses) {
 					select {
 					case results <- trace:
 					case <-ctx.Done():
@@ -524,4 +509,20 @@ func filterWorker(id int,
 			}
 		}
 	}
+}
+
+// matchesAddresses returns whether the trace passes the address filters. An
+// empty list filters nothing.
+func matchesAddresses(trace *txtrace.ActionTrace, from, to map[common.Address]struct{}) bool {
+	in := func(address *common.Address, list map[common.Address]struct{}) bool {
+		if len(list) == 0 {
+			return true
+		}
+		if address == nil {
+			return false
+		}
+		_, ok := list[*address]
+		return ok
+	}
+	return in(trace.Action.From, from) && in(trace.Action.To, to)
 }
