@@ -521,8 +521,15 @@ func filterWorker(id int,
 }
 
 // matchesAddresses returns whether the trace passes the address filters. An
-// empty list filters nothing.
+// empty list filters nothing. A trace without an action passes only when
+// nothing is filtered.
 func matchesAddresses(trace *txtrace.ActionTrace, from, to map[common.Address]struct{}) bool {
+	if len(from) == 0 && len(to) == 0 {
+		return true
+	}
+	if trace.Action == nil {
+		return false
+	}
 	in := func(address *common.Address, list map[common.Address]struct{}) bool {
 		if len(list) == 0 {
 			return true
