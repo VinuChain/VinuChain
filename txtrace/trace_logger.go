@@ -2,6 +2,7 @@ package txtrace
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/vm"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/holiman/uint256"
 
@@ -43,6 +45,8 @@ type TraceStructLogger struct {
 	reverted     bool
 	output       []byte
 	err          error
+	// frames are the entries of the inner calls that are running
+	frames []*ActionTrace
 }
 
 // NewTraceStructLogger creates a new instance of the trace creator.
@@ -101,6 +105,20 @@ func (tr *TraceStructLogger) CaptureStart(env *vm.EVM, from common.Address, to c
 	tr.rootTrace.Stack = append(tr.rootTrace.Stack, &tr.rootTrace.Actions[len(tr.rootTrace.Actions)-1])
 }
 
+// setError marks the call as failed.
+func setError(trace *ActionTrace, err error) {
+	trace.Result = nil
+	trace.Error = err.Error()
+	if errors.Is(err, vm.ErrExecutionReverted) {
+		trace.Error = "Reverted"
+	}
+}
+
+// canTransfer returns whether the EVM lets the account send the value.
+func canTransfer(env *vm.EVM, from common.Address, value *big.Int) bool {
+	return value.Sign() == 0 || env.Context.CanTransfer(env.StateDB, from, value)
+}
+
 // stackPosFromEnd returns the stack element at the given position from the end.
 func stackPosFromEnd(stackData []uint256.Int, pos int) *big.Int {
 	if len(stackData) <= pos || pos < 0 {
@@ -145,6 +163,11 @@ func (tr *TraceStructLogger) CaptureState(env *vm.EVM, pc uint64, op vm.OpCode, 
 	if len(tr.rootTrace.Stack) == 0 {
 		return
 	}
+	// The opcode failed before it ran, so it did nothing. CaptureExit or
+	// CaptureEnd records the error.
+	if err != nil {
+		return
+	}
 
 	switch op {
 	case vm.CREATE, vm.CREATE2:
@@ -167,6 +190,16 @@ func (tr *TraceStructLogger) CaptureState(env *vm.EVM, pc uint64, op vm.OpCode, 
 		traceAction := NewAddressAction(&from, gas, input, nil, fromTrace.Action.Value, nil)
 		trace.Action = traceAction
 		trace.Result.GasUsed = hexutil.Uint64(gas)
+		value := stackPosFromEnd(scope.Stack.Data(), 0)
+		if !canTransfer(env, from, value) {
+			setError(trace, vm.ErrInsufficientBalance)
+		} else if op == vm.CREATE2 {
+			salt := scope.Stack.Data()[len(scope.Stack.Data())-4].Bytes32()
+			address := crypto.CreateAddress2(from, salt, crypto.Keccak256(input))
+			if hash := env.StateDB.GetCodeHash(address); env.StateDB.GetNonce(address) != 0 || (hash != (common.Hash{}) && hash != crypto.Keccak256Hash(nil)) {
+				setError(trace, vm.ErrContractAddressCollision)
+			}
+		}
 		fromTrace.childTraces = append(fromTrace.childTraces, trace)
 		tr.rootTrace.Stack = append(tr.rootTrace.Stack, trace)
 		tr.state = append(tr.state, depthState{depth, true})
@@ -201,6 +234,10 @@ func (tr *TraceStructLogger) CaptureState(env *vm.EVM, pc uint64, op vm.OpCode, 
 		callType := strings.ToLower(op.String())
 		traceAction := NewAddressAction(&from, gas, input, &addr, hexutil.Big(*value), &callType)
 		trace.Action = traceAction
+		// DELEGATECALL and STATICCALL move no value
+		if (op == vm.CALL || op == vm.CALLCODE) && !canTransfer(env, from, value) {
+			setError(trace, vm.ErrInsufficientBalance)
+		}
 		fromTrace.childTraces = append(fromTrace.childTraces, trace)
 		tr.rootTrace.Stack = append(tr.rootTrace.Stack, trace)
 		tr.state = append(tr.state, depthState{depth, false})
@@ -266,8 +303,8 @@ func (tr *TraceStructLogger) CaptureEnd(output []byte, gasUsed uint64, t time.Du
 	log.Debug("TraceStructLogger capture END", "tx hash", tr.tx.String(), "duration", t, "gasUsed", gasUsed, "error", err)
 	if err != nil && err != vm.ErrExecutionReverted {
 		if tr.rootTrace != nil && tr.rootTrace.Stack != nil && len(tr.rootTrace.Stack) > 0 {
-			tr.rootTrace.Stack[len(tr.rootTrace.Stack)-1].Result = nil
-			tr.rootTrace.Stack[len(tr.rootTrace.Stack)-1].Error = err.Error()
+			// the error of the transaction, also if an inner entry is still open
+			setError(tr.rootTrace.Stack[0], err)
 		}
 	}
 	if gasUsed > 0 {
@@ -283,7 +320,13 @@ func (tr *TraceStructLogger) CaptureEnd(output []byte, gasUsed uint64, t time.Du
 }
 
 // CaptureEnter is called when entering an inner call frame.
-func (*TraceStructLogger) CaptureEnter(typ vm.OpCode, from common.Address, to common.Address, input []byte, gas uint64, value *big.Int) {
+func (tr *TraceStructLogger) CaptureEnter(typ vm.OpCode, from common.Address, to common.Address, input []byte, gas uint64, value *big.Int) {
+	if tr.rootTrace == nil || len(tr.rootTrace.Stack) == 0 {
+		return
+	}
+	// CaptureState has just added the entry of this call. A SELFDESTRUCT adds
+	// none, and never fails here.
+	tr.frames = append(tr.frames, tr.rootTrace.Stack[len(tr.rootTrace.Stack)-1])
 }
 
 // CaptureExit is called when returning from an inner call frame.
@@ -295,6 +338,14 @@ func (tr *TraceStructLogger) CaptureExit(output []byte, gasUsed uint64, err erro
 	}()
 	if tr.rootTrace == nil || len(tr.rootTrace.Stack) == 0 {
 		return
+	}
+	if len(tr.frames) > 0 {
+		frame := tr.frames[len(tr.frames)-1]
+		tr.frames = tr.frames[:len(tr.frames)-1]
+		if err != nil {
+			setError(frame, err)
+			return
+		}
 	}
 	result := tr.rootTrace.Stack[len(tr.rootTrace.Stack)-1].Result
 	if result != nil {
@@ -318,6 +369,7 @@ func (tr *TraceStructLogger) reset() {
 	tr.gasUsed = 0
 	tr.feeRefund = nil
 	tr.err = nil
+	tr.frames = nil
 	tr.state = nil
 	tr.traceAddress = nil
 	tr.stack = tr.stack[:0]
@@ -360,6 +412,12 @@ func (tr *TraceStructLogger) SetTxIndexOffset(offset uint) { tr.txIndexOffset = 
 func (tr *TraceStructLogger) SetNewAddress(newAddress common.Address) {
 	tr.newAddress = &newAddress
 }
+
+// SetInput sets the input data of the transaction, for one that doesn't run.
+func (tr *TraceStructLogger) SetInput(input []byte) { tr.inputData = input }
+
+// SetError sets why the transaction failed, for one that doesn't run.
+func (tr *TraceStructLogger) SetError(err error) { tr.err = err }
 
 // SetGasUsed sets the gas used by the transaction.
 func (tr *TraceStructLogger) SetGasUsed(gasUsed uint64) { tr.gasUsed = gasUsed }
@@ -601,7 +659,8 @@ func (callTrace *CallTrace) processTrace(trace *ActionTrace) {
 	for _, childTrace := range childTraces {
 		if CALL == traceType {
 			childTrace.Action.From = actionTo
-		} else {
+		} else if resultFrom != nil {
+			// a failed create has no result, and its calls keep their sender
 			childTrace.Action.From = resultFrom
 		}
 		if childTrace.Result != nil {
@@ -643,10 +702,10 @@ func createErrorTrace(blockHash common.Hash, blockNumber big.Int,
 	callType := CALL
 	if to != nil {
 		blockTrace = NewActionTrace(blockHash, blockNumber, txHash, index, CALL)
-		txAction = NewAddressAction(from, gas, input, to, hexutil.Big{}, &callType)
+		txAction = NewAddressAction(from, gas, input, to, value, &callType)
 	} else {
 		blockTrace = NewActionTrace(blockHash, blockNumber, txHash, index, CREATE)
-		txAction = NewAddressAction(from, gas, input, nil, hexutil.Big{}, nil)
+		txAction = NewAddressAction(from, gas, input, nil, value, nil)
 	}
 	blockTrace.Action = txAction
 	blockTrace.Result = nil

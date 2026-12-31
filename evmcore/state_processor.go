@@ -141,6 +141,7 @@ func applyTransaction(
 		traceLogger.SetFrom(msg.From())
 		traceLogger.SetTo(msg.To())
 		traceLogger.SetValue(*msg.Value())
+		traceLogger.SetInput(msg.Data())
 		traceLogger.SetBlockHash(blockHash)
 		traceLogger.SetBlockNumber(blockNumber)
 		traceLogger.SetTxIndex(uint(statedb.TxIndex()))
@@ -194,6 +195,7 @@ func applyTransaction(
 
 	if traceLogger != nil {
 		traceLogger.SetGasUsed(result.UsedGas)
+		traceLogger.SetError(result.Err)
 		traceLogger.SetNewAddress(receipt.ContractAddress)
 		traceLogger.SetFeeRefund(receipt.FeeRefund)
 		traceLogger.ProcessTx()

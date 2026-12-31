@@ -226,6 +226,7 @@ func (r *blockReplayer) runTx(ctx context.Context, tx *types.Transaction, index 
 		tracer.SetFrom(msg.From())
 		tracer.SetTo(msg.To())
 		tracer.SetValue(*msg.Value())
+		tracer.SetInput(msg.Data())
 		tracer.SetBlockHash(r.block.Hash)
 		tracer.SetBlockNumber(r.block.Number)
 		tracer.SetTxIndex(uint(index))
@@ -264,6 +265,7 @@ func (r *blockReplayer) runTx(ctx context.Context, tx *types.Transaction, index 
 		return nil, nil
 	}
 	tracer.SetGasUsed(result.UsedGas)
+	tracer.SetError(result.Err)
 	tracer.SetFeeRefund(result.FeeRefund)
 	tracer.ProcessTx()
 	return tracer.FinishTrace(), nil
