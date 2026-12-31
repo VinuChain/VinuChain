@@ -575,13 +575,41 @@ func TestTraceReplayWithoutEpochState(t *testing.T) {
 	requireNoTraces(t, env.testEnv, env.EthAPI, block, fmt.Sprintf("the rules of epoch %d are not available", epoch))
 }
 
-// A replay needs the parent's own rules too, not only the block's: see
-// TestProcessingBaseFeeWithoutParentEpochState in block_replay_test.go.
-// processingBaseFee's new check runs unconditionally, before any replay
-// candidate is built, so it errors out before the ambiguity comparison (which
-// needs more than one candidate) could ever run: a block whose parent's epoch
-// history is missing never reaches that comparison, with or without an
-// otherwise-ambiguous fee.
+// The first block after genesis has a parent with no epoch recorded for it.
+func TestTraceReplayNextToGenesis(t *testing.T) {
+	env := newTestEnv(2, 1)
+	t.Cleanup(env.Close)
+	genesis := *env.store.GetGenesisBlockIndex()
+	env.store.txtraceStore = newTraceStore()
+	receipts, err := env.ApplyTxs(time.Second, env.Transfer(1, 2, common.Big1))
+	require.NoError(t, err)
+	first := idx.Block(receipts[0].BlockNumber.Uint64())
+	require.Equal(t, genesis+1, first)
+	saved := env.store.txtraceStore
+	requireSameTraces(t, env, env.block(t, first), saved)
+
+	api := ethapi.NewPublicTxTraceAPI(env.EthAPI)
+	ctx := context.Background()
+	// the genesis block itself can't be replayed: its entries say so
+	env.store.txtraceStore = newTraceStore()
+	traces, err := api.Block(ctx, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(genesis)))
+	require.NoError(t, err)
+	block := env.block(t, genesis)
+	require.Len(t, *traces, len(block.Transactions))
+	for i, trace := range *traces {
+		require.Equal(t, ethapi.ErrGenesisBlock.Error(), trace.Error)
+		stored, err := env.store.txtraceStore.GetTx(block.Transactions[i].Hash())
+		require.NoError(t, err)
+		require.Empty(t, stored, "nothing saved")
+	}
+	// and a range with it still works
+	from, to := rpc.BlockNumberOrHashWithNumber(0), rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(first))
+	for _, count := range []uint{0, 100} {
+		all, err := api.Filter(ctx, ethapi.FilterArgs{FromBlock: &from, ToBlock: &to, Count: count})
+		require.NoError(t, err, "count %d", count)
+		require.NotEmpty(t, *all, "count %d", count)
+	}
+}
 
 // A newer release can process blocks before the Elemont upgrade is active. A
 // replay tries that only for blocks close to the upgrade.

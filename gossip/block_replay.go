@@ -31,6 +31,11 @@ func (b *EthAPIBackend) BlockReplay(evmBlock *evmcore.EvmBlock) (*ethapi.BlockRe
 	if block == nil {
 		return nil, fmt.Errorf("block %d not found", n)
 	}
+	// The genesis transactions ran on a state that no block holds, so the block
+	// they made can't be replayed. No epoch is recorded for it.
+	if genesis := store.GetGenesisBlockIndex(); genesis != nil && n <= *genesis && store.FindBlockEpoch(n) == 0 {
+		return nil, ethapi.ErrGenesisBlock
+	}
 	var before opera.Upgrades
 	for _, upgrade := range store.GetUpgradeHeights() {
 		if upgrade.Height == n+1 && contractUpgrades(upgrade.Upgrades) != contractUpgrades(before) {
@@ -84,7 +89,9 @@ func contractUpgrades(u opera.Upgrades) opera.Upgrades {
 	}
 }
 
-// replayTxs returns the block's transactions with the skipped ones.
+// replayTxs returns the block's transactions with the skipped ones. A block
+// imported as a full record (genesis file or LLR sync) no longer lists them, so
+// their stake reads can't be repeated, which can end in a state mismatch.
 func (b *EthAPIBackend) replayTxs(evmBlock *evmcore.EvmBlock, block *inter.Block) ([]ethapi.ReplayTx, error) {
 	all := evmBlock.Transactions
 	if len(block.SkippedTxs) != 0 {
@@ -129,8 +136,8 @@ func (b *EthAPIBackend) replayTxs(evmBlock *evmcore.EvmBlock, block *inter.Block
 //
 // v2.0.0-rc.1 used the minimum gas price as the base fee and other stake reads.
 // Releases with the Elemont upgrade have the current stake reads, and since
-// v2.0.3-elemont the base fee depends on the block before; v2.0.2-elemont, the
-// first with the current stake reads, still used the minimum gas price. Nodes
+// v2.0.3-elemont the base fee depends on the block before; v1.0.0-elemont to
+// v2.0.2-elemont had the current stake reads and the minimum gas price. Nodes
 // ran a newer release's stake reads before the upgrade became active, and some
 // ran v2.0.2-elemont's combination on either side of the boundary.
 func (b *EthAPIBackend) replayConditions(evmBlock *evmcore.EvmBlock, rules opera.Rules) ([]ethapi.ReplayConditions, error) {
@@ -165,12 +172,13 @@ func (b *EthAPIBackend) replayConditions(evmBlock *evmcore.EvmBlock, rules opera
 		// a release with the current stake reads, already deployed before the
 		// chain's own rules record the upgrade.
 		res = append(res, conditions(computed, b.svc.paybackCache.BlockStakeReads))
-		if otherFee {
+		if otherFee && rules.Upgrades.Podgorica {
 			// v2.0.2-elemont again, this time on the other side of the boundary:
 			// the chain's rules don't yet say Elemont, but the node already made
 			// the new stake reads and still used the flat fee. When the computed
 			// fee already equals the flat one, this would be the same conditions
-			// as the candidate just added, run a second time for nothing.
+			// as the candidate just added, and without Podgorica there are no
+			// stake reads, so the same as the first one.
 			res = append(res, conditions(minFee, b.svc.paybackCache.BlockStakeReads))
 		}
 	}
@@ -204,7 +212,12 @@ func (b *EthAPIBackend) processingBaseFee(evmBlock *evmcore.EvmBlock, rules oper
 	// either way a plain nil would make this candidate the only one tried. Tell
 	// the two apart first, so a missing history doesn't get silently treated as
 	// London never having activated.
-	parentEpoch := b.svc.store.FindBlockEpoch(parentNum)
+	// the same epoch that GetHeader takes the rules from
+	parentBlock := b.svc.store.GetBlock(parentNum)
+	if parentBlock == nil {
+		return nil, fmt.Errorf("parent of block %d not found", evmBlock.NumberU64())
+	}
+	parentEpoch := parentBlock.Atropos.Epoch()
 	if b.svc.store.GetHistoryEpochState(parentEpoch) == nil {
 		return nil, fmt.Errorf("the rules of epoch %d, the parent of block %d, are not available", parentEpoch, evmBlock.NumberU64())
 	}
@@ -212,12 +225,9 @@ func (b *EthAPIBackend) processingBaseFee(evmBlock *evmcore.EvmBlock, rules oper
 	if parent == nil {
 		return nil, fmt.Errorf("parent of block %d not found", evmBlock.NumberU64())
 	}
-	if parent.BaseFee == nil {
-		// a real pre-London parent, now that its rules are confirmed available.
-		// this also makes otherFee false in replayConditions, so no second fee
-		// candidate is added even inside the window; a mismatch still fails the
-		// request, just without another candidate to try instead.
-		return minFee, nil
+	// CalcBaseFee doesn't read the fee of a parent from before London
+	if parent.BaseFee == nil && b.ChainConfig().IsLondon(parent.Number) {
+		return nil, fmt.Errorf("parent of block %d has no base fee", evmBlock.NumberU64())
 	}
 	header := parent.EthHeader()
 	header.GasLimit = rules.Blocks.MaxBlockGas

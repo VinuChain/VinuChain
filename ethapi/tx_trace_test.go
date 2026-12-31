@@ -14,7 +14,6 @@ import (
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/params"
@@ -137,9 +136,6 @@ func (b *cachedBlockBackend) BlockByNumber(context.Context, rpc.BlockNumber) (*e
 }
 func (b *cachedBlockBackend) CurrentBlock() *evmcore.EvmBlock  { return b.block }
 func (b *cachedBlockBackend) ChainConfig() *params.ChainConfig { return params.TestChainConfig }
-func (b *cachedBlockBackend) GetBlockContext(_ *evmcore.EvmHeader) vm.BlockContext {
-	return vm.BlockContext{}
-}
 func (b *cachedBlockBackend) TxTraceByHash(context.Context, common.Hash) (*[]txtrace.ActionTrace, error) {
 	b.cancel()
 	return &[]txtrace.ActionTrace{{}}, nil
@@ -193,16 +189,6 @@ func TestFilterWorkerStopped(t *testing.T) {
 		blocks, nil, nil, nil, errCh)
 
 	require.Empty(t, errCh)
-}
-
-// rangeBackend runs a function for each block number that is read.
-type rangeBackend struct {
-	Backend
-	read func(rpc.BlockNumber) error
-}
-
-func (b rangeBackend) BlockByNumber(_ context.Context, n rpc.BlockNumber) (*evmcore.EvmBlock, error) {
-	return nil, b.read(n)
 }
 
 func filterRange(ctx context.Context, b Backend, from, to rpc.BlockNumber) (*[]txtrace.ActionTrace, error) {
@@ -261,7 +247,7 @@ func TestFilterCancelledInTheLastBlock(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		from := rpc.BlockNumberOrHashWithNumber(1)
-		got, err := NewPublicTxTraceAPI(rangeBackend{read: func(rpc.BlockNumber) error {
+		got, err := NewPublicTxTraceAPI(contextBackend{read: func(context.Context, rpc.BlockNumber) error {
 			cancel()
 			return nil
 		}}).Filter(ctx, FilterArgs{FromBlock: &from, ToBlock: &from, Count: count})
@@ -294,6 +280,25 @@ func TestFilterStopsAtTheCount(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Len(t, *traces, 1)
+}
+
+// An empty address list filters nothing, with or without a count.
+func TestFilterEmptyAddressLists(t *testing.T) {
+	block := &evmcore.EvmBlock{
+		EvmHeader:    evmcore.EvmHeader{Number: big.NewInt(1)},
+		Transactions: types.Transactions{types.NewTransaction(0, common.Address{}, common.Big0, 21000, common.Big1, nil)},
+	}
+	number := rpc.BlockNumberOrHashWithNumber(1)
+	api := NewPublicTxTraceAPI(&cachedBlockBackend{block: block, cancel: func() {}})
+	for _, count := range []uint{0, 10} {
+		empty := []common.Address{}
+		traces, err := api.Filter(context.Background(), FilterArgs{
+			FromBlock: &number, ToBlock: &number, Count: count, FromAddress: &empty, ToAddress: &empty,
+		})
+
+		require.NoError(t, err, "count %d", count)
+		require.Len(t, *traces, 1, "count %d", count)
+	}
 }
 
 // receiptMismatchBackend is a minimal Backend stub for TestTraceBlock_ReceiptCountMismatch.
