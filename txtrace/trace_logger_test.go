@@ -176,8 +176,8 @@ func TestSimpleCreateTrace(t *testing.T) {
 	}
 }
 
-// TestRevertTrace checks that CaptureEnd does not mark the root trace as failed after
-// a revert: the REVERT opcode, not CaptureEnd, sets the trace's error.
+// TestRevertTrace checks that CaptureEnd marks the root trace as failed after a
+// revert without a REVERT opcode, as of a precompile.
 func TestRevertTrace(t *testing.T) {
 	tr, _ := makeTestLogger()
 
@@ -199,8 +199,8 @@ func TestRevertTrace(t *testing.T) {
 	}
 
 	at := (*actions)[0]
-	if at.Error != "" || at.Result == nil {
-		t.Errorf("expected a result and no error, got result %v and error %q", at.Result, at.Error)
+	if at.Error != "Reverted" || at.Result != nil {
+		t.Errorf("expected no result and the error Reverted, got result %v and error %q", at.Result, at.Error)
 	}
 }
 

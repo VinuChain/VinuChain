@@ -13,6 +13,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/log"
+	"github.com/ethereum/go-ethereum/params"
 	"github.com/holiman/uint256"
 
 	"github.com/Fantom-foundation/go-opera/gossip/txtrace"
@@ -45,8 +46,14 @@ type TraceStructLogger struct {
 	reverted     bool
 	output       []byte
 	err          error
-	// frames are the entries of the inner calls that are running
-	frames []*ActionTrace
+	// frames are the inner calls that are running
+	frames []callFrame
+}
+
+// callFrame is the entry of an inner call, and the gas the call got.
+type callFrame struct {
+	trace *ActionTrace
+	gas   uint64
 }
 
 // NewTraceStructLogger creates a new instance of the trace creator.
@@ -114,9 +121,16 @@ func setError(trace *ActionTrace, err error) {
 	}
 }
 
-// canTransfer returns whether the EVM lets the account send the value.
-func canTransfer(env *vm.EVM, from common.Address, value *big.Int) bool {
-	return value.Sign() == 0 || env.Context.CanTransfer(env.StateDB, from, value)
+// canCall returns why the EVM doesn't enter a call from the depth, if it
+// doesn't.
+func canCall(env *vm.EVM, depth int, from common.Address, value *big.Int) error {
+	if depth > int(params.CallCreateDepth) {
+		return vm.ErrDepth
+	}
+	if value.Sign() != 0 && !env.Context.CanTransfer(env.StateDB, from, value) {
+		return vm.ErrInsufficientBalance
+	}
+	return nil
 }
 
 // stackPosFromEnd returns the stack element at the given position from the end.
@@ -187,15 +201,21 @@ func (tr *TraceStructLogger) CaptureState(env *vm.EVM, pc uint64, op vm.OpCode, 
 
 		trace := NewActionTraceFromTrace(fromTrace, CREATE, tr.traceAddress)
 		from := scope.Contract.Address()
-		traceAction := NewAddressAction(&from, gas, input, nil, fromTrace.Action.Value, nil)
+		value := stackPosFromEnd(scope.Stack.Data(), 0)
+		traceAction := NewAddressAction(&from, gas, input, nil, hexutil.Big(*value), nil)
 		trace.Action = traceAction
 		trace.Result.GasUsed = hexutil.Uint64(gas)
-		value := stackPosFromEnd(scope.Stack.Data(), 0)
-		if !canTransfer(env, from, value) {
-			setError(trace, vm.ErrInsufficientBalance)
-		} else if op == vm.CREATE2 {
-			salt := scope.Stack.Data()[len(scope.Stack.Data())-4].Bytes32()
-			address := crypto.CreateAddress2(from, salt, crypto.Keccak256(input))
+		// the EVM's own checks, in its order: a create that fails them isn't entered
+		if err := canCall(env, depth, from, value); err != nil {
+			setError(trace, err)
+		} else {
+			var address common.Address
+			if op == vm.CREATE2 {
+				salt := scope.Stack.Data()[len(scope.Stack.Data())-4].Bytes32()
+				address = crypto.CreateAddress2(from, salt, crypto.Keccak256(input))
+			} else {
+				address = crypto.CreateAddress(from, env.StateDB.GetNonce(from))
+			}
 			if hash := env.StateDB.GetCodeHash(address); env.StateDB.GetNonce(address) != 0 || (hash != (common.Hash{}) && hash != crypto.Keccak256Hash(nil)) {
 				setError(trace, vm.ErrContractAddressCollision)
 			}
@@ -234,9 +254,9 @@ func (tr *TraceStructLogger) CaptureState(env *vm.EVM, pc uint64, op vm.OpCode, 
 		callType := strings.ToLower(op.String())
 		traceAction := NewAddressAction(&from, gas, input, &addr, hexutil.Big(*value), &callType)
 		trace.Action = traceAction
-		// DELEGATECALL and STATICCALL move no value
-		if (op == vm.CALL || op == vm.CALLCODE) && !canTransfer(env, from, value) {
-			setError(trace, vm.ErrInsufficientBalance)
+		// a call that fails these checks isn't entered
+		if err := canCall(env, depth, from, value); err != nil {
+			setError(trace, err)
 		}
 		fromTrace.childTraces = append(fromTrace.childTraces, trace)
 		tr.rootTrace.Stack = append(tr.rootTrace.Stack, trace)
@@ -287,6 +307,8 @@ func (tr *TraceStructLogger) CaptureState(env *vm.EVM, pc uint64, op vm.OpCode, 
 		traceAction.Address = &from
 		refundAddress := common.BytesToAddress(stackPosFromEnd(scope.Stack.Data(), 0).Bytes())
 		traceAction.RefundAddress = &refundAddress
+		// what the contract holds, which the opcode hasn't moved yet
+		traceAction.Value = hexutil.Big(*env.StateDB.GetBalance(from))
 		traceAction.Balance = &traceAction.Value
 		trace.Action = traceAction
 		fromTrace.childTraces = append(fromTrace.childTraces, trace)
@@ -301,9 +323,10 @@ func (tr *TraceStructLogger) CaptureEnd(output []byte, gasUsed uint64, t time.Du
 		}
 	}()
 	log.Debug("TraceStructLogger capture END", "tx hash", tr.tx.String(), "duration", t, "gasUsed", gasUsed, "error", err)
-	if err != nil && err != vm.ErrExecutionReverted {
+	// A REVERT opcode has marked the entry already, but a precompile reverts
+	// without one.
+	if err != nil {
 		if tr.rootTrace != nil && tr.rootTrace.Stack != nil && len(tr.rootTrace.Stack) > 0 {
-			// the error of the transaction, also if an inner entry is still open
 			setError(tr.rootTrace.Stack[0], err)
 		}
 	}
@@ -326,7 +349,7 @@ func (tr *TraceStructLogger) CaptureEnter(typ vm.OpCode, from common.Address, to
 	}
 	// CaptureState has just added the entry of this call. A SELFDESTRUCT adds
 	// none, and never fails here.
-	tr.frames = append(tr.frames, tr.rootTrace.Stack[len(tr.rootTrace.Stack)-1])
+	tr.frames = append(tr.frames, callFrame{tr.rootTrace.Stack[len(tr.rootTrace.Stack)-1], gas})
 }
 
 // CaptureExit is called when returning from an inner call frame.
@@ -343,7 +366,9 @@ func (tr *TraceStructLogger) CaptureExit(output []byte, gasUsed uint64, err erro
 		frame := tr.frames[len(tr.frames)-1]
 		tr.frames = tr.frames[:len(tr.frames)-1]
 		if err != nil {
-			setError(frame, err)
+			// without a result, the entry keeps the gas set here
+			frame.trace.Action.Gas = hexutil.Uint64(frame.gas)
+			setError(frame.trace, err)
 			return
 		}
 	}
@@ -657,11 +682,14 @@ func (callTrace *CallTrace) processTrace(trace *ActionTrace) {
 	trace.Subtraces = uint64(len(childTraces))
 
 	for _, childTrace := range childTraces {
-		if CALL == traceType {
-			childTrace.Action.From = actionTo
-		} else if resultFrom != nil {
-			// a failed create has no result, and its calls keep their sender
-			childTrace.Action.From = resultFrom
+		// CaptureState set the sender, except for a SELFDESTRUCT. The parent's
+		// recipient isn't it below a DELEGATECALL or CALLCODE.
+		if childTrace.Action.From == nil {
+			if CALL == traceType {
+				childTrace.Action.From = actionTo
+			} else {
+				childTrace.Action.From = resultFrom
+			}
 		}
 		if childTrace.Result != nil {
 			if actionGas > childTrace.Result.GasUsed {
@@ -708,11 +736,9 @@ func createErrorTrace(blockHash common.Hash, blockNumber big.Int,
 		txAction = NewAddressAction(from, gas, input, nil, value, nil)
 	}
 	blockTrace.Action = txAction
-	blockTrace.Result = nil
-	if err != nil {
-		blockTrace.Error = err.Error()
-	} else {
-		blockTrace.Error = "Reverted"
+	if err == nil {
+		err = vm.ErrExecutionReverted
 	}
+	setError(blockTrace, err)
 	return blockTrace
 }

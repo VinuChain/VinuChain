@@ -444,8 +444,10 @@ func TestTraceReplaysMatchBlockProcessing(t *testing.T) {
 // why it failed.
 func TestTraceOfValueAboveBalance(t *testing.T) {
 	env := newReplayEnv(t)
-	value := new(big.Int).Lsh(common.Big1, 200)
-	tx := env.Transfer(1, 2, value)
+	value, data := new(big.Int).Lsh(common.Big1, 200), []byte{1, 2, 3}
+	opts := env.Pay(1)
+	tx, err := opts.Signer(opts.From, types.NewTransaction(opts.Nonce.Uint64(), env.Address(2), value, 100000, opts.GasPrice, data))
+	require.NoError(t, err)
 	block, processed := env.processBlock(t, time.Second, tx)
 	requireSameTraces(t, env.testEnv, block, processed)
 
@@ -454,6 +456,22 @@ func TestTraceOfValueAboveBalance(t *testing.T) {
 	require.Len(t, *traces, 1)
 	require.Equal(t, vm.ErrInsufficientBalance.Error(), (*traces)[0].Error)
 	require.Equal(t, value, (*traces)[0].Action.Value.ToInt())
+	require.Equal(t, data, []byte(*(*traces)[0].Action.Input))
+}
+
+// The EvmWriter precompile reverts every caller but the node driver, without
+// running any opcode.
+func TestTraceOfRevertedPrecompileTransaction(t *testing.T) {
+	env := newReplayEnv(t)
+	tx := callTx(t, env.testEnv, evmwriter.ContractAddress)
+	block, processed := env.processBlock(t, time.Second, tx)
+	requireSameTraces(t, env.testEnv, block, processed)
+
+	traces, err := ethapi.NewPublicTxTraceAPI(env.EthAPI).Transaction(context.Background(), tx.Hash())
+	require.NoError(t, err)
+	require.Len(t, *traces, 1)
+	require.Equal(t, "Reverted", (*traces)[0].Error)
+	require.Nil(t, (*traces)[0].Result)
 }
 
 // A replay returns the real traces of a transaction to the SFC contract, with its
