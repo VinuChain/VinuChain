@@ -73,6 +73,7 @@ func (s *PublicTxTraceAPI) traceTx(
 	cfg.Tracer = txTracer
 	cfg.NoBaseFee = true
 
+	request := ctx
 	var cancel context.CancelFunc
 	ctx, cancel = context.WithTimeout(ctx, ReplayTxTimeout)
 	defer cancel()
@@ -110,8 +111,13 @@ func (s *PublicTxTraceAPI) traceTx(
 		return nil, stateErr
 	}
 	// A transaction that was cut off leaves a wrong state for the ones after it.
-	if vmenv.Cancelled() || ctx.Err() != nil {
-		log.Warn("Replay of a transaction was cut off", "txHash", tx.Hash().String(), "err", ctx.Err())
+	if ctx.Err() != nil {
+		// a request that ended is the client's doing, and no reason to warn
+		logCutOff := log.Warn
+		if request.Err() != nil {
+			logCutOff = log.Debug
+		}
+		logCutOff("Replay of a transaction was cut off", "txHash", tx.Hash().String(), "err", ctx.Err())
 		return nil, errReplayCutOff
 	}
 	if err != nil {
@@ -546,24 +552,7 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 					break
 				}
 				for _, trace := range *traces {
-					addTrace := true
-					if args.FromAddress != nil || args.ToAddress != nil {
-						if args.FromAddress != nil {
-							if trace.Action.From == nil {
-								addTrace = false
-							} else if _, ok := fromAddresses[*trace.Action.From]; !ok {
-								addTrace = false
-							}
-						}
-						if args.ToAddress != nil {
-							if trace.Action.To == nil {
-								addTrace = false
-							} else if _, ok := toAddresses[*trace.Action.To]; !ok {
-								addTrace = false
-							}
-						}
-					}
-					if addTrace {
+					if matchesAddresses(&trace, fromAddresses, toAddresses) {
 						if traceCount >= args.After {
 							callTrace.AddTrace(&trace)
 							traceAdded++
@@ -579,7 +568,7 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 	}
 
 	// The time can run out inside the last block, which leaves the answer
-	// incomplete or with error traces.
+	// incomplete.
 	if mainErr == nil {
 		mainErr = ctx.Err()
 	}
@@ -655,22 +644,7 @@ func filterWorker(id int,
 				return
 			}
 			for _, trace := range *traces {
-				addTrace := true
-				if len(fromAddresses) > 0 {
-					if trace.Action.From == nil {
-						addTrace = false
-					} else if _, ok := fromAddresses[*trace.Action.From]; !ok {
-						addTrace = false
-					}
-				}
-				if len(toAddresses) > 0 {
-					if trace.Action.To == nil {
-						addTrace = false
-					} else if _, ok := toAddresses[*trace.Action.To]; !ok {
-						addTrace = false
-					}
-				}
-				if addTrace {
+				if matchesAddresses(&trace, fromAddresses, toAddresses) {
 					select {
 					case results <- trace:
 					case <-ctx.Done():
@@ -684,4 +658,20 @@ func filterWorker(id int,
 			}
 		}
 	}
+}
+
+// matchesAddresses returns whether the trace passes the address filters. An
+// empty list filters nothing.
+func matchesAddresses(trace *txtrace.ActionTrace, from, to map[common.Address]struct{}) bool {
+	in := func(address *common.Address, list map[common.Address]struct{}) bool {
+		if len(list) == 0 {
+			return true
+		}
+		if address == nil {
+			return false
+		}
+		_, ok := list[*address]
+		return ok
+	}
+	return in(trace.Action.From, from) && in(trace.Action.To, to)
 }
