@@ -364,12 +364,11 @@ func TestVinuChainMainNetRulesQuotaCacheAddress(t *testing.T) {
 		"mainnet QuotaCacheAddress must not be the stale implementation address")
 }
 
-// TestVinuChainMainNetRulesUpgradeFlags pins the staged mainnet full-parity
-// upgrade set for the release scheduled 2026-08-29 10:00 UTC. It is the single
-// guardrail that documents exactly which flags the next mainnet binary will
-// carry, and it covers all 24 fields of opera.Upgrades. Update it deliberately
-// when the mainnet upgrade scope changes — never to make a build pass by
-// accident.
+// TestVinuChainMainNetRulesUpgradeFlags pins the mainnet full-parity upgrade
+// set of the 2026-08-29 release. It is the single guardrail that documents
+// exactly which flags mainnet runs, and it covers all 24 fields of
+// opera.Upgrades. Update it deliberately when the mainnet upgrade scope
+// changes — never to make a build pass by accident.
 func TestVinuChainMainNetRulesUpgradeFlags(t *testing.T) {
 	require := require.New(t)
 	up := VinuChainMainNetRules().Upgrades
@@ -392,7 +391,7 @@ func TestVinuChainMainNetRulesUpgradeFlags(t *testing.T) {
 	// flags (mainnet's first SfcV2 activation installs GetLatestContractBin,
 	// which already contains every later bytecode fix — as of 2026-08-20 it
 	// returns the Cycle-165 lockup-preservation blob (48,757 bytes; its exact
-	// sha256 is code-enforced at startup via sfc.patch10ExpectedSHA256),
+	// sha256 is code-enforced at startup via sfc.EnforcePatchStartupCheck),
 	// superseding the Cycle-164 blob that testnet reached after nine patches;
 	// testnet gets the same bytes via SfcV2Patch10).
 	require.False(up.SfcV2Patch, "SfcV2Patch must stay false on mainnet")

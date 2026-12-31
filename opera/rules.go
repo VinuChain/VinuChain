@@ -186,9 +186,8 @@ type Upgrades struct {
 	// (buggy) version of the V2 bytecode can upgrade to a corrected version
 	// without needing a second hard fork or chain reset. Do not set this flag
 	// on networks that have not yet activated SfcV2 — the initial SfcV2
-	// activation already installs GetLatestContractBin(), so mainnet operators
-	// do not need to enable SfcV2Patch when performing their first SfcV2
-	// activation.
+	// activation already installs GetLatestContractBin(), so mainnet never
+	// needed SfcV2Patch.
 	SfcV2Patch bool
 	// SfcV2Patch2 re-flashes the SFC V2 bytecode a second time. It exists
 	// because testnet activated SfcV2Patch while GetContractBin() still
@@ -197,7 +196,7 @@ type Upgrades struct {
 	// exhausted on testnet and cannot fire again. SfcV2Patch2 provides a
 	// new one-shot transition so the current 45,240-byte Cycle-158 bytecode
 	// is installed on testnet without a chain reset. Mainnet does not need
-	// this flag — its first SfcV2 activation installs the latest bytecode
+	// this flag — its first SfcV2 activation installed the latest bytecode
 	// directly.
 	SfcV2Patch2 bool
 	// SfcV2Patch3 re-flashes the SFC V2 bytecode a third time to install the
@@ -218,12 +217,14 @@ type Upgrades struct {
 	// the existing-vs-new lock comparison checked `newDuration >= oldDuration`
 	// instead of `newEndTime >= oldEndTime`, letting a staker silently shorten
 	// their effective lock period by relocking with a shorter duration from a
-	// point later in time. Testnet-only: mainnet has not yet activated any
-	// SfcV2* flag and will consume the latest available bytecode directly on
-	// its first SfcV2 activation.
+	// point later in time.
+	//
+	// Testnet-only: mainnet's first SfcV2 activation installed
+	// GetLatestContractBin() (patch 10), which includes this fix, so mainnet
+	// doesn't need this flag.
 	//
 	// The bytecode comes from sfc.GetPatch4ContractBin(). The node refuses to
-	// start if it is invalid (see sfc.EnforcePatch4StartupCheck).
+	// start if it is invalid (see sfc.EnforcePatchStartupCheck).
 	SfcV2Patch4 bool
 	// ElemontPubkeyValidation rejects validators whose pubkey deviates from
 	// the canonical secp256k1 shape (1 type byte 0xc0 + 65 raw bytes) at
@@ -247,12 +248,12 @@ type Upgrades struct {
 	// admitted testnet validator 16 (a 65-byte 0x04-prefixed pubkey lacking
 	// the canonical secp256k1 type-byte prefix), which lachesis-base could
 	// not verify, leaving 270k VC of delegator stake earning zero rewards.
-	// Testnet-only at activation time: mainnet has not yet activated any
-	// SfcV2* flag and will consume the latest available bytecode directly
-	// on its first SfcV2 activation.
+	// Testnet-only: mainnet's first SfcV2 activation installed
+	// GetLatestContractBin() (patch 10), which includes this fix, so mainnet
+	// doesn't need this flag.
 	//
 	// The bytecode comes from sfc.GetPatch5ContractBin(). The node refuses to
-	// start if it is invalid (see sfc.EnforcePatch5StartupCheck).
+	// start if it is invalid (see sfc.EnforcePatchStartupCheck).
 	SfcV2Patch5 bool
 	// SfcV2Patch6 re-flashes the SFC V2 bytecode a sixth time to install the
 	// Cycle-162 bytecode sourced from VinuChain/vinuchain-lists. Cycle-162
@@ -265,9 +266,9 @@ type Upgrades struct {
 	// delegation rows, including stale stakePosition values that point at a
 	// different stakes[] entry.
 	//
-	// Testnet-only at activation time: mainnet has not yet activated any
-	// SfcV2* flag and will consume the latest available bytecode directly
-	// on its first SfcV2 activation.
+	// Testnet-only: mainnet's first SfcV2 activation installed
+	// GetLatestContractBin() (patch 10), which includes this fix, so mainnet
+	// doesn't need this flag.
 	SfcV2Patch6 bool
 	// PaybackV2 switches Economy.QuotaCacheAddress from the original
 	// upgradeable proxy (testnet 0x824B93dE...29C5D, mainnet
@@ -332,16 +333,12 @@ type Upgrades struct {
 	// empty, so the activation is a no-op (apart from the bytecode reflash) on
 	// every other network.
 	//
-	// Testnet-only at activation time: mainnet has not yet activated any SfcV2*
-	// flag and will consume the latest available bytecode directly on its first
-	// SfcV2 activation via GetLatestContractBin(), which already points at the
-	// Cycle-162 reward-cursor bytecode — so mainnet's first SfcV2 activation
-	// ships the permanent fix without needing this re-flash flag.
+	// Testnet-only: mainnet's first SfcV2 activation installed
+	// GetLatestContractBin() (patch 10), which includes this fix, so mainnet
+	// doesn't need this flag.
 	//
-	// The patch7 bytecode is re-flashed via sfc.GetPatch7ContractBin(); a
-	// validation guard in sfc_patch7_bytecode.go log.Crits at binary startup if
-	// the asset is the sentinel placeholder, under-size, all-zero, or
-	// byte-identical to Patch5/Patch6.
+	// The bytecode comes from sfc.GetPatch7ContractBin(). The node refuses to
+	// start if it is invalid (see sfc.EnforcePatchStartupCheck).
 	SfcV2Patch7 bool
 	// SfcV2Patch8 re-flashes the SFC V2 bytecode an eighth time to install the
 	// Cycle-163 self-service-reactivation bytecode sourced from
@@ -358,21 +355,17 @@ type Upgrades struct {
 	// is needed. This is the permanent forward fix that ships in the bytecode for
 	// every network.
 	//
-	// Testnet-only at activation time: mainnet has not yet activated any SfcV2*
-	// flag and will consume the latest available bytecode directly on its first
-	// SfcV2 activation via GetLatestContractBin(), which points at the Cycle-163
-	// reactivation bytecode — so mainnet's first SfcV2 activation ships the
-	// permanent fix without needing this re-flash flag.
+	// Testnet-only: mainnet's first SfcV2 activation installed
+	// GetLatestContractBin() (patch 10), which includes this fix, so mainnet
+	// doesn't need this flag.
 	//
 	// A one-shot storage backfill for any PRE-upgrade stranded reactivation-gap
 	// pairs (sfc_patch8_backfill.go) is gated to NetworkID 206 at the activation
 	// seal; its pair list is currently empty, so the activation is a no-op apart
 	// from the bytecode reflash.
 	//
-	// The patch8 bytecode is re-flashed via sfc.GetPatch8ContractBin(); a
-	// validation guard in sfc_patch8_bytecode.go log.Crits at binary startup if
-	// the asset is the sentinel placeholder, under-size, all-zero, or
-	// byte-identical to Patch6/Patch7.
+	// The bytecode comes from sfc.GetPatch8ContractBin(). The node refuses to
+	// start if it is invalid (see sfc.EnforcePatchStartupCheck).
 	SfcV2Patch8 bool
 	// SfcV2Patch9 re-flashes the SFC V2 bytecode a ninth time to install the
 	// Cycle-164 bytecode sourced from VinuChain/vinuchain-lists. The Solidity
@@ -384,21 +377,17 @@ type Upgrades struct {
 	// passive delegators are not re-stranded. This is the permanent forward
 	// fix that ships in the bytecode for every network.
 	//
-	// Testnet-only at activation time: mainnet has not yet activated any SfcV2*
-	// flag and will consume the latest available bytecode directly on its first
-	// SfcV2 activation via GetLatestContractBin(), which points at the Cycle-164
-	// two-reward-fix bytecode — so mainnet's first SfcV2 activation ships the
-	// permanent fix without needing this re-flash flag.
+	// Testnet-only: mainnet's first SfcV2 activation installed
+	// GetLatestContractBin() (patch 10), which includes these fixes, so mainnet
+	// doesn't need this flag.
 	//
 	// A one-shot storage backfill for any PRE-upgrade stranded pairs
 	// (sfc_patch9_backfill.go) is gated to NetworkID 206 at the activation
 	// seal; its pair list is currently empty, so the activation is a no-op apart
 	// from the bytecode reflash.
 	//
-	// The patch9 bytecode is re-flashed via sfc.GetPatch9ContractBin(); a
-	// validation guard in sfc_patch9_bytecode.go log.Crits at binary startup if
-	// the asset is the sentinel placeholder, under-size, all-zero, or
-	// byte-identical to Patch7/Patch8.
+	// The bytecode comes from sfc.GetPatch9ContractBin(). The node refuses to
+	// start if it is invalid (see sfc.EnforcePatchStartupCheck).
 	SfcV2Patch9 bool
 	// SfcV2Patch10 re-flashes the SFC V2 bytecode a tenth time to install the
 	// Cycle-165 lockup-preservation bytecode sourced from
@@ -415,21 +404,17 @@ type Upgrades struct {
 	// is the permanent forward fix that ships in the bytecode for every
 	// network.
 	//
-	// Testnet-only at activation time: mainnet has not yet activated any
-	// SfcV2* flag and consumes the latest bytecode directly on its first
-	// SfcV2 activation via GetLatestContractBin(), which points at the
-	// Cycle-165 lockup-preservation bytecode — so mainnet's 2026-08-29 first
-	// SfcV2 activation ships the fix without needing this re-flash flag.
+	// Testnet-only: mainnet's first SfcV2 activation installed
+	// GetLatestContractBin() (patch 10), which includes this fix, so mainnet
+	// doesn't need this flag.
 	//
 	// No storage backfill: pre-upgrade Cycle-164 lockup deletions on testnet
 	// are compensated off-chain if warranted; the record cannot be
 	// reconstructed deterministically on-chain because the delete destroyed
 	// its inputs.
 	//
-	// The patch10 bytecode is re-flashed via sfc.GetPatch10ContractBin(); a
-	// validation guard in sfc_patch10_bytecode.go log.Crits at binary startup
-	// if the asset is the sentinel placeholder, under-size, all-zero, or
-	// byte-identical to Patch8/Patch9.
+	// The bytecode comes from sfc.GetPatch10ContractBin(). The node refuses to
+	// start if it is invalid (see sfc.EnforcePatchStartupCheck).
 	SfcV2Patch10 bool
 }
 
@@ -645,30 +630,30 @@ func VinuChainTestNetRules() Rules {
 // upgrade flags are protected (marshal.go strips Upgrades from on-chain updates).
 // The QuotaCacheAddress is also protected from governance changes.
 //
-// SfcV2 activation on mainnet requires a new binary release that sets SfcV2: true
-// in this function. Governance cannot enable SfcV2 via UpdateRules because upgrade
+// SfcV2 was activated on mainnet by a binary release that set SfcV2: true in
+// this function. Governance cannot enable SfcV2 via UpdateRules because upgrade
 // flags are stripped from on-chain rule updates. This is intentional — the SfcV2
 // upgrade replaces SFC contract bytecode at startup, which must be coordinated
 // across all validators via a code release, not an on-chain governance proposal.
 //
 // SfcV2Patch* flags are intentionally NOT set here. They exist only to re-flash
 // the SFC bytecode on networks that activated SfcV2 with stale bytecode
-// (testnet only). Mainnet has not yet activated SfcV2, so its first SfcV2
-// transition installs sfc.GetLatestContractBin(), which points at the latest
-// corrected bytecode, and no re-flash is needed. Leave patch flags unset here;
-// adding them would obscure the invariant that mainnet's first SfcV2 activation
-// already picks up every subsequent correctness fix to the V2 bytecode.
+// (testnet only). Mainnet's first SfcV2 activation installed
+// sfc.GetLatestContractBin(), the latest corrected bytecode, so no re-flash is
+// needed. Leave patch flags unset here; adding them would obscure that mainnet's
+// first SfcV2 activation already picked up every correctness fix to the V2
+// bytecode.
 //
 // This is provable, not assumed: sfc.GetLatestContractBin() and
-// sfc.GetPatch9ContractBin() are byte-identical (both 48,336 bytes, sha256
-// b25a749fe4fa4191bafc2f48d62f046176e1c9ba8fb914fa4a6f81651c4344af — the
-// Cycle-164 blob live on testnet after all nine patches). The activation
+// sfc.GetPatch10ContractBin() are byte-identical (both 48,757 bytes, sha256
+// 134a508b13d46647052b64f8d6691f0b939d2afaa0fa400882c6653a40a77887 — the
+// Cycle-165 blob live on testnet after all ten patches). The activation
 // branches in gossip/block_processor.go run in declaration order, so setting
-// SfcV2Patch1-9 here would issue nine redundant SetCode calls ending at exactly
+// SfcV2Patch1-10 here would issue ten redundant SetCode calls ending at exactly
 // the bytes SfcV2 alone installs, while tripping the "Multiple SfcV2Patch* flags
 // activating in the same epoch seal" divergence warning. Same end state, worse
 // signal. PaybackV2Patch is unset for the same reason: it repairs a chain that
-// crossed the PaybackV2 edge with a wrong address, and mainnet crosses it once
+// crossed the PaybackV2 edge with a wrong address, and mainnet crossed it once
 // with the correct one.
 //
 // VinuBLS12381 and VinuLatestEVM ARE set: the 2026-08-29 mainnet release brings
