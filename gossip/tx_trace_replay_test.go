@@ -440,6 +440,22 @@ func TestTraceReplaysMatchBlockProcessing(t *testing.T) {
 	}
 }
 
+// The trace of a transaction that fails before it runs shows what was sent and
+// why it failed.
+func TestTraceOfValueAboveBalance(t *testing.T) {
+	env := newReplayEnv(t)
+	value := new(big.Int).Lsh(common.Big1, 200)
+	tx := env.Transfer(1, 2, value)
+	block, processed := env.processBlock(t, time.Second, tx)
+	requireSameTraces(t, env.testEnv, block, processed)
+
+	traces, err := ethapi.NewPublicTxTraceAPI(env.EthAPI).Transaction(context.Background(), tx.Hash())
+	require.NoError(t, err)
+	require.Len(t, *traces, 1)
+	require.Equal(t, vm.ErrInsufficientBalance.Error(), (*traces)[0].Error)
+	require.Equal(t, value, (*traces)[0].Action.Value.ToInt())
+}
+
 // A replay returns the real traces of a transaction to the SFC contract, with its
 // inner calls.
 func TestTraceReplayOfSfcTransaction(t *testing.T) {
