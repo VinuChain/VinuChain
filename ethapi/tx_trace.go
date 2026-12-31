@@ -303,7 +303,9 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 		Actions: make([]txtrace.ActionTrace, 0),
 	}
 
-	if args.Count == 0 {
+	// The blocks are replayed at once only for the whole range: after counts
+	// traces in the order of the blocks.
+	if args.Count == 0 && args.After == 0 {
 		workerCount := filterWorkerCount()
 		blocks := make(chan rpc.BlockNumber, workerCount)
 		results := make(chan txtrace.ActionTrace, workerCount*64)
@@ -423,7 +425,7 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 							traceAdded++
 						}
 						traceCount++
-						if traceAdded == args.Count {
+						if args.Count != 0 && traceAdded == args.Count {
 							break blocks // don't read blocks that the answer doesn't need
 						}
 					}
