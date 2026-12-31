@@ -25,6 +25,34 @@ linters:
           - staticcheck
         path: '^(valkeystore|cmd/opera/launcher)/'
         text: '\.D has been deprecated since Go 1\.26'
+      # Files from upstream with code that the linter reports as unused. We keep
+      # that code so that upstream changes are easy to compare. The code in
+      # metrics.go does run: it registers the db_size gauge at startup.
+      - linters:
+          - unused
+        path: '^(cmd/opera/launcher/metrics/metrics|evmcore/(chain_makers|state_prefetcher)|gossip/protocols/snap/snapstream/snapleecher/(leecher|peer|statesync))\.go$'
+      # Seven of upstream's exported error names here do not start with "Err".
+      # The tests in gossip use them, so we keep the names.
+      - linters:
+          - staticcheck
+        path: '^eventcheck/basiccheck/basic_check\.go$'
+        text: 'ST1012'
+
+formatters:
+  enable:
+    - gofmt
+  settings:
+    gofmt:
+      # Plain gofmt, without the extra rewrites of `gofmt -s`.
+      simplify: false
+  exclusions:
+    generated: lax
+    paths:
+      - gossip/contract
+      - payback/contract
+      # gofmt would add `//go:build` lines here. In trace.go, that also lowers the
+      # file's Go language version from 1.26 to 1.21.
+      - ^debug/trace(_fallback)?\.go$
 
 issues:
   # Cap so a single noisy file cannot hide everything else.

@@ -67,7 +67,7 @@ type receiptMismatchBackend struct {
 	stateDB *state.StateDB
 }
 
-func (b *receiptMismatchBackend) CurrentBlock() *evmcore.EvmBlock { return b.block }
+func (b *receiptMismatchBackend) CurrentBlock() *evmcore.EvmBlock  { return b.block }
 func (b *receiptMismatchBackend) ChainConfig() *params.ChainConfig { return params.TestChainConfig }
 func (b *receiptMismatchBackend) GetBlockContext(_ *evmcore.EvmHeader) vm.BlockContext {
 	return vm.BlockContext{}

@@ -340,7 +340,7 @@ func (api *PublicFilterAPI) NewFilter(crit FilterCriteria) (rpc.ID, error) {
 	if len(api.filters) >= 1000 {
 		api.filtersMu.Unlock()
 		logsSub.Unsubscribe()
-		return rpc.ID(""), fmt.Errorf("filter limit reached")
+		return rpc.ID(""), errors.New("filter limit reached")
 	}
 	api.filters[logsSub.ID] = &filter{typ: LogsSubscription, crit: crit, deadline: time.NewTimer(deadline), logs: make([]*types.Log, 0), s: logsSub}
 	api.filtersMu.Unlock()

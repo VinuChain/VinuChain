@@ -28,8 +28,8 @@ func TestArachnidDeployerTxHashMatchesCanonical(t *testing.T) {
 	if tx.Protected() {
 		t.Fatalf("canonical Arachnid deployer tx must be unprotected (pre-EIP-155)")
 	}
-	if got := tx.Hash(); got != ArachnidDeployerTxHash() {
-		t.Fatalf("decoded tx hash %s != pinned allowlist hash %s", got.Hex(), ArachnidDeployerTxHash().Hex())
+	if got := tx.Hash(); got != arachnidDeployerTxHash {
+		t.Fatalf("decoded tx hash %s != pinned allowlist hash %s", got.Hex(), arachnidDeployerTxHash.Hex())
 	}
 }
 

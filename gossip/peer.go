@@ -66,7 +66,7 @@ type peer struct {
 
 	progress PeerProgress
 
-	snapExt  *snapPeer     // Satellite `snap` connection
+	snapExt *snapPeer // Satellite `snap` connection
 
 	useless uint32
 

@@ -18,7 +18,6 @@ package evmcore
 
 import (
 	"crypto/ecdsa"
-
 	"math/big"
 	"os"
 	"testing"

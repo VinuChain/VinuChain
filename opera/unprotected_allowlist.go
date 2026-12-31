@@ -43,9 +43,3 @@ func UnprotectedTxAllowlistedOnMainnet(tx *types.Transaction) bool {
 	}
 	return tx.Hash() == arachnidDeployerTxHash
 }
-
-// ArachnidDeployerTxHash returns the pinned canonical deployer transaction
-// hash. Exposed for tests and operational tooling.
-func ArachnidDeployerTxHash() common.Hash {
-	return arachnidDeployerTxHash
-}

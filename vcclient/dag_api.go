@@ -2,6 +2,7 @@ package vcclient
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/big"
 
@@ -24,14 +25,19 @@ func (ec *Client) GetEvent(ctx context.Context, h hash.Event) (e inter.EventI, e
 		return
 	}
 
-	e = inter.RPCUnmarshalEvent(raw)
+	return unmarshalEvent(raw)
+}
+
+// unmarshalEvent decodes an event and rejects a zero epoch or sequence.
+func unmarshalEvent(raw map[string]interface{}) (inter.EventI, error) {
+	e := inter.RPCUnmarshalEvent(raw)
 	if e.Epoch() == 0 {
-		return nil, fmt.Errorf("invalid event from RPC: zero epoch")
+		return nil, errors.New("invalid event from RPC: zero epoch")
 	}
 	if e.Seq() == 0 {
-		return nil, fmt.Errorf("invalid event from RPC: zero sequence")
+		return nil, errors.New("invalid event from RPC: zero sequence")
 	}
-	return
+	return e, nil
 }
 
 // GetEventPayload returns VinuChain event by hash or short ID.
@@ -45,18 +51,15 @@ func (ec *Client) GetEventPayload(ctx context.Context, h hash.Event, inclTx bool
 		return
 	}
 
-	e = inter.RPCUnmarshalEvent(raw)
-	if e.Epoch() == 0 {
-		return nil, nil, fmt.Errorf("invalid event from RPC: zero epoch")
-	}
-	if e.Seq() == 0 {
-		return nil, nil, fmt.Errorf("invalid event from RPC: zero sequence")
+	e, err = unmarshalEvent(raw)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	if inclTx {
 		vv, ok := raw["transactions"].([]interface{})
 		if !ok {
-			return nil, nil, fmt.Errorf("unexpected type for transactions field in response")
+			return nil, nil, errors.New("unexpected type for transactions field in response")
 		}
 		txs = make([]common.Hash, len(vv))
 		for i, v := range vv {

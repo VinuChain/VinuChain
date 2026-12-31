@@ -8,10 +8,11 @@ PORT_BASE=3000
 RPCP_BASE=4000
 WSP_BASE=4500
 
+# attaches over IPC, because HTTP doesn't offer the admin module
 attach_and_exec() {
     local i=$1
     local CMD=$2
-    local RPCP=$(($RPCP_BASE+$i))
+    local IPC="${PWD}/opera$i.datadir/opera.ipc"
 
     for attempt in $(seq 40)
     do
@@ -20,7 +21,7 @@ attach_and_exec() {
             echo "  - attempt ${attempt}: " >&2
         fi
 
-        res=$(../build/demo_opera --exec "${CMD}" attach http://127.0.0.1:${RPCP} 2> /dev/null)
+        res=$(../build/demo_opera --exec "${CMD}" attach "${IPC}" 2> /dev/null)
         if [ $? -eq 0 ]
         then
             #echo "success" >&2
@@ -31,6 +32,6 @@ attach_and_exec() {
             sleep 1
         fi
     done
-    echo "failed RPC connection to ${NAME}" >&2
+    echo "failed RPC connection to ${IPC}" >&2
     return 1
 }

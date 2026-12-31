@@ -49,11 +49,7 @@ func (em *Emitter) addLlrBlockVotes(e *inter.MutableEventPayload) {
 		records = append(records, *record)
 	}
 
-	minBatchSize := basiccheck.MaxBlockVotesPerEvent / 4
-	if minBatchSize < 1 {
-		minBatchSize = 1
-	}
-	waitUntilLongerBatch := !epochEnd && len(records) < basiccheck.MaxBlockVotesPerEvent && len(records) < minBatchSize
+	waitUntilLongerBatch := !epochEnd && len(records) < basiccheck.MaxBlockVotesPerEvent/4
 	if len(records) == 0 || waitUntilLongerBatch {
 		e.SetBlockVotes(emptyLlrBlockVotes)
 		return

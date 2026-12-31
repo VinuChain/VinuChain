@@ -3,7 +3,9 @@ package encryption
 import (
 	"bytes"
 	"crypto/ecdsa"
+	"encoding/json"
 	"math/big"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -102,4 +104,28 @@ func TestDecodeKeyClearsInput(t *testing.T) {
 	require.Error(t, err)
 	require.True(t, got == nil)
 	require.True(t, bytes.Equal(make([]byte, 31), input), "input is not cleared after a failure")
+}
+
+func TestMigrateAccountToValidatorKey(t *testing.T) {
+	pubkey, key, _ := newTestKey(t, "encryption unit test")
+	crypted, err := keystore.EncryptDataV3(key.Bytes, []byte("auth"), keystore.LightScryptN, keystore.LightScryptP)
+	require.NoError(t, err)
+	account, err := json.Marshal(encryptedAccountKeyJSONV3{Crypto: crypted, Version: 3})
+	require.NoError(t, err)
+	dir := t.TempDir()
+	accountFile, validatorFile := filepath.Join(dir, "account"), filepath.Join(dir, "validator", "key")
+	require.NoError(t, os.WriteFile(accountFile, account, 0600))
+
+	require.NoError(t, MigrateAccountToValidatorKey(accountFile, validatorFile, pubkey))
+	got, err := New(keystore.LightScryptN, keystore.LightScryptP).ReadKey(pubkey, validatorFile, "auth")
+	require.NoError(t, err)
+	require.True(t, bytes.Equal(key.Bytes, got.Bytes), "the migrated key differs")
+
+	// An existing validator key must never be overwritten.
+	existing := []byte("existing key")
+	require.NoError(t, os.WriteFile(validatorFile, existing, 0600))
+	require.ErrorIs(t, MigrateAccountToValidatorKey(accountFile, validatorFile, pubkey), ErrKeyAlreadyExists)
+	content, err := os.ReadFile(validatorFile)
+	require.NoError(t, err)
+	require.Equal(t, existing, content)
 }

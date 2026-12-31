@@ -50,8 +50,8 @@ func (r *peerRateLimiter) RemovePeer(peerID string) {
 // in the heavy check queue. This prevents a single peer from monopolizing
 // the validation pipeline.
 type peerEventQuota struct {
-	mu       sync.Mutex
-	pending  map[string]int
+	mu         sync.Mutex
+	pending    map[string]int
 	maxPerPeer int
 }
 
@@ -61,24 +61,14 @@ type peerEventQuota struct {
 // so the active sync session peer — which legitimately delivers up to
 // ParallelChunksDownload chunks of DefaultChunkItemsNum events at a time —
 // is not throttled while still bounding worst-case per-peer queue depth.
-// The global EventsSemaphoreLimit (≥2× this value, enforced by Config.Validate)
-// keeps a single peer below 50% of total capacity, preserving the DoS guard.
-const (
-	defaultMaxEventsPerPeer  = 6*500 + 250
-	defaultMaxStreamsPerPeer = 6*500 + 250
-)
+// With the default EventsBufferLimit, Config.Validate requires EventsSemaphoreLimit.Num
+// to be at least twice this per-peer pending-item limit.
+const defaultMaxPendingPerPeer = 6*500 + 250
 
-func newPeerEventQuota() *peerEventQuota {
+func newPeerQuota() *peerEventQuota {
 	return &peerEventQuota{
 		pending:    make(map[string]int),
-		maxPerPeer: defaultMaxEventsPerPeer,
-	}
-}
-
-func newPeerStreamQuota() *peerEventQuota {
-	return &peerEventQuota{
-		pending:    make(map[string]int),
-		maxPerPeer: defaultMaxStreamsPerPeer,
+		maxPerPeer: defaultMaxPendingPerPeer,
 	}
 }
 

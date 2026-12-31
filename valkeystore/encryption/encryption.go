@@ -1,12 +1,11 @@
 package encryption
 
 import (
+	"bytes"
 	"crypto/ecdsa"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
-
 	"os"
 
 	"github.com/ethereum/go-ethereum/accounts/keystore"
@@ -89,7 +88,7 @@ func checkPubkey(key *PrivateKey, wantPubkey validatorpk.PubKey) error {
 		return fmt.Errorf("decoded key is not *ecdsa.PrivateKey")
 	}
 	gotPubkey := crypto.FromECDSAPub(&keySecp256k1.PublicKey)
-	if subtle.ConstantTimeCompare(wantPubkey.Raw, gotPubkey) != 1 {
+	if !bytes.Equal(wantPubkey.Raw, gotPubkey) {
 		key.Zero()
 		return fmt.Errorf("key content mismatch: file contains a different key than the one requested")
 	}

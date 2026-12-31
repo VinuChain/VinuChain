@@ -7,26 +7,21 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Fantom-foundation/go-opera/inter/iblockproc"
 	"github.com/Fantom-foundation/go-opera/opera"
 	"github.com/Fantom-foundation/lachesis-base/inter/idx"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/vm"
 )
 
-// rpcStubStore is a Store that returns rules with Podgorica inactive so that
-// GetAvailablePaybackByAddressRPC returns zero before ever touching the EVM.
-// This lets us exercise the RPC entrypoint's preconditions without setting up
-// a full EVM + deployed contracts.
+// rpcStubStore is a Store with a fixed epoch and fixed rules.
 type rpcStubStore struct {
 	stubStore
 	epoch idx.Epoch
 	rules opera.Rules
 }
 
-func (s *rpcStubStore) GetRules() opera.Rules                                 { return s.rules }
-func (s *rpcStubStore) GetCurrentEpoch() idx.Epoch                            { return s.epoch }
-func (s *rpcStubStore) GetHistoryEpochState(idx.Epoch) *iblockproc.EpochState { return nil }
+func (s *rpcStubStore) GetRules() opera.Rules      { return s.rules }
+func (s *rpcStubStore) GetCurrentEpoch() idx.Epoch { return s.epoch }
 
 // TestGetAvailablePaybackByAddressRPC_ZeroAddress ensures the RPC entrypoint
 // returns zero for the zero address without touching the EVM, mirroring the
@@ -98,14 +93,8 @@ func TestGetAvailablePaybackByAddressRPC_DoesNotMutateBlkCtx(t *testing.T) {
 	before := *pc.blkCtx
 	pc.mu.RUnlock()
 
-	// Invoke RPC path with a nil EVM and an unknown address. The zero-address
-	// shortcut is not taken because the address is non-zero; instead the
-	// method must reach the EVM-call path. We supply a nil EVM which will
-	// cause the static calls to error out — that is fine, the invariant we
-	// care about is "no writes to blkCtx".
-	//
-	// Note: a nil EVM will panic inside StaticCall. To avoid that, we wrap
-	// the call; the test asserts the wrapper sees no mutation regardless.
+	// The nil EVM panics in the first contract call, so this test only covers the code
+	// before that call.
 	func() {
 		defer func() { _ = recover() }()
 		_, _ = pc.GetAvailablePaybackByAddressRPC(context.Background(), common.HexToAddress("0xABCDEF"), (*vm.EVM)(nil))

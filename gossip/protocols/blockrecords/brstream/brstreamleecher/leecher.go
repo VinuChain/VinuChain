@@ -77,10 +77,7 @@ func (d *Leecher) shouldTerminateSession() bool {
 		return true
 	}
 
-	tryFactor := d.session.try
-	if tryFactor > 100 {
-		tryFactor = 100
-	}
+	tryFactor := min(d.session.try, 100)
 	noProgress := time.Since(d.session.lastReceived) >= d.cfg.BaseProgressWatchdog*time.Duration(tryFactor+5)/5
 	stuck := time.Since(d.session.startTime) >= d.cfg.BaseSessionWatchdog*time.Duration(tryFactor+5)/5
 	return stuck || noProgress

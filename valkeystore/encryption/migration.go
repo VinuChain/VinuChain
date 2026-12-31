@@ -3,7 +3,6 @@ package encryption
 import (
 	"encoding/json"
 	"errors"
-
 	"os"
 
 	"github.com/ethereum/go-ethereum/accounts/keystore"
@@ -12,7 +11,7 @@ import (
 	"github.com/Fantom-foundation/go-opera/inter/validatorpk"
 )
 
-var ErrKeyAlreadyExists = errors.New("validator key file already exists — use --force to overwrite")
+var ErrKeyAlreadyExists = errors.New("validator key file already exists")
 
 type encryptedAccountKeyJSONV3 struct {
 	Address string              `json:"address"`
@@ -21,11 +20,9 @@ type encryptedAccountKeyJSONV3 struct {
 	Version int                 `json:"version"`
 }
 
-func MigrateAccountToValidatorKey(acckeypath string, valkeypath string, pubkey validatorpk.PubKey, force bool) error {
-	if !force {
-		if _, err := os.Stat(valkeypath); err == nil {
-			return ErrKeyAlreadyExists
-		}
+func MigrateAccountToValidatorKey(acckeypath string, valkeypath string, pubkey validatorpk.PubKey) error {
+	if _, err := os.Stat(valkeypath); err == nil {
+		return ErrKeyAlreadyExists
 	}
 	acckeyjson, err := os.ReadFile(acckeypath)
 	if err != nil {

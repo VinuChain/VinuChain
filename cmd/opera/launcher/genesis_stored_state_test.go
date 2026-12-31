@@ -12,12 +12,10 @@ import (
 	"github.com/Fantom-foundation/go-opera/opera/genesisstore"
 )
 
-// TestCurrentTestnetGenesisSatisfiesStoredStateRequirement verifies the
-// stored-state guard against the REAL published genesis rather than against
-// assumed numbers: applying the current testnet genesis must leave a datadir
-// that checkStoredChainState accepts. If the requirement's MinEpoch were ever
-// set above the genesis' top epoch, every fresh install would be refused by
-// the very guard meant to protect it — this test is the tripwire for that.
+// TestCurrentTestnetGenesisSatisfiesStoredStateRequirement checks that a datadir
+// made from the published testnet genesis passes checkStoredChainState. If
+// minStoredEpoch were above the genesis' top epoch, that check would refuse every
+// datadir freshly made from this file.
 //
 // The genesis file is ~500 MB and is not committed, so the test is skipped
 // unless its path is provided:
@@ -133,10 +131,8 @@ func TestCurrentTestnetGenesisSatisfiesStoredStateRequirement(t *testing.T) {
 		"published genesis top epoch %d is below the requirement's floor %d — every fresh install would be refused",
 		storedEpoch, req.minStoredEpoch())
 
-	// Compare the hardcoded activation table against the history the genesis
-	// actually carries. This is what turns those constants from asserted into
-	// evidenced: if an activation epoch is wrong, the guard would refuse (or
-	// wrongly accept) real datadirs, and this fails first.
+	// Compare the hardcoded activation table with the genesis history: a wrong
+	// epoch or block would make the guard refuse, or wrongly accept, real datadirs.
 	for _, a := range req.Activations {
 		got, ok := observed[a.Name]
 		require.True(ok, "%s is never active in the published genesis history, but the requirement tracks it", a.Name)

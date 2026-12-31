@@ -1,9 +1,6 @@
 package inter
 
-import (
-	"fmt"
-	"math"
-)
+import "fmt"
 
 const (
 	ShortTermGas    = 0
@@ -14,19 +11,6 @@ const (
 // GasPowerLeft is long-term gas power left and short-term gas power left
 type GasPowerLeft struct {
 	Gas [GasPowerConfigs]uint64
-}
-
-// Add add to all gas power lefts
-func (g GasPowerLeft) Add(diff uint64) GasPowerLeft {
-	cp := g
-	for i := range cp.Gas {
-		sum := cp.Gas[i] + diff
-		if sum < cp.Gas[i] {
-			sum = math.MaxUint64
-		}
-		cp.Gas[i] = sum
-	}
-	return cp
 }
 
 // Min returns minimum within long-term gas power left and short-term gas power left

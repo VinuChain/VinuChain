@@ -1,6 +1,7 @@
 package makefakegenesis
 
 import (
+	"fmt"
 	"math/big"
 	"testing"
 
@@ -23,6 +24,9 @@ func assertGenesisStructure(t *testing.T, store *genesisstore.Store, expectedVal
 	if header.GenesisID == (hash.Hash{}) {
 		t.Fatal("genesis hash is zero")
 	}
+	if header.NetworkID == 0 {
+		t.Fatal("network ID is zero")
+	}
 
 	g := store.Genesis()
 
@@ -41,11 +45,8 @@ func assertGenesisStructure(t *testing.T, store *genesisstore.Store, expectedVal
 		if er.EpochState.Rules.NetworkID == 0 {
 			t.Error("epoch state has zero NetworkID in rules")
 		}
-		if expectedValidators > 0 {
-			profileCount := len(er.EpochState.ValidatorProfiles)
-			if profileCount != expectedValidators {
-				t.Errorf("expected %d validator profiles in epoch state, got %d", expectedValidators, profileCount)
-			}
+		if n := len(er.EpochState.ValidatorProfiles); n != expectedValidators {
+			t.Errorf("expected %d validator profiles in epoch state, got %d", expectedValidators, n)
 		}
 		return true
 	})
@@ -78,24 +79,14 @@ func assertGenesisStructure(t *testing.T, store *genesisstore.Store, expectedVal
 	}
 }
 
-func TestFakeGenesisStoreDoesNotPanic(t *testing.T) {
+func TestFakeGenesisStore(t *testing.T) {
 	balance := new(big.Int).Mul(big.NewInt(1e18), big.NewInt(1000000))
 	stake := new(big.Int).Mul(big.NewInt(1e18), big.NewInt(100000))
 
-	store := FakeGenesisStore(1, balance, stake)
-	assertGenesisStructure(t, store, 1)
-
-	header := store.Header()
-	if header.NetworkID == 0 {
-		t.Fatal("network ID is zero")
+	for _, validators := range []int{1, 3} {
+		t.Run(fmt.Sprintf("%d validators", validators), func(t *testing.T) {
+			store := FakeGenesisStore(idx.Validator(validators), balance, stake)
+			assertGenesisStructure(t, store, validators)
+		})
 	}
-}
-
-func TestFakeGenesisStoreMultiValidator(t *testing.T) {
-	const numValidators = 3
-	balance := new(big.Int).Mul(big.NewInt(1e18), big.NewInt(1000000))
-	stake := new(big.Int).Mul(big.NewInt(1e18), big.NewInt(100000))
-
-	store := FakeGenesisStore(idx.Validator(numValidators), balance, stake)
-	assertGenesisStructure(t, store, numValidators)
 }

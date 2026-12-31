@@ -2,7 +2,6 @@ package ethapi
 
 import (
 	"context"
-	"math/big"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -43,21 +42,15 @@ type paybackLimitError struct{ msg string }
 func (e *paybackLimitError) Error() string  { return e.msg }
 func (e *paybackLimitError) ErrorCode() int { return paybackRateLimitErrorCode }
 
-// paybackBackend is the subset of Backend needed by PublicPaybackAPI. Keeping
-// this narrow makes tests cheap.
-type paybackBackend interface {
-	GetPaybackBalance(ctx context.Context, addr common.Address, blockNrOrHash *rpc.BlockNumberOrHash) (*big.Int, error)
-}
-
 // PublicPaybackAPI exposes VinuChain-specific payback queries under the vc
 // namespace. It is a thin wrapper: the semaphore cap is the only behavior
 // added on top of the backend.
 type PublicPaybackAPI struct {
-	b paybackBackend
+	b Backend
 }
 
 // NewPublicPaybackAPI constructs the API.
-func NewPublicPaybackAPI(b paybackBackend) *PublicPaybackAPI {
+func NewPublicPaybackAPI(b Backend) *PublicPaybackAPI {
 	return &PublicPaybackAPI{b: b}
 }
 
@@ -85,9 +78,6 @@ func (s *PublicPaybackAPI) GetPaybackBalance(ctx context.Context, addr common.Ad
 	v, err := s.b.GetPaybackBalance(ctx, addr, blockNrOrHash)
 	if err != nil {
 		return nil, err
-	}
-	if v == nil {
-		return (*hexutil.Big)(new(big.Int)), nil
 	}
 	return (*hexutil.Big)(v), nil
 }

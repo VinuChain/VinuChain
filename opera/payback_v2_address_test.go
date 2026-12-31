@@ -36,7 +36,6 @@ func TestPaybackV2ContractAddress_KnownNetworks(t *testing.T) {
 		{"staging", VinuChainStagingNetworkID, mainnetV2},
 	}
 	for _, c := range cases {
-		c := c
 		t.Run(c.name, func(t *testing.T) {
 			addr, err := PaybackV2ContractAddress(c.networkID)
 			require.NoError(t, err, "known networkID must not error")
@@ -63,7 +62,6 @@ func TestPaybackV2AddressIsSentinel(t *testing.T) {
 func TestSetPaybackV2ContractAddressForTesting(t *testing.T) {
 	target := common.HexToAddress("0x1111111111111111111111111111111111111111")
 	for _, networkID := range []uint64{VinuChainTestNetworkID, VinuChainMainNetworkID, VinuChainStagingNetworkID} {
-		networkID := networkID
 		t.Run("network_"+strconv.FormatUint(networkID, 16), func(t *testing.T) {
 			before, err := PaybackV2ContractAddress(networkID)
 			require.NoError(t, err)
@@ -101,32 +99,17 @@ func TestEnforcePaybackV2StartupCheck_AllowsCorrectedTestnetRedeploy(t *testing.
 		"startup check must allow the shipped testnet + mainnet + staging PaybackV2 deployment")
 }
 
-// TestEnforcePaybackV2StartupCheck_StagingCoverage pins the staging-aware
-// gap closed in the 2026-05-14 review. Staging rules are synthesised from
-// mainnet rules via MainNetRulesForNetwork(VinuChainStagingNetworkID) with
-// NetworkID rewritten — meaning staging inherits Upgrades.PaybackV2 from
-// the mainnet rule constructor. The startup check must catch the case
-// where mainnet has a real address but staging's slot is still sentinel
-// (otherwise the staging cluster log.Crits at first epoch seal post-boot).
+// TestEnforcePaybackV2StartupCheck_StagingCoverage checks that the startup check
+// also covers staging, which inherits PaybackV2 from the mainnet rules. If mainnet
+// has a real address and staging still has the zero sentinel, the check must panic
+// and name staging. Without it, staging would stop at its first epoch seal.
 func TestEnforcePaybackV2StartupCheck_StagingCoverage(t *testing.T) {
-	// Temporarily flip mainnet rules to simulate the dangerous shape:
-	//   - mainnet PaybackV2=true with real address baked in
-	//   - staging inherits PaybackV2=true via MainNetRulesForNetwork
-	//   - staging address slot still sentinel
-	// The check must panic with the staging network named, not mainnet.
 	restoreMainnet := SetPaybackV2ContractAddressForTesting(
 		VinuChainMainNetworkID,
 		common.HexToAddress("0x2222222222222222222222222222222222222222"),
 	)
 	defer restoreMainnet()
-	// Don't touch staging — leave it at the zero sentinel.
 
-	// This used to be a scaffold: mainnet shipped PaybackV2=false, so the
-	// dangerous shape could not be constructed and the test could only assert
-	// that the staging entry existed. Since the 2026-08-21 mainnet bake,
-	// VinuChainMainNetRules() really does set PaybackV2=true, so the failure
-	// this test was written to catch is now directly reachable — a sentinel
-	// staging slot must make the check panic, naming staging.
 	require.True(t, VinuChainMainNetRules().Upgrades.PaybackV2,
 		"mainnet ships PaybackV2=true, so staging inherits it and its address slot must be non-sentinel")
 
@@ -145,25 +128,13 @@ func TestEnforcePaybackV2StartupCheck_StagingCoverage(t *testing.T) {
 		"a sentinel staging slot must abort startup and name staging — mainnet is non-sentinel, "+
 			"so a check that only inspected testnet+mainnet would pass and let the staging cluster "+
 			"log.Crit at its first epoch seal instead")
-
-	// Structural assertion: the check must enumerate the staging rules,
-	// not just testnet + mainnet. If a future refactor drops the staging
-	// entry, this test catches it.
-	stagingRules := VinuChainMainNetRules()
-	stagingRules.NetworkID = VinuChainStagingNetworkID
-	require.Equal(t, uint64(VinuChainStagingNetworkID), stagingRules.NetworkID,
-		"staging is synthesised from mainnet with NetworkID rewritten; if MainNetRulesForNetwork changes shape, the startup check must follow")
 }
 
-// TestSetPaybackV2ContractAddressForTesting_FakenetSlot covers the gap the
-// code review flagged: the comment in PaybackV2ContractAddress promised
-// fakenet test-override capability that the helper didn't actually provide.
-// Fix: the helper now supports VinuChainNewNetworkID (and the legacy
-// TestNetworkID / MainNetworkID) backed by paybackV2FakenetAddress.
+// TestSetPaybackV2ContractAddressForTesting_FakenetSlot checks that the override
+// also works for the fakenet and the two old Fantom network IDs.
 func TestSetPaybackV2ContractAddressForTesting_FakenetSlot(t *testing.T) {
 	target := common.HexToAddress("0x3333333333333333333333333333333333333333")
 	for _, networkID := range []uint64{VinuChainNewNetworkID, TestNetworkID, MainNetworkID} {
-		networkID := networkID
 		t.Run("network_"+strconv.FormatUint(networkID, 16), func(t *testing.T) {
 			restore := SetPaybackV2ContractAddressForTesting(networkID, target)
 			t.Cleanup(restore)

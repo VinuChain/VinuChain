@@ -176,8 +176,8 @@ func TestSimpleCreateTrace(t *testing.T) {
 	}
 }
 
-// TestRevertTrace verifies that CaptureEnd with vm.ErrExecutionReverted sets a
-// non-nil Error on the ActionTrace and does not nil-panic.
+// TestRevertTrace checks that CaptureEnd does not mark the root trace as failed after
+// a revert: the REVERT opcode, not CaptureEnd, sets the trace's error.
 func TestRevertTrace(t *testing.T) {
 	tr, _ := makeTestLogger()
 
@@ -190,7 +190,6 @@ func TestRevertTrace(t *testing.T) {
 	tr.SetTo(&to)
 
 	tr.CaptureStart(nil, from, to, false, []byte{}, 21000, big.NewInt(0))
-	// ErrExecutionReverted is the sentinel for REVERT opcode.
 	tr.CaptureEnd(nil, 0, time.Millisecond, vm.ErrExecutionReverted)
 	tr.ProcessTx()
 
@@ -199,12 +198,10 @@ func TestRevertTrace(t *testing.T) {
 		t.Fatal("expected at least one ActionTrace after revert")
 	}
 
-	// CaptureEnd with ErrExecutionReverted does NOT set an error string on the
-	// root trace; the REVERT opcode itself (handled in CaptureState) does.
-	// After CaptureEnd the result should still be present (non-nil) from
-	// CaptureStart, and no panic must have occurred.
 	at := (*actions)[0]
-	_ = at // reachable means no panic occurred
+	if at.Error != "" || at.Result == nil {
+		t.Errorf("expected a result and no error, got result %v and error %q", at.Result, at.Error)
+	}
 }
 
 // TestCaptureEnd_NilResultGuard verifies that CaptureEnd does not panic when
@@ -240,9 +237,8 @@ func TestCaptureExit_EmptyStack(t *testing.T) {
 	tr.CaptureExit([]byte{}, 0, nil)
 }
 
-// TestSaveTrace_StoresValidJSON verifies that SaveTrace persists valid,
-// non-empty JSON to the store and that the stored data round-trips through
-// json.Unmarshal.
+// TestSaveTrace_StoresValidJSON checks that SaveTrace stores the traces as JSON and
+// then resets the logger.
 func TestSaveTrace_StoresValidJSON(t *testing.T) {
 	tr, store := makeTestLogger()
 
@@ -275,32 +271,9 @@ func TestSaveTrace_StoresValidJSON(t *testing.T) {
 	if len(actions) == 0 {
 		t.Error("stored data has zero traces")
 	}
-}
 
-// TestSaveTrace_MarshalErrorDoesNotStore verifies that when json.Marshal would
-// produce invalid data, the trace is not written to the store. We simulate this
-// by verifying the error-checking code path exists and that reset is always called.
-func TestSaveTrace_ResetAlwaysCalled(t *testing.T) {
-	tr, _ := makeTestLogger()
-
-	from := common.HexToAddress("0xaaaa")
-	to := common.HexToAddress("0xbbbb")
-	tx := common.HexToHash("0x2222")
-
-	tr.SetTx(tx)
-	tr.SetFrom(from)
-	tr.SetTo(&to)
-	tr.CaptureStart(nil, from, to, false, []byte{}, 21000, big.NewInt(0))
-	tr.CaptureEnd([]byte{}, 21000, time.Millisecond, nil)
-	tr.ProcessTx()
-	tr.SaveTrace()
-
-	// reset() must have been called even after successful save.
-	if tr.rootTrace != nil {
-		t.Error("SaveTrace should call reset after store")
-	}
-	if tr.from != nil {
-		t.Error("from should be nil after reset")
+	if tr.rootTrace != nil || tr.from != nil {
+		t.Error("SaveTrace must reset the logger")
 	}
 }
 

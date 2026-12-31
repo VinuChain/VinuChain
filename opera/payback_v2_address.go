@@ -160,7 +160,7 @@ func SetPaybackV2ContractAddressForTesting(networkID uint64, addr common.Address
 // EnforcePaybackV2StartupCheck fails fast if any of the hardcoded rule
 // constructors enable PaybackV2 while the V2 contract address for that
 // network is still the zero sentinel. Wired into the opera binary via
-// cmd/opera/launcher/payback_v2_startup_check.go's init().
+// cmd/opera/launcher/startup_checks.go's init().
 //
 // The check is per-network: enabling PaybackV2/PaybackV2Patch on testnet
 // rules with a real testnet address while mainnet rules leave both flags false

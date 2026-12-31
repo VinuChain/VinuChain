@@ -32,15 +32,6 @@ import (
 	"gopkg.in/urfave/cli.v1"
 )
 
-type memsizeStub struct{}
-
-func (memsizeStub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	_, _ = fmt.Fprintln(w, "memsize profiling unavailable (removed for Go 1.24 compatibility)")
-}
-func (memsizeStub) Add(name string, v interface{}) {}
-
-var Memsize memsizeStub
-
 var (
 	verbosityFlag = cli.IntFlag{
 		Name:  "verbosity",
@@ -186,7 +177,9 @@ func Setup(ctx *cli.Context) error {
 	verbosity := ctx.GlobalInt(verbosityFlag.Name)
 	glogger.Verbosity(log.Lvl(verbosity))
 	vmodule := ctx.GlobalString(vmoduleFlag.Name)
-	if err := glogger.Vmodule(vmodule); err != nil { log.Warn("vmodule parse failed", "err", err) }
+	if err := glogger.Vmodule(vmodule); err != nil {
+		log.Warn("vmodule parse failed", "err", err)
+	}
 
 	debug := ctx.GlobalBool(debugFlag.Name)
 	if ctx.GlobalIsSet(legacyDebugFlag.Name) {
@@ -206,7 +199,9 @@ func Setup(ctx *cli.Context) error {
 	if b := ctx.GlobalString(backtraceAtFlag.Name); b != "" {
 		backtrace = b
 	}
-	if err := glogger.BacktraceAt(backtrace); err != nil { log.Warn("backtrace parse failed", "err", err) }
+	if err := glogger.BacktraceAt(backtrace); err != nil {
+		log.Warn("backtrace parse failed", "err", err)
+	}
 
 	log.Root().SetHandler(glogger)
 
@@ -262,7 +257,6 @@ func StartPProf(address string, withMetrics bool) {
 	if withMetrics {
 		exp.Exp(metrics.DefaultRegistry)
 	}
-	http.Handle("/memsize/", http.StripPrefix("/memsize", &Memsize))
 	log.Info("Starting pprof server", "addr", fmt.Sprintf("http://%s/debug/pprof", address))
 	go func() {
 		if err := http.ListenAndServe(address, nil); err != nil {
