@@ -458,7 +458,13 @@ func TestTraceReplayOfSfcTransaction(t *testing.T) {
 	require.Equal(t, tx.Value(), call.Action.Value.ToInt())
 	require.Equal(t, tx.Data(), []byte(*call.Action.Input))
 	require.Equal(t, receipts[0].GasUsed, uint64(call.Result.GasUsed))
-	require.Equal(t, len(*traces)-1, int(call.Subtraces))
+	direct := 0
+	for _, trace := range *traces {
+		if len(trace.TraceAddress) == 1 {
+			direct++
+		}
+	}
+	require.Equal(t, direct, int(call.Subtraces))
 	inner := (*traces)[1]
 	require.Equal(t, sfc.ContractAddress, *inner.Action.From)
 	require.Equal(t, driverauth.ContractAddress, *inner.Action.To)
@@ -474,8 +480,10 @@ func TestTraceReplayOfFailedSfcTransaction(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, types.ReceiptStatusSuccessful, receipts[0].Status)
 
+	// the receipt also charges a tenth of the unused gas of the 1,000,000
+	needed := (10*receipts[0].GasUsed - 1000000) / 9
 	env := newReplayEnv(t)
-	tx := delegateTxWithGas(t, env.testEnv, receipts[0].GasUsed-2000)
+	tx := delegateTxWithGas(t, env.testEnv, needed-2000)
 	block, processed := env.processBlock(t, time.Second, tx)
 	receipts, err = env.EthAPI.GetReceiptsByNumber(context.Background(), rpc.BlockNumber(block.NumberU64()))
 	require.NoError(t, err)
