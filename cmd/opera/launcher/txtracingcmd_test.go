@@ -284,7 +284,7 @@ func TestDeleteTxTracesNeedsRange(t *testing.T) {
 }
 
 func TestExportTxTracesArgs(t *testing.T) {
-	for _, args := range [][]string{{}, {"file", "1", "2", "3"}, {"file", "x"}, {"file", "1", "x"}, {"file", "200", "100"}, {"file", "18446744073709551616"}} {
+	for _, args := range [][]string{{}, {""}, {"", "1"}, {"", "1", "2"}, {"file", "1", "2", "3"}, {"file", "x"}, {"file", "1", "x"}, {"file", "200", "100"}, {"file", "18446744073709551616"}} {
 		_, _, _, err := parseExportArgs(args)
 		require.Error(t, err, args)
 	}
@@ -292,7 +292,7 @@ func TestExportTxTracesArgs(t *testing.T) {
 		args     []string
 		from, to idx.Block
 	}{
-		{[]string{"file"}, 1, math.MaxUint64},
+		{[]string{"file"}, 0, math.MaxUint64},
 		{[]string{"file", "5"}, 5, math.MaxUint64},
 		{[]string{"file", "4294967296"}, 1 << 32, math.MaxUint64},
 		{[]string{"file", "5", "7"}, 5, 7},
@@ -304,12 +304,43 @@ func TestExportTxTracesArgs(t *testing.T) {
 	}
 }
 
+func TestTraceGenesisRange(t *testing.T) {
+	store, _, hashes := newTracesStore(t)
+	defer store.Close()
+	state, epoch := store.GetBlockEpochState()
+	state.LastBlock.Idx = 0
+	store.SetBlockEpochState(state, epoch)
+	dir := t.TempDir()
+	// A trace store populated by import can contain traces even at height 0.
+	all := filepath.Join(dir, "all")
+	_, from, to, err := parseExportArgs([]string{all})
+	require.NoError(t, err)
+	require.NoError(t, exportTraceToFile(all, store, from, to))
+	require.ElementsMatch(t, hashes, exportedTraces(t, all))
+	for _, bounds := range [][]string{{"1"}, {"1", "1"}} {
+		fn := filepath.Join(dir, "past-tip")
+		_, from, to, err := parseExportArgs(append([]string{fn}, bounds...))
+		require.NoError(t, err)
+		require.ErrorContains(t, exportTraceToFile(fn, store, from, to), "after the latest block 0")
+		require.NoFileExists(t, fn)
+	}
+	require.ErrorContains(t, deleteTraces(store, 1, 1), "after the latest block 0")
+	require.Equal(t, 3, savedTraces(t, store))
+}
+
 func TestTraceRangeAboveUint32(t *testing.T) {
 	store, _, hashes := newTracesStore(t)
+	defer store.Close()
 	tip := idx.Block(math.MaxUint64)
 	state, epoch := store.GetBlockEpochState()
 	state.LastBlock.Idx = tip
 	store.SetBlockEpochState(state, epoch)
+	// A missing final block must also stop the scan before the counter wraps.
+	missing := filepath.Join(t.TempDir(), "missing")
+	require.NoError(t, exportTraceToFile(missing, store, tip, tip))
+	require.Empty(t, exportedTraces(t, missing))
+	require.NoError(t, deleteTraces(store, tip, tip))
+	require.Equal(t, 3, savedTraces(t, store))
 	store.SetBlock(tip, &inter.Block{Txs: []common.Hash{hashes[1]}})
 	_, from, to, err := parseExportArgs([]string{"all"})
 	require.NoError(t, err)
@@ -507,6 +538,84 @@ func TestExportTraceToPipe(t *testing.T) {
 	// from block 1 to the latest one takes the "export everything" path,
 	// which doesn't read in block order.
 	require.ElementsMatch(t, hashes, got)
+}
+
+func TestTraceStreamRejectsRegularFile(t *testing.T) {
+	// Simulate replacement after the caller selected the stream path, before
+	// the command opened it. Opening for write must leave the new file intact.
+	fn := filepath.Join(t.TempDir(), "output")
+	original := []byte("existing data")
+	require.NoError(t, os.WriteFile(fn, original, 0600))
+	wrote := false
+	err := writeTraceStream(fn, func(w io.Writer) error {
+		wrote = true
+		_, err := w.Write([]byte("traces"))
+		return err
+	})
+	require.ErrorContains(t, err, "pipe or device")
+	require.False(t, wrote)
+	content, err := os.ReadFile(fn)
+	require.NoError(t, err)
+	require.Equal(t, original, content)
+}
+
+func TestTraceEmptyValueRoundTrip(t *testing.T) {
+	store, _, hashes := newTracesStore(t)
+	defer store.Close()
+	dir := t.TempDir()
+	empty := TracePayload{Key: hashes[1], Traces: []byte{}}
+	input := writeTraceFile(t, dir, "input", false, empty)
+	require.NoError(t, importTraceFile(input, store, maxImportStreamSize))
+	assertEmpty := func() {
+		t.Helper()
+		value, err := store.TxTraceStore().GetTx(empty.Key)
+		require.NoError(t, err)
+		require.NotNil(t, value)
+		require.Empty(t, value)
+	}
+	assertEmpty()
+	backup := filepath.Join(dir, "backup")
+	require.NoError(t, exportTraceToFile(backup, store, 2, 2))
+	want, err := os.ReadFile(input)
+	require.NoError(t, err)
+	got, err := os.ReadFile(backup)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	require.NoError(t, deleteTraces(store, 2, 2))
+	require.Equal(t, 2, savedTraces(t, store))
+	require.NoError(t, importTraceFile(backup, store, maxImportStreamSize))
+	require.Equal(t, 3, savedTraces(t, store))
+	assertEmpty()
+}
+
+func TestTraceEmptyValueOnDisk(t *testing.T) {
+	dir, dbsCfg, hashes := tracesFolder(t)
+	cfg := &config{DBs: dbsCfg, OperaStore: gossip.LiteStoreConfig()}
+	open := func(fn func(*gossip.Store) error) {
+		t.Helper()
+		producers, _ := integration.SupportedDBs(filepath.Join(dir, "chaindata"), dbsCfg.RuntimeCache)
+		require.NoError(t, withTracesFrom(producers, cfg, fn))
+	}
+	files := t.TempDir()
+	input := writeTraceFile(t, files, "input", false, TracePayload{Key: hashes[1], Traces: []byte{}})
+	backup := filepath.Join(files, "backup")
+	restored := filepath.Join(files, "restored")
+	open(func(s *gossip.Store) error { return importTraceFile(input, s, maxImportStreamSize) })
+	open(func(s *gossip.Store) error { return exportTraceToFile(backup, s, 2, 2) })
+	want, err := os.ReadFile(input)
+	require.NoError(t, err)
+	got, err := os.ReadFile(backup)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	open(func(s *gossip.Store) error { return deleteTraces(s, 2, 2) })
+	open(func(s *gossip.Store) error {
+		require.Equal(t, 2, savedTraces(t, s))
+		return importTraceFile(backup, s, maxImportStreamSize)
+	})
+	open(func(s *gossip.Store) error { return exportTraceToFile(restored, s, 2, 2) })
+	got, err = os.ReadFile(restored)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
 }
 
 // fullWriter only has space for the first writes.
@@ -1102,4 +1211,11 @@ func TestTracesCommandsReturnCloseErrors(t *testing.T) {
 	}))
 	errRun := errors.New("run failed")
 	require.ErrorIs(t, withTracesFrom(producers(), cfg, func(*gossip.Store) error { return errRun }), errRun)
+	both := producers()
+	for typ, producer := range both {
+		both[typ] = closeFails{producer}
+	}
+	err := withTracesFrom(both, cfg, func(*gossip.Store) error { return errRun })
+	require.ErrorIs(t, err, errRun)
+	require.ErrorIs(t, err, errClose)
 }

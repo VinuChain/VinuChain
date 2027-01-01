@@ -213,9 +213,21 @@ func importEventsFile(srv *gossip.Service, fn string) error {
 		return err
 	}
 	srv.WaitBlockEnd()
+	if err := eventImportInterrupt(interrupt, events); err != nil {
+		return err
+	}
 	log.Info("Events submitted for processing", "file", fn, "lastSubmitted", last.String(), "submitted", events, "submittedTxs", txs, "elapsed", common.PrettyDuration(time.Since(start)))
 
 	return nil
+}
+
+func eventImportInterrupt(interrupt <-chan os.Signal, submitted int) error {
+	select {
+	case <-interrupt:
+		return fmt.Errorf("interrupted after submitting %d event(s)", submitted)
+	default:
+		return nil
+	}
 }
 
 // importEventRecords groups RLP records by epoch and size. The counts include
@@ -247,10 +259,8 @@ func importEventRecords(buffered *bufio.Reader, recordLimit uint64, interrupt <-
 	}
 
 	for {
-		select {
-		case <-interrupt:
-			return events, txs, last, fmt.Errorf("interrupted after submitting %d event(s)", events)
-		default:
+		if err := eventImportInterrupt(interrupt, events); err != nil {
+			return events, txs, last, err
 		}
 		e := new(inter.EventPayload)
 		ok, decErr := nextRLPRecord(buffered, stream, recordLimit, e)
@@ -261,7 +271,8 @@ func importEventRecords(buffered *bufio.Reader, recordLimit uint64, interrupt <-
 			if ferr := flush(); ferr != nil {
 				return events, txs, last, fmt.Errorf("after submitting %d event(s): %w", events, ferr)
 			}
-			return events, txs, last, nil
+			// An interrupt during the last callback has no next iteration.
+			return events, txs, last, eventImportInterrupt(interrupt, events)
 		}
 		if e.Epoch() != epoch || batchSize >= maxBatchSize {
 			if ferr := flush(); ferr != nil {

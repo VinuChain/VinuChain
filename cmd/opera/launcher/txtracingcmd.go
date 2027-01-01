@@ -132,11 +132,15 @@ func deleteTxTraces(ctx *cli.Context) error {
 	return withTraces(ctx, func(gdb *gossip.Store) error { return deleteTraces(gdb, from, to) })
 }
 
-// An omitted end imposes no upper bound. limitRange resolves it to the tip.
+// An unbounded export includes genesis even on a height-zero store. An
+// omitted end imposes no upper bound. limitRange resolves it to the tip.
 func parseExportArgs(args []string) (fn string, from, to idx.Block, err error) {
+	if len(args) == 0 || args[0] == "" {
+		return "", 0, 0, errors.New("a destination filename is required")
+	}
 	switch len(args) {
 	case 1:
-		return args[0], 1, math.MaxUint64, nil
+		return args[0], 0, math.MaxUint64, nil
 	case 2:
 		from, err = parseBlockNumber(args[1])
 		if err != nil {
@@ -169,7 +173,7 @@ func limitRange(gdb *gossip.Store, from, to idx.Block) (idx.Block, error) {
 	if err != nil {
 		return 0, err
 	}
-	if from > max(latest, 1) {
+	if from > latest {
 		return 0, fmt.Errorf("the first block %d is after the latest block %d", from, latest)
 	}
 	return min(to, latest), nil
@@ -188,15 +192,8 @@ func exportTraceToFile(fn string, gdb *gossip.Store, from, to idx.Block) (err er
 	}
 	log.Info("Exporting transaction traces to file", "file", fn)
 
-	if info, err := os.Stat(fn); err == nil && !info.Mode().IsRegular() && !info.IsDir() { // a pipe or a device
-		fh, err := os.OpenFile(fn, os.O_WRONLY, 0)
-		if err != nil {
-			return err
-		}
-		if err := errors.Join(write(fh), fh.Close()); err != nil {
-			return fmt.Errorf("%s is not complete: %w", fn, err)
-		}
-		return nil
+	if info, err := os.Stat(fn); err == nil && isTraceStream(info) {
+		return writeTraceStream(fn, write)
 	}
 	if err := checkNoFile(fn); err != nil {
 		return err
@@ -206,6 +203,30 @@ func exportTraceToFile(fn string, gdb *gossip.Store, from, to idx.Block) (err er
 		return err
 	}
 	return writeTraceFileAndPublish(fn, fh, write)
+}
+
+func isTraceStream(info os.FileInfo) bool {
+	return info.Mode()&(os.ModeNamedPipe|os.ModeDevice) != 0
+}
+
+func writeTraceStream(fn string, write func(io.Writer) error) error {
+	fh, err := os.OpenFile(fn, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	// The name could have changed after Stat. Check the open handle before
+	// writing any bytes, including the gzip header.
+	info, err := fh.Stat()
+	if err != nil {
+		return errors.Join(err, fh.Close())
+	}
+	if !isTraceStream(info) {
+		return errors.Join(fmt.Errorf("%s is no longer a pipe or device", fn), fh.Close())
+	}
+	if err := errors.Join(write(fh), fh.Close()); err != nil {
+		return fmt.Errorf("%s is not complete: %w", fn, err)
+	}
+	return nil
 }
 
 type traceExportFile interface {
@@ -412,7 +433,7 @@ func exportTraceTo(w io.Writer, gdb *gossip.Store, from, to idx.Block) error {
 			if traceErr != nil {
 				return fmt.Errorf("block %d: failed to read trace for tx %s: %w", i, tx.Hash(), traceErr)
 			}
-			if len(traces) > 0 {
+			if traces != nil {
 				counter++
 				if err := rlp.Encode(w, TracePayload{tx.Hash(), traces}); err != nil {
 					return fmt.Errorf("block %d: failed to write trace for tx %s: %w", i, tx.Hash(), err)

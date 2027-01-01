@@ -6,12 +6,14 @@ import (
 	"compress/gzip"
 	"errors"
 	"io"
+	"math/big"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/Fantom-foundation/lachesis-base/hash"
 	"github.com/Fantom-foundation/lachesis-base/inter/idx"
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/stretchr/testify/require"
@@ -199,12 +201,34 @@ func TestImportEventsReportsSubmissions(t *testing.T) {
 	require.NoError(t, rlp.Encode(&data, event))
 	require.NoError(t, rlp.Encode(&data, event))
 	require.NoError(t, os.WriteFile(file, data.Bytes(), 0600))
-	cli := exec(t, "--fakenet", "0/1", "--port", "0", "--maxpeers", "0", "--nodiscover", "--nat", "none", "import", "events", file)
+	cli := exec(t, "--datadir", t.TempDir(), "--fakenet", "0/1", "--port", "0", "--maxpeers", "0", "--nodiscover", "--nat", "none", "import", "events", file)
 	cli.WaitExit()
 	out := cli.StderrText()
 	require.Zero(t, cli.ExitStatus(), out)
 	require.Contains(t, out, "submitted=2")
 	require.NotContains(t, out, "imported=2")
+}
+
+func TestImportEventsInterruptedDuringFinalBatch(t *testing.T) {
+	e := new(inter.MutableEventPayload)
+	e.SetVersion(1)
+	e.SetEpoch(1)
+	e.SetTxs(types.Transactions{
+		types.NewTransaction(1, common.Address{}, new(big.Int), 0, new(big.Int), nil),
+		types.NewTransaction(2, common.Address{}, new(big.Int), 0, new(big.Int), nil),
+	})
+	e.SetPayloadHash(inter.CalcPayloadHash(e))
+	event := e.Build()
+	stop := make(chan os.Signal, 1)
+	events, txs, last, err := importEventRecords(encodeEventRecords(t, event), maxImportStreamSize, stop, 8*1024*1024, func(batch inter.EventPayloads) (hash.Event, error) {
+		require.Len(t, batch, 1)
+		stop <- os.Interrupt
+		return batch[0].ID(), nil
+	})
+	require.ErrorContains(t, err, "interrupted after submitting 1 event(s)")
+	require.Equal(t, 1, events)
+	require.Equal(t, 2, txs)
+	require.Equal(t, event.ID(), last)
 }
 
 func TestImportEventsHelp(t *testing.T) {
