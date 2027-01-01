@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"sync"
 	"testing"
 
 	"github.com/Fantom-foundation/lachesis-base/kvdb"
@@ -167,11 +168,13 @@ func TestTransformDBs(t *testing.T) {
 	}
 }
 
-// atStep calls stop before or after one of the moves and removals, or for all of
+type transformStep func(do func() error) error
+
+// failAtStep calls stop before or after one of the moves and removals, or for all of
 // them from there on. The operation returns the error of stop.
-func atStep(t testing.TB, n int, after, onward bool, stop func() error) (count *int) {
+func failAtStep(n int, after, onward bool, stop func() error) (step transformStep, count *int) {
 	count = new(int)
-	step := func(do func() error) error {
+	step = func(do func() error) error {
 		*count++
 		if *count != n && (!onward || *count < n) {
 			return do()
@@ -183,6 +186,11 @@ func atStep(t testing.TB, n int, after, onward bool, stop func() error) (count *
 		}
 		return stop()
 	}
+	return step, count
+}
+
+func atStep(t testing.TB, n int, after, onward bool, stop func() error) *int {
+	step, count := failAtStep(n, after, onward, stop)
 	renameDB = func(from, to string) error { return step(func() error { return os.Rename(from, to) }) }
 	removeAll = func(name string) error { return step(func() error { return os.RemoveAll(name) }) }
 	t.Cleanup(resetSteps)
@@ -210,20 +218,48 @@ func (t *transformTest) requireFinishes() (refused bool) {
 	return refused
 }
 
+// Run each interruption against its own data directory. The parent installs
+// the hooks once and restores them after all its parallel subtests have exited.
+// Recovery and all operations outside the registered directory use the real OS.
+func parallelTransforms(t *testing.T) func(*transformTest, transformStep) error {
+	var active sync.Map // absolute chaindata path -> transformStep
+	apply := func(name string, do func() error) error {
+		for dir := filepath.Dir(name); ; dir = filepath.Dir(dir) {
+			if step, ok := active.Load(dir); ok {
+				return step.(transformStep)(do)
+			}
+			if filepath.Dir(dir) == dir {
+				return do()
+			}
+		}
+	}
+	renameDB = func(from, to string) error { return apply(from, func() error { return os.Rename(from, to) }) }
+	removeAll = func(name string) error { return apply(name, func() error { return os.RemoveAll(name) }) }
+	t.Cleanup(resetSteps)
+	return func(test *transformTest, step transformStep) error {
+		dir, err := filepath.Abs(test.chaindata)
+		require.NoError(test, err)
+		active.Store(dir, step)
+		defer active.Delete(dir)
+		return transformDBs(test.cfg)
+	}
+}
+
 // A move or a removal fails, or is reported as failed although it was done.
 func TestTransformDBsFailedStep(t *testing.T) {
 	failure := errors.New("connection lost")
+	transform := parallelTransforms(t)
 	for layout := range transformLayouts {
 		newAttempt := prepareTransform(t, layout)
 		for _, after := range []bool{false, true} {
 			for _, onward := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/after=%v/onward=%v", layout, after, onward), func(t *testing.T) {
+					t.Parallel()
 					refused := 0
 					for n := 1; ; n++ {
 						test := newAttempt(t)
-						count := atStep(t, n, after, onward, func() error { return failure })
-						err := transformDBs(test.cfg)
-						resetSteps()
+						step, count := failAtStep(n, after, onward, func() error { return failure })
+						err := transform(test, step)
 						if *count < n {
 							require.NoError(t, err)
 							require.Greater(t, n, 4)
