@@ -22,6 +22,7 @@ var (
 	renameDB  = os.Rename
 	removeAll = os.RemoveAll
 	syncTree  = syncTransformTree
+	syncDir   = syncTransformDir
 )
 
 const transformProbe = "transform-probe"
@@ -87,7 +88,13 @@ func removeTransformDir(chaindataDir string) error {
 	} else if err != nil {
 		return err
 	}
-	return removeAll(integration.TransformDir(chaindataDir))
+	dir := integration.TransformDir(chaindataDir)
+	// A previous run may have unlinked the plan but failed to persist that
+	// change. Do not remove its backups until the absence is durable.
+	if err := syncDir(dir); err != nil {
+		return err
+	}
+	return removeAll(dir)
 }
 
 // checkMovable returns an error if one of these databases or folders can't be
@@ -210,7 +217,17 @@ func moveDB(from, to string) error {
 	if err != nil {
 		log.Warn("A move was reported as failed, but it was done", "old", from, "new", to, "err", err)
 	}
-	return errors.Join(syncDir(filepath.Dir(to)), syncDir(filepath.Dir(from)))
+	return syncMove(from, to)
+}
+
+// A rename can be visible even when its directory sync failed or never ran.
+// Persist the new name first, then the removal of the old one.
+func syncMove(from, to string) error {
+	src, dst := filepath.Dir(from), filepath.Dir(to)
+	if err := syncDir(dst); err != nil || src == dst {
+		return err
+	}
+	return syncDir(src)
 }
 
 // finishTransform replaces the databases of the plan. It does only the moves that
@@ -234,6 +251,7 @@ func finishTransform(chaindataDir string) error {
 	if err := removeTransformDir(chaindataDir); err != nil {
 		log.Warn("Failed to remove old DBs. They are no longer needed", "path", integration.TransformDir(chaindataDir), "err", err)
 	}
+	log.Info("DB transformation is complete")
 	return nil
 }
 
@@ -249,39 +267,49 @@ func replaceDBs(chaindataDir, planFile string) error {
 	if len(plan.Tables) == 0 {
 		return errors.New("transform plan has no table list")
 	}
-	// moveOnce moves the database unless an earlier run did
-	moveOnce := func(from, to string) error {
-		if left, err := exists(from); err != nil {
+	// On a retry even the rename that published the plan may still need
+	// its directory sync. The plan must survive before any database moves.
+	if err := syncDir(filepath.Dir(planFile)); err != nil {
+		return err
+	}
+	moveOnce := func(from, to string, reused bool) error {
+		left, err := exists(from)
+		if err != nil {
 			return err
-		} else if left {
-			log.Info("Moving DB", "old", from, "new", to)
-			return moveDB(from, to)
 		}
-		if moved, err := exists(to); err != nil {
+		moved, err := exists(to)
+		if err != nil {
 			return err
-		} else if !moved {
+		}
+		switch {
+		case moved && left && !reused:
+			return fmt.Errorf("both %s and %s exist", from, to)
+		case moved:
+			return syncMove(from, to)
+		case !left:
 			return fmt.Errorf("neither %s nor %s exists", from, to)
 		}
-		return nil
+		log.Info("Moving DB", "old", from, "new", to)
+		return moveDB(from, to)
+	}
+	// An original may have been replaced at the same path. The copy move
+	// must then have completed too, and its tables are checked below.
+	reused := make(map[multidb.DBLocator]bool, len(plan.Copies))
+	for _, db := range plan.Copies {
+		reused[db] = true
 	}
 	for _, db := range plan.Originals {
-		to := dbPath(originalsDir(chaindataDir), db)
-		if moved, err := exists(to); err != nil {
-			return err
-		} else if moved {
-			continue // chaindata can have the new database with the same name
-		}
-		if err := moveOnce(dbPath(chaindataDir, db), to); err != nil {
+		if err := moveOnce(dbPath(chaindataDir, db), dbPath(originalsDir(chaindataDir), db), reused[db]); err != nil {
 			return err
 		}
 	}
 	for _, db := range plan.Copies {
-		if err := moveOnce(dbPath(copiesDir(chaindataDir), db), dbPath(chaindataDir, db)); err != nil {
+		if err := moveOnce(dbPath(copiesDir(chaindataDir), db), dbPath(chaindataDir, db), false); err != nil {
 			return err
 		}
 	}
 	for _, db := range plan.Renames {
-		if err := moveOnce(dbPath(chaindataDir, db.Old), dbPath(chaindataDir, db.New)); err != nil {
+		if err := moveOnce(dbPath(chaindataDir, db.Old), dbPath(chaindataDir, db.New), false); err != nil {
 			return err
 		}
 	}
@@ -351,8 +379,8 @@ func syncTransformTree(dir string) error {
 	})
 }
 
-// syncDir writes the names in the folder to the disk. Windows can't do that.
-func syncDir(dir string) error {
+// syncTransformDir writes the names in the folder to the disk. Windows can't do that.
+func syncTransformDir(dir string) error {
 	if runtime.GOOS == "windows" {
 		return nil
 	}
