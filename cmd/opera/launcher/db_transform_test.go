@@ -78,6 +78,22 @@ func newTransformTest(t *testing.T, layout string, prepare func(dataDir string))
 	return test
 }
 
+// prepareTransform builds one closed, populated node per group of interruptions.
+// Copy each database into a fresh directory so an interrupted move or a write
+// during recovery cannot affect the next attempt.
+func prepareTransform(t *testing.T, layout string) func(*testing.T) *transformTest {
+	seed := newTransformTest(t, layout, nil)
+	return func(t *testing.T) *transformTest {
+		t.Helper()
+		cfg := transformConfig(t.TempDir(), layout)
+		test := &transformTest{T: t, cfg: cfg, chaindata: filepath.Join(cfg.Node.DataDir, "chaindata")}
+		require.NoError(t, os.CopyFS(test.chaindata, os.DirFS(seed.chaindata)))
+		require.NoError(t, test.nodeAccepts(integration.Pbl1RoutingConfig()))
+		test.original = test.folders()
+		return test
+	}
+}
+
 func (t *transformTest) nodeAccepts(routing integration.RoutingConfig) error {
 	return integration.CheckStateInitialized(t.chaindata, integration.DBsConfig{Routing: routing, RuntimeCache: checkCache})
 }
@@ -198,12 +214,13 @@ func (t *transformTest) requireFinishes() (refused bool) {
 func TestTransformDBsFailedStep(t *testing.T) {
 	failure := errors.New("connection lost")
 	for layout := range transformLayouts {
+		newAttempt := prepareTransform(t, layout)
 		for _, after := range []bool{false, true} {
 			for _, onward := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/after=%v/onward=%v", layout, after, onward), func(t *testing.T) {
 					refused := 0
 					for n := 1; ; n++ {
-						test := newTransformTest(t, layout, nil)
+						test := newAttempt(t)
 						count := atStep(t, n, after, onward, func() error { return failure })
 						err := transformDBs(test.cfg)
 						resetSteps()
@@ -228,10 +245,11 @@ func TestTransformDBsFailedStep(t *testing.T) {
 // A successful return from Rename is not enough to retire the originals.
 func TestTransformDBsMissingMove(t *testing.T) {
 	for layout := range transformLayouts {
+		newAttempt := prepareTransform(t, layout)
 		t.Run(layout, func(t *testing.T) {
 			t.Cleanup(resetSteps)
 			for n := 1; ; n++ {
-				test := newTransformTest(t, layout, nil)
+				test := newAttempt(t)
 				moves := 0
 				renameDB = func(from, to string) error {
 					moves++
@@ -378,11 +396,14 @@ func TestTransformDBsKilled(t *testing.T) {
 		return
 	}
 	for layout := range transformLayouts {
+		newAttempt := prepareTransform(t, layout)
 		for _, after := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/after=%v", layout, after), func(t *testing.T) {
+				// Only the child process changes the filesystem hooks.
+				t.Parallel()
 				refused := 0
 				for n := 1; ; n++ {
-					test := newTransformTest(t, layout, nil)
+					test := newAttempt(t)
 					cmd := osexec.Command(os.Args[0], "-test.run=^TestTransformDBsKilled$")
 					cmd.Env = append(os.Environ(), "TRANSFORM_TEST_DIR="+test.cfg.Node.DataDir, "TRANSFORM_TEST_LAYOUT="+layout,
 						"TRANSFORM_TEST_STEP="+strconv.Itoa(n), "TRANSFORM_TEST_AFTER="+strconv.FormatBool(after))
