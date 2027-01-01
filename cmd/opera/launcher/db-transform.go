@@ -110,6 +110,11 @@ func transformDBs(cfg *config) (err error) {
 		}
 	}
 
+	// Capture the intended table lists before grouping consumes byReq.
+	plan := transformPlan{Tables: make(map[string]multidb.Route, len(byReq))}
+	for req, entry := range byReq {
+		plan.Tables[req] = entry.New
+	}
 	// separate entries into inter-linked components
 	byComponents := make([]map[string]dbMigrationEntry, 0)
 	for componentI := 0; len(byReq) > 0; componentI++ {
@@ -139,10 +144,6 @@ func transformDBs(cfg *config) (err error) {
 	}
 
 	// find all problems that don't need the copies
-	plan := transformPlan{Tables: make(map[string]multidb.Route, len(byReq))}
-	for req, entry := range byReq {
-		plan.Tables[req] = entry.New
-	}
 	byComponents = slices.DeleteFunc(byComponents, func(component map[string]dbMigrationEntry) bool {
 		rename, ok := onlyRename(dbTypes, component)
 		if ok {
