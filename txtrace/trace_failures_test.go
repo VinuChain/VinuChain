@@ -175,6 +175,16 @@ func TestTraceOfCallBelowDelegateCall(t *testing.T) {
 	require.Equal(t, traceCaller, *traces[2].Action.From)
 }
 
+// CALLCODE moves its value to the caller itself, which still has to have it.
+func TestTraceOfCallCodeWithoutBalance(t *testing.T) {
+	zero := []byte{0}
+	code := concat(push(zero, zero, zero, zero, oneValue, traceCallee.Bytes(), allGas), []byte{byte(vm.CALLCODE), byte(vm.POP)}, stop)
+	traces := traceCall(t, code, stop)
+	require.Len(t, traces, 2)
+	requireFailed(t, traces[1], "insufficient balance for transfer")
+	require.Equal(t, big.NewInt(1), traces[1].Action.Value.ToInt())
+}
+
 // A SELFDESTRUCT in delegated code destroys the contract that delegated.
 func TestTraceOfDelegatedSelfDestruct(t *testing.T) {
 	library := concat(push([]byte{0}), []byte{byte(vm.SELFDESTRUCT)})
@@ -220,30 +230,34 @@ func TestTraceOfFailedCreateKinds(t *testing.T) {
 		}
 		return concat(push(args...), []byte{byte(op), byte(vm.POP)}, stop)
 	}
-	// all but a 64th of what is left after the pushes and the create's 32000
-	for op, gas := range map[vm.OpCode]uint64{vm.CREATE: 165367, vm.CREATE2: 165364} {
-		traces := traceCall(t, create(op, oneValue, zero), stop)
-		require.Len(t, traces, 2, "%s", op)
-		requireFailed(t, traces[1], "insufficient balance for transfer")
-		require.Equal(t, big.NewInt(1), traces[1].Action.Value.ToInt(), "%s", op)
-		require.Equal(t, gas, uint64(traces[1].Action.Gas), "%s", op)
-	}
-
-	// an account is at the address that CREATE takes next
-	traces := traceCall(t, create(vm.CREATE, zero, zero), stop, func(db *state.StateDB) {
-		db.SetNonce(crypto.CreateAddress(traceCaller, 0), 1)
+	t.Run("without the value", func(t *testing.T) {
+		// all but a 64th of what is left after the pushes and the create's 32000
+		for op, gas := range map[vm.OpCode]uint64{vm.CREATE: 165367, vm.CREATE2: 165364} {
+			traces := traceCall(t, create(op, oneValue, zero), stop)
+			require.Len(t, traces, 2, "%s", op)
+			requireFailed(t, traces[1], "insufficient balance for transfer")
+			require.Equal(t, big.NewInt(1), traces[1].Action.Value.ToInt(), "%s", op)
+			require.Equal(t, gas, uint64(traces[1].Action.Gas), "%s", op)
+		}
 	})
-	require.Len(t, traces, 2)
-	requireFailed(t, traces[1], "contract address collision")
-
-	// the constructor returns more code than the gas pays for: PUSH2 20000,
-	// PUSH1 0, RETURN
-	constructor := []byte{byte(vm.PUSH2), 0x4e, 0x20, byte(vm.PUSH1), 0, byte(vm.RETURN)}
-	code := concat(push(constructor), []byte{byte(vm.PUSH1), 0, byte(vm.MSTORE)},
-		push([]byte{byte(len(constructor))}, []byte{byte(32 - len(constructor))}, zero), []byte{byte(vm.CREATE), byte(vm.POP)}, stop)
-	traces = traceCall(t, code, stop)
-	require.Len(t, traces, 2)
-	requireFailed(t, traces[1], vm.ErrCodeStoreOutOfGas.Error())
+	t.Run("address in use", func(t *testing.T) {
+		// an account is at the address that CREATE takes next
+		traces := traceCall(t, create(vm.CREATE, zero, zero), stop, func(db *state.StateDB) {
+			db.SetNonce(crypto.CreateAddress(traceCaller, 0), 1)
+		})
+		require.Len(t, traces, 2)
+		requireFailed(t, traces[1], "contract address collision")
+	})
+	t.Run("no gas to store the code", func(t *testing.T) {
+		// the constructor returns more code than the gas pays for: PUSH2 20000,
+		// PUSH1 0, RETURN
+		constructor := []byte{byte(vm.PUSH2), 0x4e, 0x20, byte(vm.PUSH1), 0, byte(vm.RETURN)}
+		code := concat(push(constructor), []byte{byte(vm.PUSH1), 0, byte(vm.MSTORE)},
+			push([]byte{byte(len(constructor))}, []byte{byte(32 - len(constructor))}, zero), []byte{byte(vm.CREATE), byte(vm.POP)}, stop)
+		traces := traceCall(t, code, stop)
+		require.Len(t, traces, 2)
+		requireFailed(t, traces[1], vm.ErrCodeStoreOutOfGas.Error())
+	})
 }
 
 // A SELFDESTRUCT below a transaction that then fails shows the balance it moved,
