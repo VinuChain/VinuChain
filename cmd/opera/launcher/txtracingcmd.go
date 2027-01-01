@@ -429,11 +429,11 @@ func exportTraceTo(w io.Writer, gdb *gossip.Store, from, to idx.Block) error {
 			missing++
 		}
 		for _, tx := range txs {
-			traces, traceErr := gdb.TxTraceStore().GetTx(tx.Hash())
+			traces, present, traceErr := gdb.TxTraceStore().LookupTx(tx.Hash())
 			if traceErr != nil {
 				return fmt.Errorf("block %d: failed to read trace for tx %s: %w", i, tx.Hash(), traceErr)
 			}
-			if traces != nil {
+			if present {
 				counter++
 				if err := rlp.Encode(w, TracePayload{tx.Hash(), traces}); err != nil {
 					return fmt.Errorf("block %d: failed to write trace for tx %s: %w", i, tx.Hash(), err)
@@ -497,11 +497,11 @@ func deleteTraces(gdb *gossip.Store, from, to idx.Block) error {
 			missing++
 		}
 		for _, tx := range txs {
-			existing, err := gdb.TxTraceStore().GetTx(tx.Hash())
+			_, present, err := gdb.TxTraceStore().LookupTx(tx.Hash())
 			if err != nil {
 				return stopped(i, tx.Hash(), fmt.Errorf("failed to read trace: %w", err))
 			}
-			if existing != nil {
+			if present {
 				if err := gdb.TxTraceStore().RemoveTxTrace(tx.Hash()); err != nil {
 					return stopped(i, tx.Hash(), fmt.Errorf("failed to delete trace: %w", err))
 				}

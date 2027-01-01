@@ -54,9 +54,9 @@ func TestBlockNumberOverflowIsDetected(t *testing.T) {
 // succeed before deleteErr starts firing.
 type tracesDB struct {
 	kvdb.Store
-	getErr, deleteErr, iterErr error
-	onGet                      func()
-	deletesLeft                int
+	getErr, hasErr, deleteErr, iterErr error
+	onGet                              func()
+	deletesLeft                        int
 }
 
 func (db *tracesDB) Get(key []byte) ([]byte, error) {
@@ -67,6 +67,13 @@ func (db *tracesDB) Get(key []byte) ([]byte, error) {
 		return nil, db.getErr
 	}
 	return db.Store.Get(key)
+}
+
+func (db *tracesDB) Has(key []byte) (bool, error) {
+	if db.hasErr != nil {
+		return false, db.hasErr
+	}
+	return db.Store.Has(key)
 }
 
 func (db *tracesDB) Delete(key []byte) error {
@@ -588,6 +595,23 @@ func TestTraceEmptyValueRoundTrip(t *testing.T) {
 	assertEmpty()
 }
 
+func TestTracePresenceCheckErrors(t *testing.T) {
+	store, db, hashes := newTracesStore(t)
+	defer store.Close()
+	require.NoError(t, store.TxTraceStore().RemoveTxTrace(hashes[1]))
+	db.hasErr = errors.New("presence check failed")
+	dir := t.TempDir()
+	err := exportTraceToFile(filepath.Join(dir, "output"), store, 1, 2)
+	require.ErrorIs(t, err, db.hasErr)
+	require.ErrorContains(t, err, "block 2")
+	require.Empty(t, fileNames(t, dir))
+	err = deleteTraces(store, 1, 2)
+	require.ErrorIs(t, err, db.hasErr)
+	require.ErrorContains(t, err, "stopped at block 2")
+	require.ErrorContains(t, err, "after 1 traces were deleted")
+	require.Equal(t, 1, savedTraces(t, store))
+}
+
 func TestTraceEmptyValueOnDisk(t *testing.T) {
 	dir, dbsCfg, hashes := tracesFolder(t)
 	cfg := &config{DBs: dbsCfg, OperaStore: gossip.LiteStoreConfig()}
@@ -608,10 +632,12 @@ func TestTraceEmptyValueOnDisk(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, want, got)
 	open(func(s *gossip.Store) error { return deleteTraces(s, 2, 2) })
+	var remaining int
 	open(func(s *gossip.Store) error {
-		require.Equal(t, 2, savedTraces(t, s))
+		remaining = savedTraces(t, s)
 		return importTraceFile(backup, s, maxImportStreamSize)
 	})
+	require.Equal(t, 2, remaining)
 	open(func(s *gossip.Store) error { return exportTraceToFile(restored, s, 2, 2) })
 	got, err = os.ReadFile(restored)
 	require.NoError(t, err)
@@ -1195,11 +1221,14 @@ func TestTracesCommandsReturnCloseErrors(t *testing.T) {
 		return res
 	}
 	remove := func(store *gossip.Store) error { return deleteTraces(store, 1, 1) }
-	failing := producers()
-	for typ, producer := range failing {
-		failing[typ] = closeFails{producer}
+	failing := func() map[multidb.TypeName]kvdb.IterableDBProducer {
+		dbs := producers()
+		for typ, producer := range dbs {
+			dbs[typ] = closeFails{producer}
+		}
+		return dbs
 	}
-	require.ErrorIs(t, withTracesFrom(failing, cfg, remove), errClose)
+	require.ErrorIs(t, withTracesFrom(failing(), cfg, remove), errClose)
 
 	// every database was closed, so they can be opened again
 	require.NoError(t, withTracesFrom(producers(), cfg, func(store *gossip.Store) error {
@@ -1211,11 +1240,7 @@ func TestTracesCommandsReturnCloseErrors(t *testing.T) {
 	}))
 	errRun := errors.New("run failed")
 	require.ErrorIs(t, withTracesFrom(producers(), cfg, func(*gossip.Store) error { return errRun }), errRun)
-	both := producers()
-	for typ, producer := range both {
-		both[typ] = closeFails{producer}
-	}
-	err := withTracesFrom(both, cfg, func(*gossip.Store) error { return errRun })
+	err := withTracesFrom(failing(), cfg, func(*gossip.Store) error { return errRun })
 	require.ErrorIs(t, err, errRun)
 	require.ErrorIs(t, err, errClose)
 }

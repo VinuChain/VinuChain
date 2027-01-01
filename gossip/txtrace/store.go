@@ -32,14 +32,29 @@ func (s *Store) SetTxTrace(txID common.Hash, txTraces []byte) error {
 	return s.mainDB.Put(txID.Bytes(), txTraces)
 }
 
-// GetTx returns stored transaction traces, or nil if not found.
-// Returns an error only for genuine I/O failures; a missing key is not an error.
+// GetTx returns the stored bytes. Missing keys and empty values may both
+// return nil without an error. Use LookupTx for offline presence checks.
 func (s *Store) GetTx(txID common.Hash) ([]byte, error) {
 	buf, err := s.mainDB.Get(txID.Bytes())
 	if err != nil {
 		return nil, err
 	}
 	return buf, nil
+}
+
+// LookupTx distinguishes an empty trace from a missing record when exporting
+// or deleting offline. LevelDB can return nil for either, so only an ambiguous
+// read needs a second lookup. The store must not change between the reads.
+func (s *Store) LookupTx(txID common.Hash) ([]byte, bool, error) {
+	value, err := s.GetTx(txID)
+	if err != nil {
+		return nil, false, err
+	}
+	if value != nil {
+		return value, true, nil
+	}
+	found, err := s.mainDB.Has(txID.Bytes())
+	return nil, found, err
 }
 
 // RemoveTxTrace removes key and []byte representation of transaction traces.
