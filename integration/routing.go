@@ -6,6 +6,7 @@ import (
 
 	"github.com/Fantom-foundation/lachesis-base/kvdb"
 	"github.com/Fantom-foundation/lachesis-base/kvdb/cachedproducer"
+	"github.com/Fantom-foundation/lachesis-base/kvdb/flushable"
 	"github.com/Fantom-foundation/lachesis-base/kvdb/multidb"
 	"github.com/Fantom-foundation/lachesis-base/kvdb/skipkeys"
 )
@@ -28,13 +29,30 @@ func initialize(rawProducers map[multidb.TypeName]kvdb.IterableDBProducer, scope
 // ReadFlushID returns the flush marker of the databases, or nil if they have none.
 // It returns an error if a node wouldn't accept them, because they have different
 // markers or weren't closed cleanly.
-func ReadFlushID(chaindataDir string, cfg DBsCacheConfig) ([]byte, error) {
+func ReadFlushID(chaindataDir string, cfg DBsCacheConfig) (id []byte, err error) {
 	rawProducers, scopedProducers := SupportedDBs(chaindataDir, cfg)
-	flushID, err := initialize(rawProducers, scopedProducers)
-	for _, producer := range scopedProducers {
-		err = errors.Join(err, producer.Close())
+	// A pool can contain both open stores and a failed lazy opener. Closing
+	// the pool can then panic, while skipping it leaves the open stores locked.
+	// Check the same markers directly and close only stores we actually opened.
+	dbs := make(map[string]kvdb.Store)
+	defer func() {
+		for _, db := range dbs {
+			err = errors.Join(err, db.Close())
+		}
+	}()
+	for typ, producer := range rawProducers {
+		if _, direct := scopedProducers[typ].(*DummyScopedProducer); direct {
+			continue // direct databases have no flush marker
+		}
+		for _, name := range producer.Names() {
+			db, err := producer.OpenDB(name)
+			if err != nil {
+				return nil, fmt.Errorf("open %s/%s: %w", typ, name, err)
+			}
+			dbs[string(typ)+"/"+name] = db
+		}
 	}
-	return flushID, err
+	return flushable.CheckDBsSynced(dbs, FlushIDKey, nil)
 }
 
 func MakeMultiProducer(rawProducers map[multidb.TypeName]kvdb.IterableDBProducer, scopedProducers map[multidb.TypeName]kvdb.FullDBProducer, cfg RoutingConfig) (kvdb.FullDBProducer, error) {

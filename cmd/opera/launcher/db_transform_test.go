@@ -324,6 +324,11 @@ func TestTransformDBsRefuses(t *testing.T) {
 			t.Cleanup(unlock)
 			require.ErrorContains(t, integration.CheckTransform(test.chaindata), "Another opera process")
 		}, "Another opera process"},
+		"a database is already open": {func(t *testing.T, test *transformTest) {
+			db, err := makeUncheckedCachedDBsProducers(test.chaindata)["leveldb-fsh"].OpenDB("epoch-5")
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, db.Close()) })
+		}, "can't be transformed"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			test := newTransformTest(t, "ldb-1", nil)
@@ -333,6 +338,40 @@ func TestTransformDBsRefuses(t *testing.T) {
 			require.ErrorContains(t, transformDBs(test.cfg), tt.message)
 			require.LessOrEqual(t, *count, 1, "only the working folder is removed")
 			require.Equal(t, before, test.folders())
+		})
+	}
+}
+
+// A failed check must release every handle it opened, even in the producer
+// that failed. LevelDB lists the databases in name order.
+func TestReadFlushIDReleasesDatabases(t *testing.T) {
+	for _, failure := range []string{"locked", "dirty"} {
+		t.Run(failure, func(t *testing.T) {
+			dir := t.TempDir()
+			integration.MakeDBDirs(dir)
+			raw, _ := integration.SupportedDBs(dir, checkCache)
+			producer := raw["leveldb-fsh"]
+			first, err := producer.OpenDB("a")
+			require.NoError(t, err)
+			require.NoError(t, first.Close())
+			second, err := producer.OpenDB("b")
+			require.NoError(t, err)
+			if failure == "dirty" {
+				require.NoError(t, second.Put(integration.FlushIDKey, []byte{flushable.DirtyPrefix, 1}))
+				require.NoError(t, second.Close())
+			}
+			_, err = integration.ReadFlushID(dir, checkCache)
+			if failure == "locked" {
+				require.NoError(t, second.Close())
+				require.Error(t, err)
+			} else {
+				require.ErrorContains(t, err, "dirty state")
+			}
+			for _, name := range []string{"a", "b"} {
+				db, err := producer.OpenDB(name)
+				require.NoError(t, err, name)
+				require.NoError(t, db.Close())
+			}
 		})
 	}
 }
