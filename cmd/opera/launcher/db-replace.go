@@ -226,6 +226,10 @@ func finishTransform(chaindataDir string) error {
 	if err != nil {
 		return errors.Join(fmt.Errorf("failed to replace the databases: %w", err), integration.CheckTransformFinished(chaindataDir))
 	}
+	// A successful removal must also leave the databases usable on restart.
+	if err := integration.CheckTransformFinished(chaindataDir); err != nil {
+		return err
+	}
 	log.Info("Removing old DBs")
 	if err := removeTransformDir(chaindataDir); err != nil {
 		log.Warn("Failed to remove old DBs. They are no longer needed", "path", integration.TransformDir(chaindataDir), "err", err)

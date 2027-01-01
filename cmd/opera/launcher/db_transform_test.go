@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/Fantom-foundation/lachesis-base/kvdb"
+	"github.com/Fantom-foundation/lachesis-base/kvdb/cachedproducer"
 	"github.com/Fantom-foundation/lachesis-base/kvdb/flushable"
 	"github.com/Fantom-foundation/lachesis-base/kvdb/memorydb"
 	"github.com/Fantom-foundation/lachesis-base/kvdb/multidb"
@@ -252,6 +253,24 @@ func TestTransformDBsMissingMove(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTransformDBsPlanRemoval(t *testing.T) {
+	test := newTransformTest(t, "ldb-1", nil)
+	t.Cleanup(resetSteps)
+	plan := integration.TransformPlan(test.chaindata)
+	removeAll = func(name string) error {
+		if name == plan {
+			return nil // the filesystem reported success, but the plan remains
+		}
+		return os.RemoveAll(name)
+	}
+	err := transformDBs(test.cfg)
+	resetSteps()
+	require.ErrorContains(t, err, "'opera db transform' was interrupted")
+	require.FileExists(t, plan)
+	require.DirExists(t, originalsDir(test.chaindata))
+	require.True(t, test.requireFinishes())
 }
 
 // A plan, once published, determines the layout even if the operator omits
@@ -616,6 +635,25 @@ func TestCopyComponentShortCopy(t *testing.T) {
 	}, nil)
 	require.ErrorContains(t, err, "failed to verify the copy of pebble-fsh/events")
 	require.Equal(t, 2, reads.opened)
+}
+
+type verificationProducer struct {
+	kvdb.FullDBProducer
+	db kvdb.Store
+}
+
+func (p verificationProducer) OpenDB(string) (kvdb.Store, error) { return p.db, nil }
+
+func TestVerifyDBReportsCloseFailure(t *testing.T) {
+	failure := errors.New("failed to close the verified copy")
+	copyDB := &cachedproducer.StoreWithFn{
+		Store:   memorydb.New(),
+		CloseFn: func() error { return failure },
+	}
+	originals := map[multidb.TypeName]kvdb.FullDBProducer{"src": verificationProducer{db: memorydb.New()}}
+	copies := map[multidb.TypeName]kvdb.FullDBProducer{"dst": verificationProducer{db: copyDB}}
+	entries := []dbMigrationEntry{{New: multidb.Route{Type: "dst"}}}
+	require.ErrorIs(t, verifyDB(originals, copies, multidb.DBLocator{Type: "src"}, entries), failure)
 }
 
 func TestCopyAndVerifyTables(t *testing.T) {

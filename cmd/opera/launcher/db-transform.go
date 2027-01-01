@@ -430,11 +430,11 @@ func verifyDB(dbTypes, tmpDbTypes map[multidb.TypeName]kvdb.FullDBProducer, old 
 	defer func() { err = errors.Join(err, oldDB.Close()) }()
 	copies := make(map[string]kvdb.Iteratee, len(entries))
 	for _, e := range entries {
-		tmpDB, err := tmpDbTypes[e.New.Type].OpenDB(e.New.Name)
-		if err != nil {
-			return err
+		tmpDB, openErr := tmpDbTypes[e.New.Type].OpenDB(e.New.Name)
+		if openErr != nil {
+			return openErr
 		}
-		defer func() { _ = tmpDB.Close() }() // only read
+		defer func() { err = errors.Join(err, tmpDB.Close()) }()
 		copies[e.Old.Table] = table.New(tmpDB, []byte(e.New.Table))
 	}
 	return verifyTables(oldDB, copies)
