@@ -314,7 +314,7 @@ func TestTransformDBsRefuses(t *testing.T) {
 		}, "of free disk space"},
 		"databases of an earlier version": {func(t *testing.T, test *transformTest) {
 			mkdir(test.cfg.Node.DataDir, "tmp", "leveldb-fsh", "main")
-		}, "of an earlier version"},
+		}, "Keep both chaindata and tmp"},
 		"other files in the working folder": {func(t *testing.T, test *transformTest) {
 			mkdir(test.chaindata, "transform", "mine")
 		}, "isn't from 'db transform'"},
@@ -335,7 +335,9 @@ func TestTransformDBsRefuses(t *testing.T) {
 			tt.prepare(t, test)
 			before := test.folders()
 			count := atStep(t, 0, false, false, nil)
-			require.ErrorContains(t, transformDBs(test.cfg), tt.message)
+			err := transformDBs(test.cfg)
+			require.ErrorContains(t, err, tt.message)
+			require.NotContains(t, err.Error(), "Start the node")
 			require.LessOrEqual(t, *count, 1, "only the working folder is removed")
 			require.Equal(t, before, test.folders())
 		})

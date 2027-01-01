@@ -61,8 +61,8 @@ func transformDBs(cfg *config) (err error) {
 	}
 	flushID, err := integration.ReadFlushID(chaindataDir, checkCache)
 	if err != nil {
-		return fmt.Errorf("the databases can't be transformed, because a node wouldn't accept them. "+
-			"Start the node with their --db.preset, and stop it again: %w", err)
+		return fmt.Errorf("the databases can't be transformed. Stop other processes using them and "+
+			"check the database error before retrying: %w", err)
 	}
 
 	byReq, err := readRoutes(cfg, dbTypes)
@@ -448,7 +448,8 @@ func verifyTables(original kvdb.Iteratee, copies map[string]kvdb.Iteratee) error
 			}
 		}
 		if got == nil {
-			return fmt.Errorf("the key %x isn't in a table of the database", want.Key())
+			return fmt.Errorf("the key %x isn't in a table of the database. Keep the originals and "+
+				"check the database layout with a maintainer before retrying", want.Key())
 		}
 		if !got.Next() || !bytes.Equal(got.Key(), key) {
 			return errors.Join(got.Error(), fmt.Errorf("the copy doesn't have the same keys, first at %x", want.Key()))

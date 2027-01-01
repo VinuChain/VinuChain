@@ -68,10 +68,11 @@ func checkOldTransformDir(dataDir string) error {
 			return err
 		}
 		if len(entries) != 0 {
-			return fmt.Errorf("%s has databases from an interrupted 'db transform' of an earlier version. They can be the only copy. "+
-				"Make a backup of the data directory first. If a database is missing or incomplete in chaindata, or the log of that run has \"Dropping old DB\", "+
-				"move all databases from this folder into the same folders of chaindata, and replace those with the same name. "+
-				"Otherwise no original was removed, and you can delete this folder. If you aren't sure, keep it", dir)
+			return fmt.Errorf("%s has databases from an interrupted 'db transform' of an earlier version. "+
+				"Keep both chaindata and tmp. Stop the node and back up the entire data directory. "+
+				"Either folder can contain the only copy of a database, and a copy in tmp may be incomplete. "+
+				"Do not move, overwrite or delete files based on the log alone. "+
+				"Restore a verified backup in a separate data directory or ask a maintainer to check both copies", dir)
 		}
 	}
 	return nil
