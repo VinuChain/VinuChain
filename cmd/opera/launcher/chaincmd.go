@@ -23,31 +23,32 @@ var (
 	importCommand = cli.Command{
 		Name:      "import",
 		Usage:     "Import a blockchain file",
-		ArgsUsage: "<filename> (<filename 2> ... <filename N>) [check=false]",
+		ArgsUsage: "<subcommand> <filename> [<filename> ...]",
 		Category:  "MISCELLANEOUS COMMANDS",
 		Description: `
     opera import events
 
-The import command imports events from an RLP-encoded files.
-Events are fully verified by default, unless overridden by check=false flag.`,
+Use 'opera import events', 'opera import evm' or 'opera import txtraces'.
+See the subcommand help for input formats and progress reporting.`,
 
 		Subcommands: []cli.Command{
 			{
 				Action:    utils.MigrateFlags(importEvents),
 				Name:      "events",
 				Usage:     "Import blockchain events",
-				ArgsUsage: "<filename> (<filename 2> ... <filename N>)",
+				ArgsUsage: "<filename> [<filename> ...]",
 				Flags: []cli.Flag{
 					DataDirFlag,
 				},
 				Description: `
-The import command imports events from RLP-encoded files.
-Events are fully verified by default, unless overridden by --check=false flag.
-Any error, such as a cut-off file, stops the import and reports how many events
-it had already imported. A file cut off exactly on an event boundary looks the
-same as a complete file and is not detected: compare the count this command
-reports against the count logged when the file was exported, or export as a
-.gz file, which fails loudly on a cut-off instead.`,
+Submit events from RLP-encoded files to the node for validation. The submitted
+count covers records in completed batches and can include duplicate, rejected
+or still-buffered events. It does not confirm how many events the node stored.
+Read, decode and enqueue errors stop the command. Once the header is read,
+errors report how many records were submitted from that file.
+A plain file cut exactly between events can look complete. Compare the
+submitted count with the export count to check the number of records read.
+A .gz file also detects a missing gzip trailer.`,
 			},
 			{
 				Action:    utils.MigrateFlags(importEvm),
@@ -74,11 +75,10 @@ The import command imports EVM storage (trie nodes, code, preimages) from files.
     opera import txtraces
 
 The import command imports transaction traces and replaces the old ones with traces from a file.
-Any error, such as a cut-off file, stops the import and reports how many traces
-it had already imported. A file cut off exactly on a trace boundary looks the
-same as a complete file and is not detected: compare the count this command
-reports against the count logged when the file was exported, or export as a
-.gz file, which fails loudly on a cut-off instead.`,
+Read, decode and write errors stop the import. During record processing, the
+error includes the count already written. A plain file cut exactly between
+traces can look complete. Compare the import and export counts, or use .gz
+to detect a missing gzip trailer.`,
 			},
 		},
 	}
@@ -144,7 +144,7 @@ Requires a first argument of the DB directory to write to.
 			{
 				Name:      "txtraces",
 				Usage:     "Export stored transaction traces",
-				ArgsUsage: "<filename> [<blockFrom> <blockTo>]",
+				ArgsUsage: "<filename> [<blockFrom> [<blockTo>]]",
 				Action:    utils.MigrateFlags(exportTxTraces),
 				Flags: []cli.Flag{
 					DataDirFlag,
@@ -152,19 +152,20 @@ Requires a first argument of the DB directory to write to.
 				Description: `
     opera export txtraces traces.gz 100 200
 
-Requires a first argument of the file to write to. The file must not exist yet.
-Optional second and third arguments control the first and last block to export
-transaction traces from. Both are included. With only the first one, the export
-ends at the latest block, as it does for a last block after it. If the file ends
-with .gz, the output will be gzipped.
-If the export is interrupted, it can leave a file that ends with .partial, which
-is then incomplete. A .partial file can also be left behind complete: either the
-export finished but couldn't be given its final name (the error names the
-.partial file in that case), or it already has its final name too, and the
-.partial copy is a harmless leftover from failing to remove it. In that second
-case the .partial file is a hard link: a second name for the exact same
-content as the final file, not a separate copy. Deleting it is always safe,
-but editing it changes the export too, since they are the same file.
+Choose a new regular file or an existing named pipe or device. A .gz suffix
+enables gzip compression. Without bounds, export all stored traces. Block
+bounds are inclusive. A missing or later end defaults to the latest block.
+Partial ranges skip missing blocks and report the number skipped.
+
+Do not write to the same destination concurrently. When the filesystem
+reports hard links as unsupported, another writer can create a file between
+the final check and the rename and have its file overwritten.
+
+An interruption can leave an incomplete .partial file. If the final link or
+rename fails, the error names the complete .partial file to recover. If only
+temporary-file cleanup fails, both names refer to the same complete file.
+Remove the extra name without editing it. Pipes and devices receive output
+directly and may contain partial data on failure.
 `,
 			},
 		},
@@ -187,8 +188,9 @@ but editing it changes the export too, since they are the same file.
 				Description: `
     opera delete txtraces 100 200
 
-Requires the first and the last block to delete transaction traces from. Both are
-included, and the range ends at the latest block.
+Supply both block numbers in increasing or equal order. Both are included.
+The command caps the end at the latest block and reports missing blocks.
+Deletion can stop partway through. After fixing the error, rerun the range.
 A node can only make them again if it still has the state of these blocks. Use
 'opera export txtraces' first to keep a copy.
 `,

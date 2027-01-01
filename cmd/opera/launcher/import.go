@@ -213,18 +213,15 @@ func importEventsFile(srv *gossip.Service, fn string) error {
 		return err
 	}
 	srv.WaitBlockEnd()
-	log.Info("Events import is finished", "file", fn, "last", last.String(), "imported", events, "txs", txs, "elapsed", common.PrettyDuration(time.Since(start)))
+	log.Info("Events submitted for processing", "file", fn, "lastSubmitted", last.String(), "submitted", events, "submittedTxs", txs, "elapsed", common.PrettyDuration(time.Since(start)))
 
 	return nil
 }
 
-// importEventRecords reads RLP-encoded event payloads from buffered, groups
-// them into batches by epoch and a size budget, and calls processBatch for
-// each complete batch. events and txs only count
-// a batch once processBatch has actually returned success for it: a
-// failure while decoding the next record, or while processing a batch,
-// never reports an event as imported that was only ever appended to the
-// waiting batch and never actually handed to processBatch.
+// importEventRecords groups RLP records by epoch and size. The counts include
+// only batches for which processBatch returned success. The processor can
+// reject, deduplicate or buffer individual events in those batches, so these
+// are counts of submissions and say nothing about persistence.
 func importEventRecords(buffered *bufio.Reader, recordLimit uint64, interrupt <-chan os.Signal, maxBatchSize int, processBatch func(inter.EventPayloads) (hash.Event, error)) (events, txs int, last hash.Event, err error) {
 	stream := rlp.NewStream(nil, 0)
 	batch := make(inter.EventPayloads, 0, 8*1024)
@@ -252,23 +249,23 @@ func importEventRecords(buffered *bufio.Reader, recordLimit uint64, interrupt <-
 	for {
 		select {
 		case <-interrupt:
-			return events, txs, last, fmt.Errorf("interrupted after importing %d event(s)", events)
+			return events, txs, last, fmt.Errorf("interrupted after submitting %d event(s)", events)
 		default:
 		}
 		e := new(inter.EventPayload)
 		ok, decErr := nextRLPRecord(buffered, stream, recordLimit, e)
 		if decErr != nil {
-			return events, txs, last, fmt.Errorf("after importing %d event(s): %w", events, decErr)
+			return events, txs, last, fmt.Errorf("after submitting %d event(s): %w", events, decErr)
 		}
 		if !ok {
 			if ferr := flush(); ferr != nil {
-				return events, txs, last, fmt.Errorf("after importing %d event(s): %w", events, ferr)
+				return events, txs, last, fmt.Errorf("after submitting %d event(s): %w", events, ferr)
 			}
 			return events, txs, last, nil
 		}
 		if e.Epoch() != epoch || batchSize >= maxBatchSize {
 			if ferr := flush(); ferr != nil {
-				return events, txs, last, fmt.Errorf("after importing %d event(s): %w", events, ferr)
+				return events, txs, last, fmt.Errorf("after submitting %d event(s): %w", events, ferr)
 			}
 		}
 		epoch = e.Epoch()

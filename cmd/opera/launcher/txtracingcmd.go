@@ -27,18 +27,12 @@ import (
 	"gopkg.in/urfave/cli.v1"
 
 	"github.com/Fantom-foundation/go-opera/gossip"
-	"github.com/Fantom-foundation/go-opera/inter"
 )
 
-// parseBlockNumber parses a block number from a decimal string and enforces the
-// idx.Block range (uint32). strconv.ParseUint with bitSize=32 rejects values
-// larger than math.MaxUint32, preventing silent truncation on cast to idx.Block.
-func parseBlockNumber(s string) (uint32, error) {
-	n, err := strconv.ParseUint(s, 10, 32)
-	if err != nil {
-		return 0, err
-	}
-	return uint32(n), nil
+// Block indexes are unsigned 64-bit integers.
+func parseBlockNumber(s string) (idx.Block, error) {
+	n, err := strconv.ParseUint(s, 10, 64)
+	return idx.Block(n), err
 }
 
 // TracePayload is the RLP-encoded form for import/export of a single trace entry.
@@ -127,7 +121,7 @@ func parseBlockRange(args []string) (from, to idx.Block, err error) {
 	if first > last {
 		return 0, 0, fmt.Errorf("the first block %d is after the last block %d", first, last)
 	}
-	return idx.Block(first), idx.Block(last), nil
+	return first, last, nil
 }
 
 // deleteTxTraces removes transaction traces for the specified block range.
@@ -139,14 +133,17 @@ func deleteTxTraces(ctx *cli.Context) error {
 	return withTraces(ctx, func(gdb *gossip.Store) error { return deleteTraces(gdb, from, to) })
 }
 
-// parseExportArgs returns the file and the range of an export. Without a last
-// block, it is the highest possible one.
+// An omitted end imposes no upper bound. limitRange resolves it to the tip.
 func parseExportArgs(args []string) (fn string, from, to idx.Block, err error) {
 	switch len(args) {
 	case 1:
-		return args[0], 1, math.MaxUint32, nil
+		return args[0], 1, math.MaxUint64, nil
 	case 2:
-		from, to, err = parseBlockRange([]string{args[1], strconv.Itoa(math.MaxUint32)})
+		from, err = parseBlockNumber(args[1])
+		if err != nil {
+			return "", 0, 0, fmt.Errorf("invalid from block: %w", err)
+		}
+		return args[0], from, math.MaxUint64, nil
 	case 3:
 		from, to, err = parseBlockRange(args[1:])
 	default:
@@ -169,7 +166,10 @@ func exportTxTraces(ctx *cli.Context) error {
 
 // limitRange returns the last block of the range that exists.
 func limitRange(gdb *gossip.Store, from, to idx.Block) (idx.Block, error) {
-	latest := gdb.GetLatestBlockIndex()
+	latest, err := gdb.TraceBlockHeight()
+	if err != nil {
+		return 0, err
+	}
 	if from > max(latest, 1) {
 		return 0, fmt.Errorf("the first block %d is after the latest block %d", from, latest)
 	}
@@ -248,24 +248,31 @@ func checkNoFile(fn string) error {
 // existing fn: it links tmp to fn and then removes tmp, which is atomic — fn
 // either does not exist yet, or already has its finished content, never a
 // half-written one, and a second call racing to the same fn fails instead of
-// silently overwriting the first. Where hard links aren't supported, it falls
+// silently overwriting the first. Only an explicit unsupported error falls
 // back to checking fn is still absent and then renaming tmp to it; that
 // leaves a short window, between the check and the rename, where a second
 // export to the same name can still overwrite this one. The returned linked
 // is true once fn has the complete content under its final name, even if the
 // error is a failure to remove the now-harmless tmp afterwards.
 func linkOrRenameIfAbsent(tmp, fn string) (linked bool, err error) {
-	err = os.Link(tmp, fn)
+	return linkOrRenameWith(tmp, fn, os.Link, os.Rename)
+}
+
+func linkOrRenameWith(tmp, fn string, link, rename func(string, string) error) (linked bool, err error) {
+	err = link(tmp, fn)
 	if err == nil {
 		return true, removeAfterLink(tmp)
 	}
 	if errors.Is(err, fs.ErrExist) {
 		return false, fmt.Errorf("%s exists already. Choose another name", fn)
 	}
+	if !errors.Is(err, errors.ErrUnsupported) {
+		return false, err
+	}
 	if err := checkNoFile(fn); err != nil {
 		return false, err
 	}
-	err = os.Rename(tmp, fn)
+	err = rename(tmp, fn)
 	return err == nil, err
 }
 
@@ -378,22 +385,24 @@ func makeGossipStoreTrace(producer kvdb.FlushableDBProducer, cfg *config) (*goss
 }
 
 func exportTraceTo(w io.Writer, gdb *gossip.Store, from, to idx.Block) error {
-	if from <= 1 && to >= gdb.GetLatestBlockIndex() {
+	latest, err := gdb.TraceBlockHeight()
+	if err != nil {
+		return err
+	}
+	if from <= 1 && to >= latest {
 		return exportAllTraceTo(w, gdb)
 	}
 	start, reported := time.Now(), time.Now()
-	var (
-		counter int
-		missing int
-		block   *inter.Block
-	)
+	var counter, missing int
 	for i := from; i <= to; i++ {
-		block = gdb.GetBlock(i)
-		if block == nil {
-			missing++
-			continue
+		txs, found, err := gdb.TraceBlockTransactions(i)
+		if err != nil {
+			return fmt.Errorf("block %d: %w", i, err)
 		}
-		for _, tx := range gdb.GetBlockTxs(i, block) {
+		if !found {
+			missing++
+		}
+		for _, tx := range txs {
 			traces, traceErr := gdb.TxTraceStore().GetTx(tx.Hash())
 			if traceErr != nil {
 				return fmt.Errorf("block %d: failed to read trace for tx %s: %w", i, tx.Hash(), traceErr)
@@ -408,6 +417,9 @@ func exportTraceTo(w io.Writer, gdb *gossip.Store, from, to idx.Block) error {
 				log.Info("Exporting transaction traces", "at block", i, "exported", counter, "elapsed", common.PrettyDuration(time.Since(start)))
 				reported = time.Now()
 			}
+		}
+		if i == to { // Avoid wrapping at MaxUint64, even when the block is missing.
+			break
 		}
 	}
 	log.Info("Exported transaction traces", "from block", from, "to block", to, "exported", counter, "blocks not found", missing, "elapsed", common.PrettyDuration(time.Since(start)))
@@ -451,12 +463,14 @@ func deleteTraces(gdb *gossip.Store, from, to idx.Block) error {
 	}
 
 	for i := from; i <= to; i++ {
-		blk := gdb.GetBlock(i)
-		if blk == nil {
-			missing++
-			continue
+		txs, found, err := gdb.TraceBlockTransactions(i)
+		if err != nil {
+			return fmt.Errorf("stopped at block %d, after %d traces were deleted. The command can run again: %w", i, counter, err)
 		}
-		for _, tx := range gdb.GetBlockTxs(i, blk) {
+		if !found {
+			missing++
+		}
+		for _, tx := range txs {
 			existing, err := gdb.TxTraceStore().GetTx(tx.Hash())
 			if err != nil {
 				return stopped(i, tx.Hash(), fmt.Errorf("failed to read trace: %w", err))
@@ -471,6 +485,9 @@ func deleteTraces(gdb *gossip.Store, from, to idx.Block) error {
 					reported = time.Now()
 				}
 			}
+		}
+		if i == to { // Avoid wrapping at MaxUint64, even when the block is missing.
+			break
 		}
 	}
 	log.Info("Deleting transaction traces done", "deleted", counter, "blocks not found", missing, "from block", from, "to block", to, "elapsed", common.PrettyDuration(time.Since(start)))

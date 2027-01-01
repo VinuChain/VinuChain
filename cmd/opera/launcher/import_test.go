@@ -3,7 +3,11 @@ package launcher
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"errors"
+	"io"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/Fantom-foundation/lachesis-base/hash"
@@ -22,11 +26,15 @@ var errFakeProcessBatch = errors.New("fake processBatch failure")
 // (inter/event_serializer_test.go), which import_test.go can't import
 // because it lives in a _test.go file.
 func fakeEventPayload(epoch idx.Epoch) *inter.EventPayload {
+	return eventWithExtra(epoch, nil)
+}
+
+func eventWithExtra(epoch idx.Epoch, extra []byte) *inter.EventPayload {
 	e := inter.MutableEventPayload{}
 	e.SetVersion(1)
 	e.SetEpoch(epoch)
 	e.SetParents(hash.Events{})
-	e.SetExtra([]byte{})
+	e.SetExtra(extra)
 	e.SetTxs(types.Transactions{})
 	e.SetPayloadHash(inter.EmptyPayloadHash(1))
 	return e.Build()
@@ -64,7 +72,7 @@ func TestImportEventRecordsCountsOnlyProcessedBatches(t *testing.T) {
 	events, txs, _, err := importEventRecords(buffered, maxImportStreamSize, nil, 8*1024*1024, processBatch)
 
 	require.ErrorIs(t, err, errFakeProcessBatch)
-	require.Equal(t, 1, events, "only the first, successfully processed batch should be counted")
+	require.Equal(t, 1, events, "only the first, successfully submitted batch should be counted")
 	require.Equal(t, 0, txs)
 	require.Equal(t, 2, processed, "both batches must have reached processBatch")
 }
@@ -113,5 +121,101 @@ func TestImportEventRecordsFailsOnTruncatedRecord(t *testing.T) {
 	events, _, _, err := importEventRecords(buffered, maxImportStreamSize, nil, 8*1024*1024, processBatch)
 
 	require.Error(t, err)
-	require.Equal(t, 0, events, "the good record before the cut must not be reported as imported")
+	require.Equal(t, 0, events, "the good record before the cut must not be reported as submitted")
+}
+
+func TestImportEventsRejectsOversizedRecord(t *testing.T) {
+	first, pending := fakeEventPayload(1), fakeEventPayload(2)
+	big := eventWithExtra(2, bytes.Repeat([]byte{1}, 256))
+	data, err := rlp.EncodeToBytes(big)
+	require.NoError(t, err)
+	input := encodeEventRecords(t, first, pending, big)
+	var submitted hash.Events
+	process := func(batch inter.EventPayloads) (hash.Event, error) {
+		for _, e := range batch {
+			submitted = append(submitted, e.ID())
+		}
+		return batch[batch.Len()-1].ID(), nil
+	}
+	count, _, last, err := importEventRecords(input, uint64(len(data)-1), nil, 8*1024*1024, process)
+	require.ErrorContains(t, err, "after submitting 1 event(s)")
+	require.Equal(t, 1, count)
+	require.Equal(t, first.ID(), last)
+	require.Equal(t, hash.Events{first.ID()}, submitted)
+}
+
+func TestImportEventRecordBoundaries(t *testing.T) {
+	event := fakeEventPayload(1)
+	encoded, err := rlp.EncodeToBytes(event)
+	require.NoError(t, err)
+	limit := uint64(len(encoded))
+	t.Run("exact limit and size flush", func(t *testing.T) {
+		batches := 0
+		count, _, _, err := importEventRecords(encodeEventRecords(t, event, event), limit, nil, 1, func(batch inter.EventPayloads) (hash.Event, error) {
+			require.Equal(t, 1, batch.Len())
+			batches++
+			return batch[0].ID(), nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, 2, batches)
+		require.Equal(t, 2, count)
+	})
+	t.Run("interrupt with a pending batch", func(t *testing.T) {
+		stop := make(chan os.Signal, 1)
+		count, _, last, err := importEventRecords(encodeEventRecords(t, event, event), limit, stop, 1, func(batch inter.EventPayloads) (hash.Event, error) {
+			stop <- os.Interrupt
+			return batch[0].ID(), nil
+		})
+		require.ErrorContains(t, err, "interrupted after submitting 1 event(s)")
+		require.Equal(t, 1, count)
+		require.Equal(t, event.ID(), last)
+	})
+	t.Run("missing gzip trailer", func(t *testing.T) {
+		var compressed bytes.Buffer
+		w := gzip.NewWriter(&compressed)
+		_, err := w.Write(encoded)
+		require.NoError(t, err)
+		require.NoError(t, w.Close())
+		compressed.Truncate(compressed.Len() - 1)
+		r, err := gzip.NewReader(&compressed)
+		require.NoError(t, err)
+		defer func() { _ = r.Close() }()
+		count, _, _, err := importEventRecords(bufio.NewReader(r), limit, nil, 1, func(inter.EventPayloads) (hash.Event, error) {
+			t.Fatal("a broken stream must not flush a pending batch")
+			return hash.Event{}, nil
+		})
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		require.Zero(t, count)
+	})
+}
+
+func TestImportEventsReportsSubmissions(t *testing.T) {
+	// The same record twice cannot be evidence of two distinct stored events.
+	file := filepath.Join(t.TempDir(), "events")
+	var data bytes.Buffer
+	data.Write(eventsFileHeader)
+	data.Write(eventsFileVersion)
+	event := fakeEventPayload(1)
+	require.NoError(t, rlp.Encode(&data, event))
+	require.NoError(t, rlp.Encode(&data, event))
+	require.NoError(t, os.WriteFile(file, data.Bytes(), 0600))
+	cli := exec(t, "--fakenet", "0/1", "--port", "0", "--maxpeers", "0", "--nodiscover", "--nat", "none", "import", "events", file)
+	cli.WaitExit()
+	out := cli.StderrText()
+	require.Zero(t, cli.ExitStatus(), out)
+	require.Contains(t, out, "submitted=2")
+	require.NotContains(t, out, "imported=2")
+}
+
+func TestImportEventsHelp(t *testing.T) {
+	require.NotContains(t, importCommand.ArgsUsage+importCommand.Description, "check=false")
+	for _, command := range importCommand.Subcommands {
+		if command.Name == "events" {
+			require.NotContains(t, command.Description, "check=false")
+			require.Contains(t, command.Description, "submitted")
+			require.Contains(t, command.Description, "rejected")
+			return
+		}
+	}
+	t.Fatal("missing import events")
 }

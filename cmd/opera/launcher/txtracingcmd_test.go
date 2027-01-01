@@ -35,19 +35,18 @@ import (
 	"github.com/Fantom-foundation/go-opera/opera"
 )
 
-// TestBlockNumberOverflowIsDetected verifies that block numbers exceeding
-// idx.Block (uint32) are rejected with an error rather than silently truncated.
+// Block indexes span the full uint64 range.
 func TestBlockNumberOverflowIsDetected(t *testing.T) {
-	_, err := parseBlockNumber("4294967296") // 2^32, overflows uint32
+	_, err := parseBlockNumber("18446744073709551616")
 	require.Error(t, err)
 
-	n, err := parseBlockNumber("100")
-	require.NoError(t, err)
-	require.Equal(t, uint32(100), n)
-
-	n, err = parseBlockNumber("0")
-	require.NoError(t, err)
-	require.Equal(t, uint32(0), n)
+	for input, want := range map[string]idx.Block{
+		"0": 0, "100": 100, "4294967296": 1 << 32, "18446744073709551615": math.MaxUint64,
+	} {
+		n, err := parseBlockNumber(input)
+		require.NoError(t, err)
+		require.Equal(t, want, n)
+	}
 }
 
 // tracesDB is the database of the saved traces. Its calls fail with err.
@@ -256,8 +255,20 @@ func TestImportTraceFileTruncatedGzFails(t *testing.T) {
 	require.Equal(t, 1, savedTraces(t, store))
 }
 
+func TestImportTraceFileRejectsOversizedRecord(t *testing.T) {
+	first, tooLarge := tracePayload(1, 8), tracePayload(2, 200)
+	file := writeTraceFile(t, t.TempDir(), "traces", false, first, tooLarge)
+	store := newEmptyTracesStore()
+	err := importTraceFile(file, store, uint64(encodedLen(t, tooLarge)-1))
+	require.ErrorContains(t, err, "after importing 1 trace(s)")
+	require.Equal(t, 1, savedTraces(t, store))
+	got, err := store.TxTraceStore().GetTx(first.Key)
+	require.NoError(t, err)
+	require.Equal(t, first.Traces, got)
+}
+
 func TestDeleteTxTracesNeedsRange(t *testing.T) {
-	for _, args := range [][]string{{}, {"1"}, {"1", "2", "3"}, {"x", "2"}, {"1", "x"}, {"2", "1"}, {"1", "4294967296"}} {
+	for _, args := range [][]string{{}, {"1"}, {"1", "2", "3"}, {"x", "2"}, {"1", "x"}, {"2", "1"}, {"1", "18446744073709551616"}} {
 		flags := flag.NewFlagSet("test", flag.ContinueOnError)
 		flags.String(utils.DataDirFlag.Name, t.TempDir(), "")
 		require.NoError(t, flags.Parse(args))
@@ -273,7 +284,7 @@ func TestDeleteTxTracesNeedsRange(t *testing.T) {
 }
 
 func TestExportTxTracesArgs(t *testing.T) {
-	for _, args := range [][]string{{}, {"file", "1", "2", "3"}, {"file", "x"}, {"file", "1", "x"}, {"file", "200", "100"}, {"file", "4294967296"}} {
+	for _, args := range [][]string{{}, {"file", "1", "2", "3"}, {"file", "x"}, {"file", "1", "x"}, {"file", "200", "100"}, {"file", "18446744073709551616"}} {
 		_, _, _, err := parseExportArgs(args)
 		require.Error(t, err, args)
 	}
@@ -281,8 +292,9 @@ func TestExportTxTracesArgs(t *testing.T) {
 		args     []string
 		from, to idx.Block
 	}{
-		{[]string{"file"}, 1, math.MaxUint32},
-		{[]string{"file", "5"}, 5, math.MaxUint32},
+		{[]string{"file"}, 1, math.MaxUint64},
+		{[]string{"file", "5"}, 5, math.MaxUint64},
+		{[]string{"file", "4294967296"}, 1 << 32, math.MaxUint64},
 		{[]string{"file", "5", "7"}, 5, 7},
 	} {
 		fn, from, to, err := parseExportArgs(c.args)
@@ -290,6 +302,32 @@ func TestExportTxTracesArgs(t *testing.T) {
 		require.Equal(t, "file", fn)
 		require.Equal(t, []idx.Block{c.from, c.to}, []idx.Block{from, to}, c.args)
 	}
+}
+
+func TestTraceRangeAboveUint32(t *testing.T) {
+	store, _, hashes := newTracesStore(t)
+	tip := idx.Block(math.MaxUint64)
+	state, epoch := store.GetBlockEpochState()
+	state.LastBlock.Idx = tip
+	store.SetBlockEpochState(state, epoch)
+	store.SetBlock(tip, &inter.Block{Txs: []common.Hash{hashes[1]}})
+	_, from, to, err := parseExportArgs([]string{"all"})
+	require.NoError(t, err)
+	last, err := limitRange(store, from, to)
+	require.NoError(t, err)
+	require.Equal(t, tip, last)
+	dir := t.TempDir()
+	all := filepath.Join(dir, "all")
+	require.NoError(t, exportTraceToFile(all, store, from, to))
+	require.ElementsMatch(t, hashes, exportedTraces(t, all))
+
+	_, from, to, err = parseExportArgs([]string{"last", "18446744073709551615"})
+	require.NoError(t, err)
+	file := filepath.Join(dir, "last")
+	require.NoError(t, exportTraceToFile(file, store, from, to))
+	require.Equal(t, []common.Hash{hashes[1]}, exportedTraces(t, file))
+	require.NoError(t, deleteTraces(store, tip, tip))
+	require.Equal(t, 2, savedTraces(t, store))
 }
 
 func TestDeleteTraces(t *testing.T) {
@@ -605,6 +643,72 @@ func TestExportTracesKeepsFiles(t *testing.T) {
 	require.Equal(t, old, data)
 }
 
+func TestExportTraceLinkFallback(t *testing.T) {
+	linkFailure := errors.New("link I/O failure")
+	renameFailure := errors.New("rename failed")
+	for _, tc := range []struct {
+		name                     string
+		linkErr, renameErr       error
+		createWinner, wantRename bool
+	}{
+		{"unsupported", errors.ErrUnsupported, nil, false, true},
+		{"existing destination", errors.ErrUnsupported, nil, true, false},
+		{"rename failure", errors.ErrUnsupported, renameFailure, false, true},
+		{"unexpected link error", linkFailure, nil, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, _, hashes := newTracesStore(t)
+			dir := t.TempDir()
+			file := filepath.Join(dir, "traces")
+			var partial string
+			renamed := false
+			link := func(from, to string) error {
+				partial = from
+				if tc.createWinner {
+					require.NoError(t, os.WriteFile(to, []byte("winner"), 0600))
+				}
+				return &os.LinkError{Op: "link", Old: from, New: to, Err: tc.linkErr}
+			}
+			rename := func(from, to string) error {
+				renamed = true
+				if tc.renameErr != nil {
+					return tc.renameErr
+				}
+				return os.Rename(from, to)
+			}
+			previous := linkOrRenameForExport
+			t.Cleanup(func() { linkOrRenameForExport = previous })
+			linkOrRenameForExport = func(tmp, fn string) (bool, error) {
+				return linkOrRenameWith(tmp, fn, link, rename)
+			}
+			err := exportTraceToFile(file, store, 1, 3)
+			require.Equal(t, tc.wantRename, renamed)
+			require.NotEmpty(t, partial)
+			if tc.wantRename && tc.renameErr == nil {
+				require.NoError(t, err)
+				require.ElementsMatch(t, hashes, exportedTraces(t, file))
+				require.NoFileExists(t, partial)
+				return
+			}
+			require.ErrorContains(t, err, partial)
+			require.ElementsMatch(t, hashes, exportedTraces(t, partial))
+			if tc.createWinner {
+				require.ErrorContains(t, err, "exists already")
+				got, err := os.ReadFile(file)
+				require.NoError(t, err)
+				require.Equal(t, "winner", string(got))
+				return
+			}
+			require.NoFileExists(t, file)
+			if tc.renameErr != nil {
+				require.ErrorIs(t, err, tc.renameErr)
+			} else {
+				require.ErrorIs(t, err, linkFailure)
+			}
+		})
+	}
+}
+
 // TestLinkOrRenameIfAbsentKeepsWinner proves a file that already exists under
 // the target name before the call starts is kept, and the losing call's temp
 // file is left in place instead of being discarded. This alone doesn't prove
@@ -813,7 +917,7 @@ func TestLinkOrRenameIfAbsentClosesTheRenameRace(t *testing.T) {
 var linkOrRenameTestImpl = linkOrRenameIfAbsent
 
 // tracesFolder makes the databases of a stopped node with three saved traces.
-func tracesFolder(t *testing.T) (dir string, cfg integration.DBsConfig, hashes []common.Hash) {
+func tracesFolder(t *testing.T, edits ...func(*gossip.Store)) (dir string, cfg integration.DBsConfig, hashes []common.Hash) {
 	dir = t.TempDir()
 	chaindata := filepath.Join(dir, "chaindata")
 	integration.MakeDBDirs(chaindata)
@@ -825,6 +929,9 @@ func tracesFolder(t *testing.T) (dir string, cfg integration.DBsConfig, hashes [
 	storeCfg.TraceTransactions = true
 	store := gossip.NewStore(producer, storeCfg)
 	hashes = saveTraces(t, store)
+	for _, edit := range edits {
+		edit(store)
+	}
 	store.FlushBlockEpochState()
 	store.Close()
 	for _, producer := range producers {
@@ -833,15 +940,20 @@ func tracesFolder(t *testing.T) (dir string, cfg integration.DBsConfig, hashes [
 	return dir, cfg, hashes
 }
 
-func TestTracesCommands(t *testing.T) {
-	dir, _, hashes := tracesFolder(t)
-	run := func(args ...string) (int, string) {
+func traceCommandRunner(t *testing.T, dir string) func(...string) (int, string) {
+	t.Helper()
+	return func(args ...string) (int, string) {
 		cli := &testcli{Datadir: dir}
 		cli.TestCmd = cmdtest.NewTestCmd(t, cli)
 		cli.Run("opera-test", append([]string{"--datadir", dir}, args...)...)
 		cli.WaitExit()
 		return cli.ExitStatus(), cli.StderrText()
 	}
+}
+
+func TestTracesCommands(t *testing.T) {
+	dir, _, hashes := tracesFolder(t)
+	run := traceCommandRunner(t, dir)
 	ok := func(args ...string) {
 		code, out := run(args...)
 		require.Zero(t, code, out)
@@ -869,6 +981,34 @@ func TestTracesCommands(t *testing.T) {
 	ok("export", "txtraces", file("rest"), "1")
 	require.ElementsMatch(t, []common.Hash{hashes[0], hashes[2]}, exportedTraces(t, file("rest")))
 	require.ElementsMatch(t, []string{"two.gz", "all", "rest"}, fileNames(t, out))
+	ok("import", "txtraces", file("all"))
+	ok("export", "txtraces", file("restored"))
+	require.ElementsMatch(t, hashes, exportedTraces(t, file("restored")))
+	data, err := os.ReadFile(file("all"))
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(file("cut"), data[:len(data)-1], 0600))
+	fails("after importing 2 trace(s)", "import", "txtraces", file("cut"))
+}
+
+func TestTraceCommandsReportMissingTransaction(t *testing.T) {
+	dir, _, hashes := tracesFolder(t, func(store *gossip.Store) {
+		store.SetBlock(2, &inter.Block{InternalTxs: []common.Hash{{99}}})
+	})
+	run := traceCommandRunner(t, dir)
+	out := t.TempDir()
+	code, msg := run("delete", "txtraces", "1", "3")
+	require.NotZero(t, code)
+	require.Contains(t, msg, "stopped at block 2")
+	require.Contains(t, msg, "after 1 traces were deleted")
+	code, msg = run("export", "txtraces", filepath.Join(out, "part"), "1", "2")
+	require.NotZero(t, code)
+	require.Contains(t, msg, "block 2")
+	require.Empty(t, fileNames(t, out))
+	// A new process must be able to reopen the store after both failures.
+	file := filepath.Join(out, "remaining")
+	code, msg = run("export", "txtraces", file)
+	require.Zero(t, code, msg)
+	require.ElementsMatch(t, hashes[1:], exportedTraces(t, file))
 }
 
 // closeFails returns databases that can't be closed without an error.
