@@ -247,6 +247,7 @@ func TestTraceOfFailedCreateKinds(t *testing.T) {
 		})
 		require.Len(t, traces, 2)
 		requireFailed(t, traces[1], "contract address collision")
+		require.Equal(t, uint64(165367), uint64(traces[1].Action.Gas))
 	})
 	t.Run("no gas to store the code", func(t *testing.T) {
 		// the constructor returns more code than the gas pays for: PUSH2 20000,

@@ -223,8 +223,6 @@ func (tr *TraceStructLogger) CaptureState(env *vm.EVM, pc uint64, op vm.OpCode, 
 		// the EVM's own checks, in its order: a create that fails them isn't entered
 		if err := canCall(env, depth, from, value); err != nil {
 			setError(trace, err)
-			// the call would have got all the gas left but a 64th
-			trace.Action.Gas = hexutil.Uint64(scope.Contract.Gas - scope.Contract.Gas/64)
 		} else {
 			var address common.Address
 			if op == vm.CREATE2 {
@@ -236,6 +234,10 @@ func (tr *TraceStructLogger) CaptureState(env *vm.EVM, pc uint64, op vm.OpCode, 
 			if hash := env.StateDB.GetCodeHash(address); env.StateDB.GetNonce(address) != 0 || (hash != (common.Hash{}) && hash != crypto.Keccak256Hash(nil)) {
 				setError(trace, vm.ErrContractAddressCollision)
 			}
+		}
+		// a failed create was offered all the gas left but a 64th
+		if trace.Result == nil {
+			trace.Action.Gas = hexutil.Uint64(scope.Contract.Gas - scope.Contract.Gas/64)
 		}
 		fromTrace.childTraces = append(fromTrace.childTraces, trace)
 		tr.rootTrace.Stack = append(tr.rootTrace.Stack, trace)
@@ -412,6 +414,7 @@ func (tr *TraceStructLogger) reset() {
 	tr.feeRefund = nil
 	tr.err = nil
 	tr.frames = nil
+	tr.unentered = nil
 	tr.state = nil
 	tr.traceAddress = nil
 	tr.stack = tr.stack[:0]

@@ -40,8 +40,14 @@ func TestReset_ClearsAllFields(t *testing.T) {
 	if tr.rootTrace == nil {
 		t.Fatal("expected rootTrace to be set after CaptureStart")
 	}
+	tr.frames = []callFrame{{}}
+	tr.unentered = &unenteredCall{}
 
 	tr.reset()
+
+	if tr.frames != nil || tr.unentered != nil {
+		t.Errorf("no call should be open after reset, got %v and %v", tr.frames, tr.unentered)
+	}
 
 	if tr.rootTrace != nil {
 		t.Errorf("rootTrace should be nil after reset, got %+v", tr.rootTrace)
