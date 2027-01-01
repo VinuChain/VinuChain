@@ -291,6 +291,8 @@ func TestTraceOfAddressCollision(t *testing.T) {
 	require.Len(t, traces, 3)
 	requireSucceeded(t, traces[1])
 	requireFailed(t, traces[2], "contract address collision")
+	// what the first create left, less the pushes, 32000 and a 64th
+	require.Equal(t, uint64(133850), uint64(traces[2].Action.Gas))
 }
 
 // The calls of a constructor that fails keep their sender.
