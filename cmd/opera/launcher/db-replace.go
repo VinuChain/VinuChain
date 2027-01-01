@@ -21,6 +21,7 @@ import (
 var (
 	renameDB  = os.Rename
 	removeAll = os.RemoveAll
+	syncTree  = syncTransformTree
 )
 
 const transformProbe = "transform-probe"
@@ -29,9 +30,10 @@ const transformProbe = "transform-probe"
 // all copies are complete, and removed when they are in place. So without a plan,
 // chaindata is complete, and with one, a new run finishes the work.
 type transformPlan struct {
-	Originals []multidb.DBLocator // to move out of chaindata
-	Copies    []multidb.DBLocator // to move into chaindata
-	Renames   []dbRename          // only get another name
+	Originals []multidb.DBLocator      // to move out of chaindata
+	Copies    []multidb.DBLocator      // to move into chaindata
+	Renames   []dbRename               // only get another name
+	Tables    map[string]multidb.Route // expected in the moved databases
 }
 
 type dbRename struct{ Old, New multidb.DBLocator }
@@ -80,24 +82,12 @@ func checkOldTransformDir(dataDir string) error {
 
 // removeTransformDir removes the working folder, which must not have a plan.
 func removeTransformDir(chaindataDir string) error {
-	if err := integration.CheckTransformFinished(chaindataDir); err != nil {
-		return err
-	}
-	dir := integration.TransformDir(chaindataDir)
-	entries, err := os.ReadDir(dir)
-	if os.IsNotExist(err) {
+	if err := integration.CheckTransformLeftover(chaindataDir); os.IsNotExist(err) {
 		return nil
 	} else if err != nil {
 		return err
 	}
-	for _, entry := range entries {
-		switch entry.Name() {
-		case "copies", "originals", "plan.tmp", transformProbe:
-		default:
-			return fmt.Errorf("%s isn't from 'db transform'. Move it to another place", filepath.Join(dir, entry.Name()))
-		}
-	}
-	return removeAll(dir)
+	return removeAll(integration.TransformDir(chaindataDir))
 }
 
 // checkMovable returns an error if one of these databases or folders can't be
@@ -176,6 +166,12 @@ func checkSpace(chaindataDir string, dbs []multidb.DBLocator) error {
 var freeDiskSpace = integration.FreeDiskSpace // tests replace it
 
 func writePlan(chaindataDir string, plan transformPlan) error {
+	// Persist the parent directories for all moves before publishing the plan.
+	for _, db := range plan.Originals {
+		if err := os.MkdirAll(filepath.Dir(dbPath(originalsDir(chaindataDir), db)), 0700); err != nil {
+			return err
+		}
+	}
 	text, err := json.MarshalIndent(plan, "", "  ")
 	if err != nil {
 		return err
@@ -206,24 +202,21 @@ func moveDB(from, to string) error {
 		return err
 	}
 	err := renameDB(from, to)
+	left, leftErr := exists(from)
+	moved, movedErr := exists(to)
+	if left || !moved || leftErr != nil || movedErr != nil {
+		return errors.Join(fmt.Errorf("could not verify move from %s to %s", from, to), err, leftErr, movedErr)
+	}
 	if err != nil {
-		left, leftErr := exists(from)
-		moved, movedErr := exists(to)
-		if left || !moved || leftErr != nil || movedErr != nil {
-			return errors.Join(err, leftErr, movedErr)
-		}
 		log.Warn("A move was reported as failed, but it was done", "old", from, "new", to, "err", err)
 	}
 	return errors.Join(syncDir(filepath.Dir(to)), syncDir(filepath.Dir(from)))
 }
 
 // finishTransform replaces the databases of the plan. It does only the moves that
-// an interrupted run didn't do, and changes nothing without a plan. It removes the
-// originals when all new databases are in place and a node accepts them.
+// an interrupted run didn't do. It removes the originals only after the moves,
+// table lists and flush markers have been checked.
 func finishTransform(chaindataDir string) error {
-	if integration.CheckTransformFinished(chaindataDir) == nil {
-		return nil
-	}
 	planFile := integration.TransformPlan(chaindataDir)
 	err := replaceDBs(chaindataDir, planFile)
 	if err == nil {
@@ -248,6 +241,9 @@ func replaceDBs(chaindataDir, planFile string) error {
 	var plan transformPlan
 	if err := json.Unmarshal(text, &plan); err != nil {
 		return err
+	}
+	if len(plan.Tables) == 0 {
+		return errors.New("transform plan has no table list")
 	}
 	// moveOnce moves the database unless an earlier run did
 	moveOnce := func(from, to string) error {
@@ -285,12 +281,57 @@ func replaceDBs(chaindataDir, planFile string) error {
 			return err
 		}
 	}
+	if err := checkMovedTables(chaindataDir, plan); err != nil {
+		return err
+	}
 	_, err = integration.ReadFlushID(chaindataDir, checkCache)
 	return err
 }
 
-// syncTree writes the files and folders in the folder to the disk.
-func syncTree(dir string) error {
+// Listing the databases that happen to be present cannot detect a missing
+// database. Check each destination and its entire table list against the plan.
+func checkMovedTables(chaindataDir string, plan transformPlan) error {
+	expected := make(map[multidb.DBLocator]map[string]string)
+	for req, route := range plan.Tables {
+		locator := dbLocatorOf(route)
+		if expected[locator] == nil {
+			expected[locator] = make(map[string]string)
+		}
+		expected[locator][req] = route.Table
+	}
+	raw, _ := integration.SupportedDBs(chaindataDir, checkCache)
+	for locator, want := range expected {
+		name := dbPath(chaindataDir, locator)
+		info, err := os.Lstat(name)
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() || raw[locator.Type] == nil {
+			return fmt.Errorf("invalid database for planned tables: %s", name)
+		}
+		db, err := raw[locator.Type].OpenDB(locator.Name)
+		if err != nil {
+			return err
+		}
+		tables, err := multidb.ReadTablesList(db, integration.TablesKey)
+		if err := errors.Join(err, db.Close()); err != nil {
+			return fmt.Errorf("read tables of %s: %w", name, err)
+		}
+		for _, table := range tables {
+			if prefix, ok := want[table.Req]; !ok || prefix != table.Table {
+				return fmt.Errorf("unexpected table %q in %s", table.Req, name)
+			}
+			delete(want, table.Req)
+		}
+		if len(want) != 0 {
+			return fmt.Errorf("missing planned tables in %s", name)
+		}
+	}
+	return nil
+}
+
+// syncTransformTree writes the files and folders in the folder to the disk.
+func syncTransformTree(dir string) error {
 	return filepath.WalkDir(dir, func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err

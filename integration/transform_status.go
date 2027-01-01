@@ -38,18 +38,40 @@ func LockChaindata(chaindataDir string) (unlock func(), err error) {
 	return func() { _ = lock.Release() }, nil
 }
 
+// TransformPending checks for a saved plan without treating a linked or
+// inaccessible working directory as a completed transform.
+func TransformPending(chaindataDir string) (bool, error) {
+	dir := TransformDir(chaindataDir)
+	info, err := os.Lstat(dir)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !info.IsDir() {
+		return false, fmt.Errorf("%s must be a real directory. Preserve it and check for an interrupted transform", dir)
+	}
+	info, err = os.Lstat(TransformPlan(chaindataDir))
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !info.Mode().IsRegular() {
+		return false, fmt.Errorf("expected a regular transform plan in %s", dir)
+	}
+	return true, nil
+}
+
 // CheckTransformFinished returns an error if 'db transform' was interrupted
 // while it replaced databases.
 func CheckTransformFinished(chaindataDir string) error {
-	if info, err := os.Lstat(TransformDir(chaindataDir)); err == nil && !info.IsDir() {
-		return nil
-	}
-	if _, err := os.Lstat(TransformPlan(chaindataDir)); os.IsNotExist(err) {
-		return nil
-	} else if err != nil {
+	if pending, err := TransformPending(chaindataDir); err != nil || !pending {
 		return err
 	}
-	return errors.New("'opera db transform' was interrupted while it replaced databases. Run it again to finish. " +
+	return errors.New("'opera db transform' was interrupted while it replaced databases. Run it again to finish the saved plan. " +
 		"Don't delete " + TransformDir(chaindataDir) + ", because it can have the only copy of a database")
 }
 
@@ -64,10 +86,36 @@ func CheckTransform(chaindataDir string) error {
 	return CheckTransformFinished(chaindataDir)
 }
 
-func warnTransformLeftover(chaindataDir string) {
+// CheckTransformLeftover is shared by cleanup and the node's startup warning.
+// Only known working files without a pending plan may be removed.
+func CheckTransformLeftover(chaindataDir string) error {
+	if err := CheckTransformFinished(chaindataDir); err != nil {
+		return err
+	}
 	dir := TransformDir(chaindataDir)
-	if info, err := os.Lstat(dir); err == nil && info.IsDir() {
-		log.Warn("An interrupted 'opera db transform' left a folder that isn't needed. Delete it to free the space", "path", dir)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		switch entry.Name() {
+		case "copies", "originals":
+			if entry.IsDir() {
+				continue
+			}
+		case "plan.tmp", "transform-probe":
+			if entry.Type().IsRegular() {
+				continue
+			}
+		}
+		return fmt.Errorf("%s isn't from 'db transform'. Keep it and check its contents", filepath.Join(dir, entry.Name()))
+	}
+	return nil
+}
+
+func warnTransformLeftover(chaindataDir string) {
+	if CheckTransformLeftover(chaindataDir) == nil {
+		log.Warn("An interrupted 'opera db transform' left a folder that isn't needed. Check its contents before removing it", "path", TransformDir(chaindataDir))
 	}
 }
 

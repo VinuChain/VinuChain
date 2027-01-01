@@ -57,8 +57,9 @@ opera db transform
 will migrate tables layout according to the configuration.
 Stop the node and make a backup of the data directory first. The command needs
 free space for a second copy of the databases, which it writes to the folder
-chaindata/transform. If it is interrupted, run it again. If the node says that
-this folder isn't needed, you can delete it.
+chaindata/transform. If interrupted, run the same command again with the same
+--db.preset. If there is a saved plan, the command finishes it and stops.
+Keep the working folder until the command finishes.
 `,
 			},
 			{

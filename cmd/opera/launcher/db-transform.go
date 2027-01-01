@@ -40,8 +40,12 @@ func transformDBs(cfg *config) (err error) {
 	}
 	defer unlock()
 
-	if err := finishTransform(chaindataDir); err != nil {
+	if pending, err := integration.TransformPending(chaindataDir); err != nil {
 		return err
+	} else if pending {
+		// The saved plan is authoritative. A retry without the original
+		// --db.preset must not start a second conversion to the default.
+		return finishTransform(chaindataDir)
 	}
 	if err := checkOldTransformDir(cfg.Node.DataDir); err != nil {
 		return err
@@ -135,7 +139,10 @@ func transformDBs(cfg *config) (err error) {
 	}
 
 	// find all problems that don't need the copies
-	var plan transformPlan
+	plan := transformPlan{Tables: make(map[string]multidb.Route, len(byReq))}
+	for req, entry := range byReq {
+		plan.Tables[req] = entry.New
+	}
 	byComponents = slices.DeleteFunc(byComponents, func(component map[string]dbMigrationEntry) bool {
 		rename, ok := onlyRename(dbTypes, component)
 		if ok {
@@ -186,6 +193,12 @@ func transformDBs(cfg *config) (err error) {
 		// the new type may need the marker that the old one doesn't need
 		if err := writeFlushID(dbTypes, rename.Old, flushID); err != nil {
 			return err
+		}
+		if flushID != nil {
+			// These databases are outside the working tree synced by writePlan.
+			if err := syncTree(dbPath(chaindataDir, rename.Old)); err != nil {
+				return err
+			}
 		}
 	}
 	if _, err := integration.ReadFlushID(copiesDir(chaindataDir), checkCache); err != nil {

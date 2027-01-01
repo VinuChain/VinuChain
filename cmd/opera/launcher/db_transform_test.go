@@ -224,6 +224,126 @@ func TestTransformDBsFailedStep(t *testing.T) {
 	}
 }
 
+// A successful return from Rename is not enough to retire the originals.
+func TestTransformDBsMissingMove(t *testing.T) {
+	for layout := range transformLayouts {
+		t.Run(layout, func(t *testing.T) {
+			t.Cleanup(resetSteps)
+			for n := 1; ; n++ {
+				test := newTransformTest(t, layout, nil)
+				moves := 0
+				renameDB = func(from, to string) error {
+					moves++
+					if moves == n {
+						return nil
+					}
+					return os.Rename(from, to)
+				}
+				err := transformDBs(test.cfg)
+				resetSteps()
+				if moves < n {
+					require.NoError(t, err)
+					require.Greater(t, moves, 1)
+					test.requireDone()
+					return
+				}
+				require.Error(t, err, "move %d", n)
+				test.requireFinishes()
+			}
+		})
+	}
+}
+
+// A plan, once published, determines the layout even if the operator omits
+// the original preset on the recovery run.
+func TestTransformDBsResumeOnly(t *testing.T) {
+	test := newTransformTest(t, "renamed", nil)
+	t.Cleanup(resetSteps)
+	renameDB = func(from, to string) error {
+		if to == integration.TransformPlan(test.chaindata) {
+			return os.Rename(from, to)
+		}
+		return errors.New("stopped after writing the plan")
+	}
+	require.ErrorContains(t, transformDBs(test.cfg), "stopped after writing the plan")
+	resetSteps()
+	require.NoError(t, transformDBs(transformConfig(test.cfg.Node.DataDir, "ldb-1")))
+	test.requireDone()
+}
+
+func TestTransformDBsSyncBeforePlan(t *testing.T) {
+	t.Run("renamed database", func(t *testing.T) {
+		test := newTransformTest(t, "renamed", nil)
+		t.Cleanup(func() { syncTree = syncTransformTree })
+		failure := errors.New("could not sync the new flush marker")
+		syncTree = func(dir string) error {
+			if dir == filepath.Join(test.chaindata, "pebble-drc", "evm-data") {
+				return failure
+			}
+			return syncTransformTree(dir)
+		}
+		require.ErrorIs(t, transformDBs(test.cfg), failure)
+		require.NoFileExists(t, integration.TransformPlan(test.chaindata))
+		test.requireLayout(integration.Pbl1RoutingConfig())
+	})
+	t.Run("originals directory", func(t *testing.T) {
+		test := newTransformTest(t, "ldb-1", nil)
+		t.Cleanup(func() { syncTree = syncTransformTree })
+		checked := false
+		syncTree = func(dir string) error {
+			if dir == integration.TransformDir(test.chaindata) {
+				require.DirExists(t, filepath.Join(originalsDir(test.chaindata), "pebble-fsh"))
+				require.NoFileExists(t, integration.TransformPlan(test.chaindata))
+				checked = true
+			}
+			return syncTransformTree(dir)
+		}
+		require.NoError(t, transformDBs(test.cfg))
+		require.True(t, checked)
+		test.requireDone()
+	})
+}
+
+// If a moved database has lost its table list, its marker alone must not
+// authorize removing the plan and originals.
+func TestTransformDBsChecksMovedTables(t *testing.T) {
+	test := newTransformTest(t, "ldb-1", nil)
+	t.Cleanup(resetSteps)
+	changed := false
+	var restore func()
+	renameDB = func(from, to string) error {
+		if err := os.Rename(from, to); err != nil {
+			return err
+		}
+		if changed || filepath.Dir(filepath.Dir(from)) != copiesDir(test.chaindata) {
+			return nil
+		}
+		producer := makeUncheckedCachedDBsProducers(test.chaindata)[multidb.TypeName(filepath.Base(filepath.Dir(to)))]
+		name := filepath.Base(to)
+		db, err := producer.OpenDB(name)
+		require.NoError(t, err)
+		tables, err := db.Get(integration.TablesKey)
+		require.NoError(t, err)
+		require.NotEmpty(t, tables)
+		require.NoError(t, errors.Join(db.Delete(integration.TablesKey), db.Close()))
+		changed = true
+		restore = func() {
+			db, err := producer.OpenDB(name)
+			require.NoError(t, err)
+			require.NoError(t, errors.Join(db.Put(integration.TablesKey, tables), db.Close()))
+		}
+		return nil
+	}
+	err := transformDBs(test.cfg)
+	resetSteps()
+	require.True(t, changed)
+	require.ErrorContains(t, err, "table")
+	require.FileExists(t, integration.TransformPlan(test.chaindata))
+	require.DirExists(t, originalsDir(test.chaindata))
+	restore()
+	require.True(t, test.requireFinishes())
+}
+
 const transformKilled = 9
 
 // TestTransformDBsKilled ends the process at each step.
@@ -317,6 +437,7 @@ func TestTransformDBsRefuses(t *testing.T) {
 		}, "Keep both chaindata and tmp"},
 		"other files in the working folder": {func(t *testing.T, test *transformTest) {
 			mkdir(test.chaindata, "transform", "mine")
+			require.Error(t, integration.CheckTransformLeftover(test.chaindata))
 		}, "isn't from 'db transform'"},
 		"another process": {func(t *testing.T, test *transformTest) {
 			unlock, err := integration.LockChaindata(test.chaindata)
@@ -342,6 +463,19 @@ func TestTransformDBsRefuses(t *testing.T) {
 			require.Equal(t, before, test.folders())
 		})
 	}
+}
+
+func TestTransformDBsLinkedPlan(t *testing.T) {
+	test := newTransformTest(t, "ldb-1", nil)
+	other := t.TempDir()
+	if err := os.Symlink(other, integration.TransformDir(test.chaindata)); err != nil {
+		t.Skip("needs links:", err)
+	}
+	plan := filepath.Join(other, "plan.json")
+	require.NoError(t, os.WriteFile(plan, []byte("{}"), 0600))
+	require.Error(t, test.nodeAccepts(integration.Pbl1RoutingConfig()))
+	require.Error(t, transformDBs(test.cfg))
+	require.FileExists(t, plan)
 }
 
 // A failed check must release every handle it opened, even in the producer
