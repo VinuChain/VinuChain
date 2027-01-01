@@ -608,10 +608,20 @@ func TestExportTraceToFileCreateTempFails(t *testing.T) {
 type failingTraceFile struct {
 	*os.File
 	syncErr, closeErr error
+	calls             []string
+	fileCloseErr      error
 }
 
-func (f failingTraceFile) Sync() error  { return f.syncErr }
-func (f failingTraceFile) Close() error { return errors.Join(f.File.Close(), f.closeErr) }
+func (f *failingTraceFile) Sync() error {
+	f.calls = append(f.calls, "sync")
+	return f.syncErr
+}
+
+func (f *failingTraceFile) Close() error {
+	f.calls = append(f.calls, "close")
+	f.fileCloseErr = f.File.Close()
+	return errors.Join(f.fileCloseErr, f.closeErr)
+}
 
 func TestTraceExportFinalizationErrors(t *testing.T) {
 	syncErr, closeErr := errors.New("sync failed"), errors.New("close failed")
@@ -628,7 +638,7 @@ func TestTraceExportFinalizationErrors(t *testing.T) {
 			tmp, err := os.CreateTemp(dir, "*.partial")
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = tmp.Close() })
-			f := failingTraceFile{tmp, tc.syncErr, tc.closeErr}
+			f := &failingTraceFile{File: tmp, syncErr: tc.syncErr, closeErr: tc.closeErr}
 			err = writeTraceFileAndPublish(filepath.Join(dir, "out"), f, func(w io.Writer) error {
 				_, err := w.Write([]byte("data"))
 				return err
@@ -638,8 +648,9 @@ func TestTraceExportFinalizationErrors(t *testing.T) {
 					require.ErrorIs(t, err, want)
 				}
 			}
-			_, err = tmp.Stat()
-			require.ErrorIs(t, err, os.ErrClosed)
+			// Stat on a closed file returns different errors across platforms.
+			require.Equal(t, []string{"sync", "close"}, f.calls)
+			require.NoError(t, f.fileCloseErr)
 			require.Empty(t, fileNames(t, dir))
 		})
 	}
