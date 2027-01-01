@@ -20,7 +20,6 @@ import (
 	"github.com/Fantom-foundation/lachesis-base/inter/idx"
 	"github.com/Fantom-foundation/lachesis-base/kvdb"
 	"github.com/Fantom-foundation/lachesis-base/kvdb/multidb"
-	"github.com/ethereum/go-ethereum/cmd/utils"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/rlp"
@@ -43,8 +42,8 @@ type TracePayload struct {
 
 // importTxTraces imports transaction traces from a file into the trace store.
 func importTxTraces(ctx *cli.Context) error {
-	if len(ctx.Args()) < 1 {
-		utils.Fatalf("This command requires an argument.")
+	if len(ctx.Args()) != 1 {
+		return errors.New("import txtraces requires exactly one file")
 	}
 	fn := ctx.Args().First()
 	return withTraces(ctx, func(gdb *gossip.Store) error { return importTraceFile(fn, gdb, maxImportStreamSize) })
@@ -176,11 +175,8 @@ func limitRange(gdb *gossip.Store, from, to idx.Block) (idx.Block, error) {
 	return min(to, latest), nil
 }
 
-// exportTraceToFile returns an error if the file doesn't have all the traces.
-// It never changes an existing file — except, on a filesystem without hard
-// links, during the short window between checking a name is free and
-// renaming into it, where a second export can still win that race — and
-// gives the file its name only when it is complete.
+// exportTraceToFile publishes regular files only after the export is complete.
+// Existing pipes and devices receive the output directly.
 func exportTraceToFile(fn string, gdb *gossip.Store, from, to idx.Block) (err error) {
 	to, err = limitRange(gdb, from, to)
 	if err != nil {
@@ -205,11 +201,20 @@ func exportTraceToFile(fn string, gdb *gossip.Store, from, to idx.Block) (err er
 	if err := checkNoFile(fn); err != nil {
 		return err
 	}
-	dir := filepath.Dir(fn)
-	fh, err := os.CreateTemp(dir, filepath.Base(fn)+".*.partial")
+	fh, err := os.CreateTemp(filepath.Dir(fn), filepath.Base(fn)+".*.partial")
 	if err != nil {
 		return err
 	}
+	return writeTraceFileAndPublish(fn, fh, write)
+}
+
+type traceExportFile interface {
+	io.WriteCloser
+	Sync() error
+	Name() string
+}
+
+func writeTraceFileAndPublish(fn string, fh traceExportFile, write func(io.Writer) error) error {
 	if err := errors.Join(write(fh), fh.Sync(), fh.Close()); err != nil {
 		return errors.Join(fmt.Errorf("the export is not complete, so there is no file %s: %w", fn, err), os.Remove(fh.Name()))
 	}
@@ -224,7 +229,7 @@ func exportTraceToFile(fn string, gdb *gossip.Store, from, to idx.Block) (err er
 	// if err below is a failed removal of the now-harmless tmp file: the
 	// directory sync must still happen, and callers must not read this as the
 	// export having failed.
-	if d, derr := os.Open(dir); derr == nil {
+	if d, derr := os.Open(filepath.Dir(fn)); derr == nil {
 		_ = d.Sync() // the new name, which Windows can't sync
 		_ = d.Close()
 	}

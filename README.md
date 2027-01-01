@@ -78,39 +78,6 @@ $ opera --datadir /path/to/datadir
 
 If a mainnet node missed the August 2026 upgrade, follow the [snapshot recovery guide](https://vinu.gitbook.io/vinuchain/technical-docs/vinuchain-mainnet/snapshot-recovery).
 
-### Transaction trace commands
-
-Stop the node before working on its databases. Export a backup and check the
-command's exit status and trace count before deleting any traces. Recreating
-traces requires the historical state for those blocks.
-
-```shell
-$ opera --datadir /path/to/datadir export txtraces backup.gz 100 200
-$ opera --datadir /path/to/datadir delete txtraces 100 200
-$ opera --datadir /path/to/datadir import txtraces backup.gz
-```
-
-Both block numbers are inclusive. Deletion requires both. For export, omit
-the last block to continue through the latest block or omit both to copy the
-entire trace store. A later end is capped at the latest block. Partial exports
-and deletions skip missing blocks and report the count. A failed deletion can
-leave earlier blocks changed. Fix the error and rerun the same range, or
-restore the backup. Import replaces traces with matching transaction hashes.
-
-Export to a new regular file, an existing named pipe or a device. Use a unique
-filename. If the filesystem reports hard links as unsupported, a concurrent
-writer can lose its file between the final check and rename. An interrupted
-export may leave an incomplete `.partial` file. If naming a complete export
-fails, the error gives its recovery path. A cleanup warning means both names
-refer to the same file. Remove the extra name without editing it. Pipes and
-devices receive output directly and can contain incomplete data on failure.
-
-For both traces and events, compare record counts with the export. A plain
-file cut between records can look complete. A `.gz` suffix enables gzip and
-allows detection of a missing trailer. The `import events` count reports
-records submitted for processing. The node may reject duplicates or invalid
-events, or keep events buffered. The count cannot confirm how many it stored.
-
 ### Configuration
 
 ```shell
@@ -148,6 +115,39 @@ Specify your public IP for better connectivity. Ensure TCP/UDP p2p port (5050 by
 ```shell
 $ opera --nat extip:1.2.3.4
 ```
+
+### Transaction trace commands
+
+Stop the node before working on its databases. Export a backup and check the
+command's exit status and trace count before deleting any traces. Recreating
+traces requires the historical state for those blocks.
+
+```shell
+$ opera --datadir /path/to/datadir export txtraces backup.gz 100 200
+$ opera --datadir /path/to/datadir delete txtraces 100 200
+$ opera --datadir /path/to/datadir import txtraces backup.gz
+```
+
+Both block numbers are inclusive. Deletion requires both. For export, omit
+the last block to continue through the latest block or omit both to copy the
+entire trace store. A later end is capped at the latest block. Partial exports
+and deletions skip missing blocks and report the count. A failed deletion can
+leave earlier blocks changed. Fix the error and rerun the same range, or
+restore the backup. Import replaces traces with matching transaction hashes.
+
+Export to a new regular file, an existing named pipe or a device. Use a unique
+filename. If the filesystem reports hard links as unsupported, a concurrent
+writer can lose its file between the final check and rename. An interrupted
+export may leave an incomplete `.partial` file. If naming a complete export
+fails, the error gives its recovery path. A cleanup warning means both names
+refer to the same file. Remove the extra name without editing it. Pipes and
+devices receive output directly and can contain incomplete data on failure.
+
+For both traces and events, compare record counts with the export. A plain
+file cut between records can look complete. A `.gz` suffix enables gzip and
+allows detection of a missing trailer. The `import events` count reports
+records submitted for processing. The node may reject duplicates or invalid
+events, or keep events buffered. The count cannot confirm how many it stored.
 
 ## Dev
 

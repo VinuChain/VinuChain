@@ -605,6 +605,46 @@ func TestExportTraceToFileCreateTempFails(t *testing.T) {
 	require.Error(t, exportTraceToFile(fn, store, 1, 3))
 }
 
+type failingTraceFile struct {
+	*os.File
+	syncErr, closeErr error
+}
+
+func (f failingTraceFile) Sync() error  { return f.syncErr }
+func (f failingTraceFile) Close() error { return errors.Join(f.File.Close(), f.closeErr) }
+
+func TestTraceExportFinalizationErrors(t *testing.T) {
+	syncErr, closeErr := errors.New("sync failed"), errors.New("close failed")
+	for _, tc := range []struct {
+		name              string
+		syncErr, closeErr error
+	}{
+		{"sync", syncErr, nil},
+		{"close", nil, closeErr},
+		{"both", syncErr, closeErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			tmp, err := os.CreateTemp(dir, "*.partial")
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = tmp.Close() })
+			f := failingTraceFile{tmp, tc.syncErr, tc.closeErr}
+			err = writeTraceFileAndPublish(filepath.Join(dir, "out"), f, func(w io.Writer) error {
+				_, err := w.Write([]byte("data"))
+				return err
+			})
+			for _, want := range []error{tc.syncErr, tc.closeErr} {
+				if want != nil {
+					require.ErrorIs(t, err, want)
+				}
+			}
+			_, err = tmp.Stat()
+			require.ErrorIs(t, err, os.ErrClosed)
+			require.Empty(t, fileNames(t, dir))
+		})
+	}
+}
+
 // TestExportTracesKeepsFiles checks that an export never changes a file that
 // was there before.
 func TestExportTracesKeepsFiles(t *testing.T) {
@@ -981,6 +1021,8 @@ func TestTracesCommands(t *testing.T) {
 	ok("export", "txtraces", file("rest"), "1")
 	require.ElementsMatch(t, []common.Hash{hashes[0], hashes[2]}, exportedTraces(t, file("rest")))
 	require.ElementsMatch(t, []string{"two.gz", "all", "rest"}, fileNames(t, out))
+	fails("exactly one file", "import", "txtraces")
+	fails("exactly one file", "import", "txtraces", file("all"), file("rest"))
 	ok("import", "txtraces", file("all"))
 	ok("export", "txtraces", file("restored"))
 	require.ElementsMatch(t, hashes, exportedTraces(t, file("restored")))

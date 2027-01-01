@@ -74,7 +74,7 @@ The import command imports EVM storage (trie nodes, code, preimages) from files.
 				Description: `
     opera import txtraces
 
-The import command imports transaction traces and replaces the old ones with traces from a file.
+Supply exactly one file. Imported traces replace those with matching transaction hashes.
 Read, decode and write errors stop the import. During record processing, the
 error includes the count already written. A plain file cut exactly between
 traces can look complete. Compare the import and export counts, or use .gz
