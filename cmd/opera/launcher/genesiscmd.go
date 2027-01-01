@@ -259,11 +259,12 @@ func exportGenesis(ctx *cli.Context) error {
 	if err := checkOldTransformDir(cfg.Node.DataDir); err != nil {
 		return err
 	}
+	rawDbs, unlock := makeDirectDBsProducer(cfg)
+	defer unlock()
 	tmpPath := path.Join(cfg.Node.DataDir, "tmp")
 	_ = os.RemoveAll(tmpPath)
 	defer func() { _ = os.RemoveAll(tmpPath) }()
 
-	rawDbs := makeDirectDBsProducer(cfg)
 	gdb := makeGossipStore(rawDbs, cfg)
 	if gdb.GetHighestLamport() != 0 {
 		log.Warn("Attempting genesis export not in a beginning of an epoch. Genesis file output may contain excessive data.")

@@ -659,6 +659,23 @@ func TestCopyAndVerifyTables(t *testing.T) {
 	require.ErrorContains(t, verifyTables(original, copies), "first at 6108")
 }
 
+// A transform must not start between two databases of an offline command.
+func TestCommandKeepsTransformLock(t *testing.T) {
+	test := newTransformTest(t, "ldb-1", nil)
+	cmd := transformConfig(test.cfg.Node.DataDir, "ldb-1")
+	cmd.DBs.Routing = integration.Pbl1RoutingConfig()
+	producers, unlock := makeCheckedDBsProducers(cmd)
+	func() {
+		defer unlock()
+		db, err := producers["leveldb-fsh"].OpenDB("epoch-5")
+		require.NoError(t, err)
+		require.NoError(t, db.Close())
+		require.ErrorContains(t, transformDBs(test.cfg), "Another opera process")
+	}()
+	require.NoError(t, transformDBs(test.cfg))
+	test.requireDone()
+}
+
 // Nothing uses the databases while 'db transform' replaces them, and no other
 // command removes the databases of an earlier version.
 func TestCommandsRespectTransform(t *testing.T) {

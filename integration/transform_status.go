@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"syscall"
 
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/prometheus/tsdb/fileutil"
@@ -23,17 +25,23 @@ func TransformPlan(chaindataDir string) string {
 	return filepath.Join(TransformDir(chaindataDir), "plan.json")
 }
 
-// LockChaindata keeps 'db transform' and the start of a node apart. The lock is
-// next to chaindata, because an empty chaindata means a first start. It ends with
-// the process.
+// LockChaindata excludes other database users until the caller releases it.
+// It is next to chaindata because an empty chaindata means a first start.
 func LockChaindata(chaindataDir string) (unlock func(), err error) {
 	if chaindataDir == "inmemory" || chaindataDir == "" {
 		return func() {}, nil
 	}
 	name := filepath.Join(filepath.Dir(chaindataDir), "chaindata.lock")
+	if err := os.MkdirAll(filepath.Dir(name), 0700); err != nil {
+		return nil, err
+	}
 	lock, _, err := fileutil.Flock(name)
 	if err != nil {
-		return nil, fmt.Errorf("failed to lock %s. Another opera process uses the databases: %w", name, err)
+		const sharingViolation = syscall.Errno(32) // ERROR_SHARING_VIOLATION on Windows
+		if errors.Is(err, syscall.EWOULDBLOCK) || (runtime.GOOS == "windows" && errors.Is(err, sharingViolation)) {
+			return nil, fmt.Errorf("failed to lock %s. Another opera process uses the databases: %w", name, err)
+		}
+		return nil, fmt.Errorf("failed to lock %s: %w", name, err)
 	}
 	return func() { _ = lock.Release() }, nil
 }

@@ -277,7 +277,6 @@ func MakeEngine(chaindataDir string, g *genesis.Genesis, cfg Configs) (*abft.Lac
 	if err != nil {
 		utils.Fatalf("Failed to make engine: %v", err)
 	}
-	defer unlock()
 	if err := CheckTransformFinished(chaindataDir); err != nil {
 		utils.Fatalf("Failed to make engine: %v", err)
 	}
@@ -316,7 +315,10 @@ func MakeEngine(chaindataDir string, g *genesis.Genesis, cfg Configs) (*abft.Lac
 		log.Info("Genesis is already written", "name", rules.Name, "id", rules.NetworkID, "genesis", genesisID.String())
 	}
 
-	return engine, vecClock, gdb, cdb, blockProc, closeDBs
+	return engine, vecClock, gdb, cdb, blockProc, func() error {
+		defer unlock()
+		return closeDBs()
+	}
 }
 
 // SetAccountKey sets key into accounts manager and unlocks it with pswd.
