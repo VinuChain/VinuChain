@@ -51,6 +51,9 @@ type TestCmd struct {
 	stderr *testlogger
 	// Err will contain the process exit error or interrupt signal error
 	Err error
+	// waited is set once cmd.Wait has been called: Wait may be called at
+	// most once per exec.Cmd, and both ExpectExit and Kill need to call it.
+	waited bool
 }
 
 // Run exec's the current binary using name as argv[0] which will trigger the
@@ -181,6 +184,10 @@ func (tt *TestCmd) ExpectExit() {
 }
 
 func (tt *TestCmd) WaitExit() {
+	if tt.waited {
+		return
+	}
+	tt.waited = true
 	tt.Err = tt.cmd.Wait()
 }
 
@@ -216,7 +223,17 @@ func (tt *TestCmd) CloseStdin() {
 }
 
 func (tt *TestCmd) Kill() {
-	_ = tt.cmd.Process.Kill()
+	if tt.cmd.Process != nil {
+		_ = tt.cmd.Process.Kill()
+	}
+	// Wait for the kill to actually take effect before cleaning up: Kill
+	// only requests termination, it does not wait for the process to exit
+	// and release its handles. On Windows, Cleanup's RemoveAll fails (or
+	// silently leaves files behind) if the process still has one of its
+	// own files open underneath -- its log file, LOCK file, or IPC pipe --
+	// at the moment RemoveAll runs. A no-op if something already reaped
+	// this process (ExpectExit, or an earlier Kill/WaitExit call).
+	tt.WaitExit()
 	if tt.Cleanup != nil {
 		tt.Cleanup()
 	}

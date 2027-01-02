@@ -57,7 +57,9 @@ func TestIPCAttachWelcome(t *testing.T) {
 	// Configure the instance for IPC attachement
 	var ipc string
 	if runtime.GOOS == "windows" {
-		ipc = `\\.\pipe\vinuchain.ipc`
+		// Same fault #154 fixed in fake_test.go: a hardcoded name here would
+		// collide across every run and every past run that leaked its child.
+		ipc = ipcTestEndpoint(t, "")
 	} else {
 		ws := tmpdir(t)
 		defer os.RemoveAll(ws) //nolint:errcheck
@@ -66,6 +68,9 @@ func TestIPCAttachWelcome(t *testing.T) {
 	cli := exec(t,
 		"--fakenet", "0/1", "--port", "0", "--maxpeers", "0", "--nodiscover", "--nat", "none",
 		"--ipcpath", ipc)
+	// See TestFakeNetFlag_NonValidator (fake_test.go) for why this is
+	// deferred unconditionally, not only on the normal-exit path below.
+	defer cli.Kill()
 
 	waitForEndpoint(t, ipc, 60*time.Second)
 	testAttachWelcome(t, cli, "ipc:"+ipc, ipcAPIs)
