@@ -1,0 +1,273 @@
+package integration
+
+// Scratch probe: can a restart on the ldb-1 layout fail in the prune search?
+// Each step runs in its own process, because a failed start calls Fatalf.
+
+import (
+	"crypto/sha256"
+	"encoding/binary"
+	"fmt"
+	"math/rand"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Fantom-foundation/lachesis-base/abft"
+	"github.com/Fantom-foundation/lachesis-base/utils/cachescale"
+	"github.com/stretchr/testify/require"
+	"github.com/syndtr/goleveldb/leveldb"
+	"github.com/syndtr/goleveldb/leveldb/filter"
+	"github.com/syndtr/goleveldb/leveldb/opt"
+	"github.com/syndtr/goleveldb/leveldb/util"
+
+	"github.com/Fantom-foundation/go-opera/gossip"
+	"github.com/Fantom-foundation/go-opera/integration/makefakegenesis"
+	"github.com/Fantom-foundation/go-opera/utils"
+	"github.com/Fantom-foundation/go-opera/vecmt"
+)
+
+const ldb1ValueSize = 1024
+
+func ldb1Config() Configs {
+	limit := uint64(8 << 20)
+	if os.Getenv("LDB1_STORE") == "large" {
+		limit = 128 << 20
+	}
+	dbs := Ldb1DBsConfig(func(n uint64) uint64 { return min(n, limit) }, 4096)
+	dbs.MigrationMode = ""
+	return Configs{
+		Opera:         gossip.DefaultConfig(cachescale.Identity),
+		OperaStore:    gossip.DefaultStoreConfig(cachescale.Identity),
+		Lachesis:      abft.DefaultConfig(),
+		LachesisStore: abft.DefaultStoreConfig(cachescale.Identity),
+		VectorClock:   vecmt.DefaultConfig(cachescale.Identity),
+		DBs:           dbs,
+	}
+}
+
+func ldb1Key(i int) []byte {
+	var b [8]byte
+	binary.BigEndian.PutUint64(b[:], uint64(i))
+	h := sha256.Sum256(b[:])
+	return append([]byte("\xfeprobe-base"), h[:16]...)
+}
+
+func ldb1Value(i int) []byte {
+	v := make([]byte, ldb1ValueSize)
+	_, _ = rand.New(rand.NewSource(int64(i))).Read(v)
+	return v
+}
+
+func ldb1Open(t *testing.T, dir string, o *opt.Options) *leveldb.DB {
+	o.Filter = filter.NewBloomFilter(10)
+	db, err := leveldb.OpenFile(filepath.Join(dir, "leveldb-fsh", "main"), o)
+	require.NoError(t, err)
+	return db
+}
+
+func TestLDB1Child(t *testing.T) {
+	step, dir := os.Getenv("LDB1_STEP"), os.Getenv("LDB1_DIR")
+	if step == "" {
+		t.Skip("child only")
+	}
+	cfg := ldb1Config()
+	iteration, _ := strconv.Atoi(os.Getenv("LDB1_ITERATION"))
+	base, _ := strconv.Atoi(os.Getenv("LDB1_BASE_KEYS"))
+	switch step {
+	case "first", "restart":
+		store := makefakegenesis.FakeGenesisStore(1, utils.ToVC(1), utils.ToVC(1))
+		defer func() { _ = store.Close() }()
+		g := store.Genesis()
+		input := &g
+		if step == "restart" {
+			input = nil
+		}
+		_, _, gdb, cdb, _, closeDBs := MakeEngine(dir, input, cfg)
+		require.NotNil(t, gdb.GetGenesisID())
+		require.Equal(t, g.GenesisID, *gdb.GetGenesisID())
+		gdb.Close()
+		require.NoError(t, cdb.Close())
+		require.NoError(t, closeDBs())
+	case "write", "check": // the flushed fixtures, as in the legacy-ldb probe
+		raw, scoped := SupportedDBs(dir, cfg.DBs.RuntimeCache)
+		dbs, err := MakeMultiProducer(raw, scoped, cfg.DBs.Routing)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, dbs.Close()) }()
+		for _, name := range []string{"gossip", "gossip-73", "lachesis-73"} {
+			db, err := dbs.OpenDB(name)
+			require.NoError(t, err)
+			key := []byte("\xferestart fixture " + name)
+			if step == "write" {
+				require.NoError(t, db.Put(key, []byte(name)))
+			} else {
+				got, err := db.Get(key)
+				require.NoError(t, err)
+				require.Equal(t, []byte(name), got)
+			}
+			require.NoError(t, db.Close())
+		}
+		if step == "write" {
+			require.NoError(t, dbs.Flush([]byte("epoch-73")))
+		}
+	case "fill": // many small table files, as a long-running node has many files
+		db := ldb1Open(t, dir, &opt.Options{CompactionTableSize: 64 * opt.KiB, WriteBuffer: 64 * opt.MiB, CompactionTotalSize: 64 * opt.MiB})
+		batch := new(leveldb.Batch)
+		for i := 0; i < base; i++ {
+			batch.Put(ldb1Key(i), ldb1Value(i))
+			if batch.Len() == 2000 || i == base-1 {
+				require.NoError(t, db.Write(batch, nil))
+				batch.Reset()
+			}
+		}
+		require.NoError(t, db.CompactRange(util.Range{}))
+		require.NoError(t, db.Close())
+	case "load": // recent writes across the key space, then stop at once
+		db := ldb1Open(t, dir, &opt.Options{WriteBuffer: 2 * opt.MiB, DisableSeeksCompaction: true})
+		rng := rand.New(rand.NewSource(int64(iteration) + 1))
+		for n := 8000 + rng.Intn(16000); n > 0; n -= 1000 {
+			batch := new(leveldb.Batch)
+			for j := 0; j < 1000; j++ {
+				i := rng.Intn(base)
+				batch.Put(ldb1Key(i), ldb1Value(i))
+			}
+			require.NoError(t, db.Write(batch, nil))
+		}
+		require.NoError(t, db.Put([]byte(fmt.Sprintf("\xfeprobe-record-%06d", iteration)), ldb1Value(iteration), &opt.WriteOptions{Sync: true}))
+		require.NoError(t, db.Close())
+	case "records":
+		db := ldb1Open(t, dir, &opt.Options{ReadOnly: true})
+		defer func() { require.NoError(t, db.Close()) }()
+		for i := 0; i <= iteration; i++ {
+			got, err := db.Get([]byte(fmt.Sprintf("\xfeprobe-record-%06d", i)), nil)
+			require.NoError(t, err)
+			require.Equal(t, ldb1Value(i), got)
+		}
+		for i := 0; i < base; i += max(1, base/2000) {
+			got, err := db.Get(ldb1Key(i), nil)
+			require.NoError(t, err)
+			require.Equal(t, ldb1Value(i), got)
+		}
+	}
+}
+
+type ldb1Probe struct {
+	t                              *testing.T
+	base, iteration                int
+	runs, failures, repeated, lost map[string]int
+	printed                        int
+}
+
+func (p *ldb1Probe) run(step, dir string) (string, error) {
+	cmd := exec.Command(os.Args[0], "-test.run=^TestLDB1Child$", "-test.v", "-test.timeout=20m")
+	cmd.Env = append(os.Environ(), "LDB1_STEP="+step, "LDB1_DIR="+dir,
+		"LDB1_ITERATION="+strconv.Itoa(p.iteration), "LDB1_BASE_KEYS="+strconv.Itoa(p.base))
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+// step runs one step. After a prune-search failure it starts the same folder
+// again, without a genesis file.
+func (p *ldb1Probe) step(step, dir string) {
+	p.runs[step]++
+	out, err := p.run(step, dir)
+	if err == nil {
+		return
+	}
+	if !strings.Contains(out, "failed to recover pruning") {
+		p.t.Fatalf("%s iteration %d: unexpected failure: %v\n%s", step, p.iteration, err, out)
+	}
+	p.failures[step]++
+	if p.printed < 8 {
+		p.printed++
+		for _, line := range strings.Split(out, "\n") {
+			if strings.Contains(line, "Fatal:") {
+				fmt.Printf("PROBE %s iteration %d: %s\n", step, p.iteration, line)
+			}
+		}
+	}
+	for attempt := 1; attempt <= 20; attempt++ {
+		out, err = p.run("restart", dir)
+		if err == nil {
+			if p.printed <= 8 {
+				fmt.Printf("PROBE %s iteration %d: next start without genesis OK, same genesis ID, attempt %d\n", step, p.iteration, attempt)
+			}
+			return
+		}
+		if !strings.Contains(out, "failed to recover pruning") {
+			p.t.Fatalf("iteration %d: next start failed: %v\n%s", p.iteration, err, out)
+		}
+		p.repeated[step]++
+	}
+	p.lost[step]++
+	p.t.Fatalf("iteration %d: no start succeeded in 20 attempts", p.iteration)
+}
+
+func ldb1Files(dir string) int {
+	files, _ := filepath.Glob(filepath.Join(dir, "*", "*", "*.ldb"))
+	return len(files)
+}
+
+func TestLDB1Probe(t *testing.T) {
+	store := os.Getenv("LDB1_STORE")
+	if store == "" {
+		t.Skip("set LDB1_STORE")
+	}
+	n, err := strconv.Atoi(os.Getenv("LDB1_ITERATIONS"))
+	require.NoError(t, err)
+	p := &ldb1Probe{t: t, runs: map[string]int{}, failures: map[string]int{}, repeated: map[string]int{}, lost: map[string]int{}}
+	deadline := time.Now().Add(40 * time.Minute)
+	minFiles, maxFiles, done := 1<<30, 0, 0
+	seen := func(dir string) {
+		f := ldb1Files(dir)
+		minFiles, maxFiles = min(minFiles, f), max(maxFiles, f)
+	}
+	summary := func() {
+		for _, step := range []string{"first", "restart"} {
+			fmt.Printf("PROBE SUMMARY %s %s: runs=%d pruneFailures=%d repeated=%d neverStarted=%d\n",
+				store, step, p.runs[step], p.failures[step], p.repeated[step], p.lost[step])
+		}
+		fmt.Printf("PROBE SUMMARY %s iterations=%d tableFiles min=%d max=%d\n", store, done, minFiles, maxFiles)
+	}
+	defer summary()
+	if store == "small" {
+		for i := 0; i < n && time.Now().Before(deadline); i++ {
+			p.iteration = i
+			dir := filepath.Join(t.TempDir(), "chaindata")
+			p.step("first", dir)
+			p.step("write", dir)
+			seen(dir)
+			p.step("restart", dir)
+			p.step("check", dir)
+			require.NoError(t, os.RemoveAll(dir))
+			done++
+		}
+		return
+	}
+	p.base, err = strconv.Atoi(os.Getenv("LDB1_BASE_KEYS"))
+	require.NoError(t, err)
+	dir := filepath.Join(t.TempDir(), "chaindata")
+	p.step("first", dir)
+	p.step("fill", dir)
+	p.step("write", dir)
+	for i := 0; i < n && time.Now().Before(deadline); i++ {
+		p.iteration = i
+		p.step("load", dir)
+		seen(dir)
+		p.step("restart", dir)
+		// Reading the store can itself compact it, so check only now and then
+		// and after every failed restart.
+		if p.failures["restart"] > p.failures["checked"] || i%25 == 24 {
+			p.failures["checked"] = p.failures["restart"]
+			p.step("records", dir)
+			p.step("check", dir)
+		}
+		done++
+	}
+	p.iteration = done - 1
+	p.step("records", dir)
+	p.step("check", dir)
+}
