@@ -4,37 +4,29 @@ set -uo pipefail
 bin=$1 preset=$2 work=$3 key=$4
 d=$work/data
 mkdir -p "$d"
-flags=(--fakenet 1/1 --datadir "$d" --db.preset "$preset" --nodiscover --maxpeers 0 --port 0 --nat none)
+flags=(--fakenet 1/1 --datadir "$d" --db.preset "$preset" --nodiscover --maxpeers 0 --port 0 --nat none --http --http.port 18545 --http.api eth,personal --allow-insecure-unlock)
 node=
 fail() { echo "PROBE FAIL: $*"; tail -40 "$work"/*.log; [[ -n $node ]] && kill -9 "$node"; exit 1; }
 start() {
   "$bin" "${flags[@]}" --gcmode archive >"$work/$1.log" 2>&1 &
   node=$!
   for _ in $(seq 120); do
-    [[ -S $d/opera.ipc ]] && "$bin" attach --datadir "$d" --exec 'ftm.blockNumber' "$d/opera.ipc" >/dev/null 2>&1 && return 0
+    rpc ping >/dev/null 2>&1 && return 0
     kill -0 "$node" 2>/dev/null || { node=; return 1; }
     sleep 1
   done
   return 1
 }
 stop() { kill -INT "$node"; wait "$node"; local s=$?; node=; return $s; }
-js() { "$bin" attach --exec "$1" "$d/opera.ipc" 2>>"$work/js.err"; }
-state() { js 'var s=0; for (var i=1;i<=3000;i+=7) { s+=Number(ftm.getBalance("0x"+("0000000000000000000000000000000000000000"+i.toString(16)).slice(-40))) }; s'; }
+rpc() { python3 "$(dirname "$0")/rpc.py" "$@"; }
+state() { rpc state; }
 traverse() { "$bin" --datadir "$d" --db.preset "$preset" snapshot traverse-state >"$work/$1.log" 2>&1; local s=$?; echo "PROBE $preset $1: traverse-state exit $s: $(grep -E 'State is complete|Fatal|ERROR|rror' "$work/$1.log" | head -3 | cut -c1-200 | tr '\n' ' ')"; return $s; }
 prune() { "$bin" --datadir "$d" --db.preset "$preset" snapshot prune-state --bloomfilter.size 256; }
 
 start build || fail "first start"
-js "var a=personal.importRawKey('$key','pw'); personal.unlockAccount(a,'pw',0)" >/dev/null
-for round in $(seq 0 14); do
-  js "var a=ftm.accounts[0]; for (var i=1;i<=200;i++) { var n=$round*200+i; ftm.sendTransaction({from:a, to:'0x'+('0000000000000000000000000000000000000000'+n.toString(16)).slice(-40), value:n, gas:21000}) }" >/dev/null
-  want=$(( (round+1)*200 ))
-  for _ in $(seq 120); do
-    [[ $(js 'ftm.getTransactionCount(ftm.accounts[0])') -ge $want ]] && break
-    sleep 1
-  done
-done
+rpc build "$key" || fail "build state"
 before=$(state)
-echo "PROBE $preset built: block $(js ftm.blockNumber), balance sum $before, sent $(js 'ftm.getTransactionCount(ftm.accounts[0])')"
+echo "PROBE $preset built: block $(rpc block), balance sum $before"
 [[ $before =~ ^[0-9] && $before != 0 ]] || fail "no state"
 stop || fail "stop after build"
 traverse before || fail "head state before prune"

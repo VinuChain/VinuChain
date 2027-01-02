@@ -1,0 +1,34 @@
+import json, sys, time, urllib.request
+
+def rpc(method, *params):
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": list(params)}).encode()
+    req = urllib.request.Request("http://127.0.0.1:18545", body, {"Content-Type": "application/json"})
+    out = json.load(urllib.request.urlopen(req, timeout=60))
+    if "error" in out:
+        sys.exit("rpc %s: %s" % (method, out["error"]))
+    return out["result"]
+
+def addr(n):
+    return "0x%040x" % n
+
+cmd = sys.argv[1]
+if cmd == "ping":
+    rpc("eth_blockNumber")
+elif cmd == "block":
+    print(int(rpc("eth_blockNumber"), 16))
+elif cmd == "state":
+    print(sum(int(rpc("eth_getBalance", addr(i), "latest"), 16) for i in range(1, 3001, 7)))
+elif cmd == "build":
+    acc = rpc("personal_importRawKey", sys.argv[2], "pw")
+    rpc("personal_unlockAccount", acc, "pw", 0)
+    for r in range(15):
+        for i in range(1, 201):
+            n = r * 200 + i
+            rpc("eth_sendTransaction", {"from": acc, "to": addr(n), "value": hex(n), "gas": hex(21000)})
+        for _ in range(120):
+            if int(rpc("eth_getTransactionCount", acc, "latest"), 16) >= (r + 1) * 200:
+                break
+            time.sleep(1)
+        else:
+            sys.exit("round %d not mined" % r)
+    print("sent", int(rpc("eth_getTransactionCount", acc, "latest"), 16))
