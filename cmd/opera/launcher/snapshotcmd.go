@@ -93,6 +93,9 @@ The default pruning target is the HEAD state.
 If this is interrupted, the node can still start. Run prune-state again to
 finish. Do that before using "opera db heal".
 
+With --prune.genesis=false the command stops without deleting anything if a part
+of the genesis state is already missing. Run it without that flag then.
+
 WARNING: It's necessary to delete the trie clean cache after the pruning.
 If you set TrieCleanJournal in the config file, delete that path yourself after
 pruning. opera does not delete it. The --cache.trie.journal option has no
@@ -222,10 +225,9 @@ func pruneState(ctx *cli.Context) error {
 	genesisBlock := gdb.GetBlock(*gdb.GetGenesisBlockIndex())
 	genesisRoot := common.Hash{}
 	if !ctx.BoolT(PruneGenesisCommand.Name) && genesisBlock != nil {
-		if gdb.EvmStore().HasStateDB(genesisBlock.Root) {
-			genesisRoot = common.Hash(genesisBlock.Root)
-			log.Info("Excluding genesis state from pruning", "root", genesisRoot)
-		}
+		// If this state is missing, Prune stops before it deletes anything.
+		genesisRoot = common.Hash(genesisBlock.Root)
+		log.Info("Excluding genesis state from pruning", "root", genesisRoot)
 	}
 	root := common.Hash(gdb.GetBlockState().FinalizedStateRoot)
 	var bloom evmpruner.StateBloom

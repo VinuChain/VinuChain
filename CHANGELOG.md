@@ -7,8 +7,9 @@
 
 ### Unreleased
 
-- The node no longer searches `chaindata` for an interrupted prune when it starts. While the search walked the files, database compaction could remove one, and the start then failed with `failed to recover pruning`. On a large database a node could stay unable to start. The search never found anything, as `opera snapshot prune-state` writes to `<datadir>/tmp`.
+- The node no longer searches `chaindata` for an interrupted prune when it starts. While the search walked the files, database compaction could remove one, and the start then failed with `failed to recover pruning`. On a large database a node could stay unable to start. In the normal layout the search never found anything, as `opera snapshot prune-state` writes to `<datadir>/tmp`, which is outside `chaindata`.
 - After an interrupted `opera snapshot prune-state`, the node starts as before. Run `prune-state` again to finish, before you use `opera db heal`. It now removes what the interrupted run left and starts over, instead of resuming from a filter saved on disk.
+- `opera snapshot prune-state --prune.genesis=false` now stops with an error, before it deletes anything, if the genesis state is missing or incomplete, for example after an interrupted prune that was deleting it. Run it without the flag then. Before, it went on without keeping the genesis state when its root was gone.
 
 ### v2.0.51-elemont — 2027-01-02
 

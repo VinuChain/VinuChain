@@ -12,6 +12,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/state/snapshot"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/stretchr/testify/require"
 )
@@ -106,6 +107,75 @@ func TestPruneAfterInterruption(t *testing.T) {
 	require.NoError(t, prune(db))
 	require.Equal(t, keys, stateKeys(t, db, root), "the head state")
 	require.Zero(t, stale())
+}
+
+// A prune that deletes genesis state can be interrupted. A later one that should
+// keep the genesis state then stops before it deletes anything.
+func TestPruneKeepingIncompleteGenesis(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	sdb := state.NewDatabase(db)
+	commit := func(root common.Hash, value int64) common.Hash {
+		st, err := state.New(root, sdb, nil)
+		require.NoError(t, err)
+		for i := int64(1); i <= 5000; i++ {
+			st.SetBalance(common.BigToAddress(big.NewInt(i)), big.NewInt(value))
+		}
+		st.SetCode(common.Address{1}, []byte{byte(value)})
+		root, err = st.Commit(false)
+		require.NoError(t, err)
+		require.NoError(t, sdb.TrieDB().Commit(root, false, nil))
+		return root
+	}
+	genesis := commit(common.Hash{}, 1)
+	root := commit(genesis, 2)
+	keys := stateKeys(t, db, root)
+	snaps, err := snapshot.New(db, sdb.TrieDB(), 16, root, false, true, false)
+	require.NoError(t, err)
+	_, err = snaps.Journal(root)
+	require.NoError(t, err)
+
+	count := func() (n int) {
+		it := db.NewIterator(nil, nil)
+		defer it.Release()
+		for it.Next() {
+			n++
+		}
+		return n
+	}
+	prune := func(db ethdb.Database, genesisRoot common.Hash) error {
+		bloom, err := NewProbabilisticSet(256)
+		require.NoError(t, err)
+		p, err := NewPruner(db, genesisRoot, root, bloom)
+		require.NoError(t, err)
+		return p.Prune(common.Hash{})
+	}
+	refused := func() {
+		before := count()
+		require.ErrorIs(t, prune(db, genesis), ErrGenesisIncomplete)
+		require.Equal(t, before, count(), "nothing deleted")
+		require.Equal(t, keys, stateKeys(t, db, root), "the head state")
+	}
+
+	// Only the code of the genesis state is missing.
+	code := crypto.Keccak256Hash([]byte{1})
+	rawdb.DeleteCode(db, code)
+	refused()
+	rawdb.WriteCode(db, code, []byte{1})
+
+	// Complete, it is kept.
+	require.NoError(t, prune(db, genesis))
+	stateKeys(t, db, genesis)
+
+	// Interrupted after it deleted a part of the genesis state.
+	require.ErrorIs(t, prune(&interruptedDB{db, 1}, common.Hash{}), errInterrupted)
+	refused()
+
+	// All of it deleted, also its root.
+	require.NoError(t, prune(db, common.Hash{}))
+	has, err := db.Has(genesis.Bytes())
+	require.NoError(t, err)
+	require.False(t, has)
+	refused()
 }
 
 // stateKeys returns the hashes of all trie nodes and codes of a state, and fails

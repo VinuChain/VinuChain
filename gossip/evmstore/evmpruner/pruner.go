@@ -19,6 +19,7 @@ package evmpruner
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -56,6 +57,11 @@ const (
 	// dangling trie nodes to survive pruning.
 	snapshotsCount = 128
 )
+
+// ErrGenesisIncomplete is returned if the genesis state should be kept, but a
+// part of it is missing, for example after an interrupted prune.
+var ErrGenesisIncomplete = errors.New("can't keep the genesis state, because a part of it is missing. " +
+	"Nothing was deleted. Run prune-state again without --prune.genesis=false")
 
 // oldBloomFile matches the files in which earlier releases saved the bloom filter.
 var oldBloomFile = regexp.MustCompile(`^statebloom\.(0x)?[0-9a-fA-F]{64}\.bf\.gz(\.tmp)?$`)
@@ -278,7 +284,7 @@ func (p *Pruner) Prune(root common.Hash) error {
 	// Traverse the genesis, put all genesis state entries into the
 	// bloom filter too.
 	if err := extractGenesis(p.db, p.genesisRoot, p.stateBloom); err != nil {
-		return err
+		return fmt.Errorf("%w (%v)", ErrGenesisIncomplete, err)
 	}
 	return prune(p.snaptree, root, p.db, p.stateBloom, middleRoots, start)
 }
@@ -325,6 +331,10 @@ func extractGenesis(db ethdb.Database, root common.Hash, stateBloom ethdb.KeyVal
 				}
 			}
 			if !bytes.Equal(acc.CodeHash, evmstore.EmptyCode) {
+				// A missing trie node stops the iteration, but a missing code doesn't.
+				if len(rawdb.ReadCode(db, common.BytesToHash(acc.CodeHash))) == 0 {
+					return fmt.Errorf("missing code %x", acc.CodeHash)
+				}
 				_ = stateBloom.Put(acc.CodeHash, nil)
 			}
 		}
