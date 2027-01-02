@@ -32,8 +32,9 @@ elif cmd == "block":
 elif cmd == "state":
     print(sum(int(rpc("eth_getBalance", addr(i), "latest"), 16) for i in range(1, 3001, 7)))
 elif cmd == "build":
-    acc = rpc("personal_importRawKey", sys.argv[2], "pw")
-    rpc("personal_unlockAccount", acc, "pw", 0)
+    # The fake network has already imported the validator key.
+    acc = rpc("eth_accounts")[0]
+    rpc("personal_unlockAccount", acc, "fakepassword", 0)
     for r in range(15):
         for i in range(1, 201):
             n = r * 200 + i
