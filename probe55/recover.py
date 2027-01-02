@@ -205,9 +205,11 @@ def compact(d, timed):
     w = threading.Thread(target=watch)
     w.start()
     t = time.time()
-    r = subprocess.run([V51, '--datadir', d, '--fakenet=0/1', 'db', 'compact'], capture_output=True, text=True)
+    r = subprocess.run(['/usr/bin/time', '-f', 'MAXRSS %M KiB', V51, '--datadir', d, '--fakenet=0/1', 'db', 'compact'], capture_output=True, text=True)
     t = time.time() - t
-    say('   memory peak of the largest child so far:', __import__('resource').getrusage(__import__('resource').RUSAGE_CHILDREN).ru_maxrss >> 10, 'MiB')
+    say('   memory peak of db compact:', re.findall(r'MAXRSS .*', r.stderr))
+    out = r.stdout + r.stderr
+    print('LevelDB table after compacting:', out[out.rfind('Stats after compaction'):][:1500])
     stop.set()
     w.join()
     say(f'   db compact: exit {r.returncode}, {t:.0f}s, before {before >> 20} MiB, peak {peak[0] >> 20} MiB, after {size(d) >> 20} MiB, {files(d)} files,',
@@ -258,8 +260,8 @@ if MODE == 'full':   # mainnet size; the work folder is on btrfs, so copies are 
         subprocess.run(['cp', '-a', '--reflink=always', a, b], check=True)
         return b
 
-    def one(d, limit, label, hold=0):
-        n, f = starts(d, limit, label, cold=cold)
+    def one(d, limit, label, hold=0, binary=V51):
+        n, f = starts(d, limit, label, cold=cold, binary=binary)
         if n:
             a = n.work()
             time.sleep(hold)
@@ -287,10 +289,18 @@ if MODE == 'full':   # mainnet size; the work folder is on btrfs, so copies are 
     other = clone(live, f'{WORK}/other')
     say('RESULT not compacted, starts that failed:', one(other, 60, 'the copy that is not compacted'))
     shutil.rmtree(other)
+    before = clone(live, f'{WORK}/before')
+    same = lambda src, k, label, **a: [one(clone(src, f'{WORK}/try'), 60, f'{label}, copy {i}', **a) for i in range(k)]
+    say('RESULT same snapshot, v2.0.51, failed starts on 15 fresh copies:', same(before, 15, 'snapshot, v2.0.51'))
+    say('RESULT same snapshot, no-search build, failed starts on 15 fresh copies:', same(before, 15, 'snapshot, no search', binary=NOSEARCH))
+    ns = clone(before, f'{WORK}/ns')
+    say('RESULT no-search build, one folder restarted 10 times:', [one(ns, 60, f'no search, restart {i}', binary=NOSEARCH) for i in range(10)])
+    shutil.rmtree(ns)
     if not compact(live, True):
         raise SystemExit('compact failed')
     done = clone(live, f'{WORK}/done')
-    say('RESULT straight after compacting, failed starts in 15 tries on the same folder:', [one(clone(done, f'{WORK}/try'), 60, f'after compacting, copy {i}') for i in range(15)])
+    say('RESULT straight after compacting, v2.0.51, failed starts on 15 fresh copies:', same(done, 15, 'after compacting'))
+    say('RESULT straight after compacting, no-search build, failed starts on 5 fresh copies:', same(done, 5, 'after compacting, no search', binary=NOSEARCH))
     say('RESULT after compacting, one folder restarted 10 times:', [one(live, 60, f'after compacting, restart {i}', 60 if i == 0 else 0) for i in range(10)])
     rnd = rounds(live, 12, 'after compacting', rnd)
     shutil.rmtree(f'{WORK}/try')
