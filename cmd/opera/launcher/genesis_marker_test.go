@@ -185,3 +185,28 @@ func TestGenesisMarkerBeforePresetSelection(t *testing.T) {
 		})
 	}
 }
+
+// export genesis and prune-state remove the datadir's tmp. An interrupted db
+// transform can leave the only copy of a store there.
+func TestTransformLeftoversStopCommands(t *testing.T) {
+	for _, args := range [][]string{{"export", "genesis", "dry-run"}, {"snapshot", "prune-state"}} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			dir := t.TempDir()
+			store := filepath.Join(dir, "tmp", "leveldb-drc", "gossip")
+			require.NoError(t, os.MkdirAll(store, 0700))
+			kept := filepath.Join(store, "CURRENT")
+			require.NoError(t, os.WriteFile(kept, []byte("only copy"), 0600))
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			cmd := osexec.CommandContext(ctx, os.Args[0], append([]string{"--datadir", dir}, args...)...)
+			cmd.Args[0] = "opera-test"
+			out, err := cmd.CombinedOutput()
+			var exit *osexec.ExitError
+			require.ErrorAs(t, err, &exit, "%s", out)
+			require.Contains(t, string(out), "interrupted db transform")
+			content, err := os.ReadFile(kept)
+			require.NoError(t, err)
+			require.Equal(t, "only copy", string(content))
+		})
+	}
+}

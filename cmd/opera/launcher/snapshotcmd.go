@@ -202,6 +202,10 @@ eth_getTransaction will fail for the pruned block range.
 
 func pruneState(ctx *cli.Context) error {
 	cfg := makeAllConfigs(ctx)
+	tmpDir := path.Join(cfg.Node.DataDir, "tmp")
+	if err := integration.CheckNoTransformLeftovers(tmpDir); err != nil {
+		return err
+	}
 	rawDbs := makeDirectDBsProducer(cfg)
 	gdb := makeGossipStore(rawDbs, cfg)
 	defer gdb.Close()
@@ -210,10 +214,6 @@ func pruneState(ctx *cli.Context) error {
 		return errors.New("failed to open snapshot tree: genesis is not written")
 	}
 
-	tmpDir := path.Join(cfg.Node.DataDir, "tmp")
-	if err := integration.CheckNoTransformLeftovers(tmpDir); err != nil {
-		return err
-	}
 	_ = os.MkdirAll(tmpDir, 0700)
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 

@@ -92,6 +92,28 @@ func TestGenesisStartChild(t *testing.T) {
 		valid := startupGenesis(t)
 		startAndClose(t, dir, &valid, cfg)
 		return
+	case "core-outside", "evm-outside":
+		cfg := startupConfig(flag.Arg(1))
+		reqs := []string{"gossip", "lachesis"}
+		if flag.Arg(2) == "evm-outside" {
+			reqs = []string{"evm/M"}
+		}
+		for _, req := range reqs {
+			route := cfg.DBs.Routing.Table[req]
+			if route.Type == "" {
+				route.Type = cfg.DBs.Routing.Table[""].Type
+			}
+			name := "missing-" + req
+			if flag.Arg(2) == "evm-outside" {
+				name = "main"
+			}
+			route.Name, err = filepath.Rel(filepath.Join(dir, string(route.Type)), filepath.Join(root, "other", name))
+			require.NoError(t, err)
+			cfg.DBs.Routing.Table[req] = route
+		}
+		valid := startupGenesis(t)
+		startAndClose(t, dir, &valid, cfg)
+		return
 	case "delayed":
 		// The other start finished between the empty-directory check and
 		// exclusive marker creation. Resume with the stale first-launch flag.
@@ -863,4 +885,38 @@ func TestCheckNoTransformLeftovers(t *testing.T) {
 	require.NoError(t, CheckNoTransformLeftovers(tmp))
 	require.NoError(t, os.Mkdir(filepath.Join(tmp, "leveldb-drc", "gossip"), 0700))
 	require.ErrorContains(t, CheckNoTransformLeftovers(tmp), "interrupted db transform")
+}
+
+// A chaindata with only a stray file, as a wrongly mounted disk can be, never
+// gets genesis and nothing is written to a store outside.
+func TestGenesisStrayFileWithPathRoutes(t *testing.T) {
+	for _, backend := range []string{"leveldb", "pebble"} {
+		for _, tc := range []struct{ mode, message string }{
+			// Every core store outside, and none of them there.
+			{"core-outside", "is missing or empty"},
+			// One store outside, and it is there.
+			{"evm-outside", "holds no database"},
+		} {
+			t.Run(backend+"/"+tc.mode, func(t *testing.T) {
+				root := t.TempDir()
+				dir := filepath.Join(root, "chaindata")
+				require.NoError(t, os.MkdirAll(filepath.Join(dir, "lost+found"), 0700))
+				if tc.mode == "evm-outside" {
+					cache := func(string) (int, int) { return 8 << 20, 64 }
+					p := leveldb.NewProducer(filepath.Join(root, "other"), cache)
+					if backend == "pebble" {
+						p = pebble.NewProducer(filepath.Join(root, "other"), cache)
+					}
+					db, err := p.OpenDB("main")
+					require.NoError(t, err)
+					require.NoError(t, db.Put([]byte("original"), []byte("outside store")))
+					require.NoError(t, db.Close())
+				}
+				before := startupTree(t, root)
+				out := refusedStart(t, dir, backend, tc.mode)
+				require.Contains(t, out, tc.message)
+				require.True(t, maps.Equal(before, startupTree(t, root)), "the refused start changed a file")
+			})
+		}
+	}
 }
