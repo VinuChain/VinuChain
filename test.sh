@@ -1,25 +1,30 @@
 set -u
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq; apt-get install -yqq needrestart hello unattended-upgrades >/dev/null 2>&1; dpkg-query -W needrestart
-cat /etc/apt/apt.conf.d/99needrestart; grep -v '^#' /usr/lib/needrestart/apt-pinvoke
-L=/usr/lib/x86_64-linux-gnu
-echo 'int zz(void){return 1;}' >/tmp/z.c; echo '#include <unistd.h>
-int zz(void);int main(){for(;;)sleep(zz());}' >/tmp/m.c
-gcc -shared -fPIC -o $L/libzz.so /tmp/z.c; gcc -o /usr/local/bin/zzd /tmp/m.c -L$L -lzz
-U="vinu-opera vinu-validator-v1 vinu-skandha other-test"
-for u in $U; do printf '[Unit]\nDescription=%s\n[Service]\nExecStart=/usr/local/bin/zzd\nRestart=always\n[Install]\nWantedBy=multi-user.target\n' $u >/etc/systemd/system/$u.service; done
-systemctl daemon-reload
-pids() { for u in $U; do printf '%s=%s ' $u "$(systemctl show -p MainPID --value $u)"; done; echo; }
-fresh() { systemctl restart $U; sleep 1; cp $L/libzz.so $L/libzz.new; mv $L/libzz.new $L/libzz.so; }
-round() {
-  echo "=== $1"; fresh; echo "before: $(pids)"
-  echo "-- list"; needrestart -b -r l 2>&1 | grep -E 'vinu|other-test|KSTA'; echo "-- list, normal view"; needrestart -r l -l 2>&1 | grep -E 'vinu|other-test|Restart|defer|restart'
-  echo "-- package install as the nightly job does it"; apt-get install -y --reinstall hello 2>&1 | grep -E 'vinu|other-test|Restart|restart|defer|Setting up'; sleep 1; echo "after install: $(pids)"
-  echo "-- automatic mode"; needrestart -r a -l 2>&1 | grep -E 'vinu|other-test|Restart|defer|restart'; sleep 1; echo "after automatic: $(pids)"
+apt-get update -qq; apt-get install -yqq needrestart >/dev/null 2>&1; dpkg-query -W needrestart
+check() {
+perl -e 'our %nrconf; do "/etc/needrestart/needrestart.conf" or die "config: $@$!";
+  for my $s (@ARGV) { my ($r) = grep { $s =~ /$_/ } keys %{$nrconf{override_rc}};
+    print "$s: ", (defined $r && !$nrconf{override_rc}{$r} ? "left alone" : "may be restarted"), "\n" }' \
+  vinu-opera.service vinu-validator-v1.service vinu-skandha.service cron.service
 }
-round "WITHOUT the file"
-install -m 0644 vinu.conf /etc/needrestart/conf.d/vinu.conf; perl -c /etc/needrestart/conf.d/vinu.conf
-round "WITH the file"
-echo "-- does apt still upgrade other packages?"; apt-get -s upgrade | tail -1; unattended-upgrade --dry-run -v 2>&1 | tail -4; echo "exit $?"
+echo "== before"; check
+echo "== install"; bash -c 'set -eu
+test ! -e /etc/needrestart/conf.d/vinu.conf
+base64 -w0 vinu.conf | base64 -d > /tmp/vinu.conf
+perl -c /tmp/vinu.conf          # must say "syntax OK"
+install -o root -g root -m 0644 /tmp/vinu.conf /etc/needrestart/conf.d/vinu.conf
+rm /tmp/vinu.conf
+sha256sum /etc/needrestart/conf.d/vinu.conf   # must match the file in this repo
+'; sha256sum vinu.conf; ls -l /etc/needrestart/conf.d
+echo "== after"; check
+needrestart -r l -l | head -20
+echo "== second install must stop"; bash -c 'set -eu
+test ! -e /etc/needrestart/conf.d/vinu.conf
+base64 -w0 vinu.conf | base64 -d > /tmp/vinu.conf
+perl -c /tmp/vinu.conf          # must say "syntax OK"
+install -o root -g root -m 0644 /tmp/vinu.conf /etc/needrestart/conf.d/vinu.conf
+rm /tmp/vinu.conf
+sha256sum /etc/needrestart/conf.d/vinu.conf   # must match the file in this repo
+'; echo "exit $?"
 rm /etc/needrestart/conf.d/vinu.conf
-round "file removed again"
+echo "== undone"; check
