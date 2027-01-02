@@ -201,7 +201,11 @@ eth_getTransaction will fail for the pruned block range.
 
 func pruneState(ctx *cli.Context) error {
 	cfg := makeAllConfigs(ctx)
-	rawDbs := makeDirectDBsProducer(cfg)
+	if err := checkOldTransformDir(cfg.Node.DataDir); err != nil {
+		return err
+	}
+	rawDbs, unlock := makeDirectDBsProducer(cfg)
+	defer unlock()
 	gdb := makeGossipStore(rawDbs, cfg)
 	defer gdb.Close()
 
@@ -268,7 +272,8 @@ func pruneState(ctx *cli.Context) error {
 
 func verifyState(ctx *cli.Context) error {
 	cfg := makeAllConfigs(ctx)
-	rawDbs := makeDirectDBsProducer(cfg)
+	rawDbs, unlock := makeDirectDBsProducer(cfg)
+	defer unlock()
 	gdb := makeGossipStore(rawDbs, cfg)
 	defer gdb.Close()
 
@@ -310,7 +315,8 @@ func verifyState(ctx *cli.Context) error {
 // contract codes are present.
 func traverseState(ctx *cli.Context) error {
 	cfg := makeAllConfigs(ctx)
-	rawDbs := makeDirectDBsProducer(cfg)
+	rawDbs, unlock := makeDirectDBsProducer(cfg)
+	defer unlock()
 	gdb := makeGossipStore(rawDbs, cfg)
 	defer gdb.Close()
 
@@ -401,7 +407,8 @@ func traverseState(ctx *cli.Context) error {
 // but it will check each trie node.
 func traverseRawState(ctx *cli.Context) error {
 	cfg := makeAllConfigs(ctx)
-	rawDbs := makeDirectDBsProducer(cfg)
+	rawDbs, unlock := makeDirectDBsProducer(cfg)
+	defer unlock()
 	gdb := makeGossipStore(rawDbs, cfg)
 	defer gdb.Close()
 
@@ -520,7 +527,8 @@ func traverseRawState(ctx *cli.Context) error {
 
 func pruneGossip(ctx *cli.Context) error {
 	cfg := makeAllConfigs(ctx)
-	rawDbs := makeDirectDBsProducer(cfg)
+	rawDbs, unlock := makeDirectDBsProducer(cfg)
+	defer unlock()
 	gdb := makeGossipStore(rawDbs, cfg)
 	defer gdb.Close()
 
@@ -548,7 +556,8 @@ func pruneGossip(ctx *cli.Context) error {
 
 func pruneReceipts(ctx *cli.Context) error {
 	cfg := makeAllConfigs(ctx)
-	rawDbs := makeDirectDBsProducer(cfg)
+	rawDbs, unlock := makeDirectDBsProducer(cfg)
+	defer unlock()
 	gdb := makeGossipStore(rawDbs, cfg)
 	defer gdb.Close()
 

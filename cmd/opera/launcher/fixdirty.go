@@ -1,7 +1,9 @@
 package launcher
 
 import (
+	"errors"
 	"fmt"
+	"path"
 	"time"
 
 	"github.com/Fantom-foundation/lachesis-base/abft"
@@ -11,6 +13,7 @@ import (
 	"github.com/Fantom-foundation/lachesis-base/kvdb"
 	"github.com/Fantom-foundation/lachesis-base/kvdb/batched"
 	"github.com/Fantom-foundation/lachesis-base/kvdb/flushable"
+	"github.com/Fantom-foundation/lachesis-base/kvdb/multidb"
 	"github.com/ethereum/go-ethereum/cmd/utils"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/rlp"
@@ -30,6 +33,15 @@ func healDirty(ctx *cli.Context) error {
 		utils.Fatalf("Add --experimental flag")
 	}
 	cfg := makeAllConfigs(ctx)
+	chaindataDir := path.Join(cfg.Node.DataDir, "chaindata")
+	unlock, err := integration.LockChaindata(chaindataDir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := integration.CheckTransformFinished(chaindataDir); err != nil {
+		return err
+	}
 
 	log.Info("Opening databases")
 	dbTypes := makeUncheckedDBsProducers(cfg)
@@ -61,21 +73,31 @@ func healDirty(ctx *cli.Context) error {
 		return mustOpenDB(multiProducer, fmt.Sprintf("lachesis-%d", epoch))
 	}
 	cdb := abft.NewStore(cMainDb, cGetEpochDB, panics("Lachesis store"), cfg.LachesisStore)
-	err = cdb.ApplyGenesis(&abft.Genesis{
+	return finishHeal(cdb, &abft.Genesis{
 		Epoch:      epochState.Epoch,
 		Validators: epochState.Validators,
-	})
-	if err != nil {
-		return fmt.Errorf("failed to init consensus database: %v", err)
+	}, dbTypes)
+}
+
+func finishHeal(cdb *abft.Store, genesis *abft.Genesis, dbTypes map[multidb.TypeName]kvdb.IterableDBProducer) error {
+	applyErr := cdb.ApplyGenesis(genesis)
+	closeErr := cdb.Close()
+	if applyErr != nil {
+		applyErr = fmt.Errorf("failed to init consensus database: %w", applyErr)
 	}
-	_ = cdb.Close()
+	if closeErr != nil {
+		closeErr = fmt.Errorf("failed to close consensus database: %w", closeErr)
+	}
+	if err := errors.Join(applyErr, closeErr); err != nil {
+		return err
+	}
 
 	log.Info("Clearing DBs dirty flags")
 	id := bigendian.Uint64ToBytes(uint64(time.Now().UnixNano()))
 	for typ, producer := range dbTypes {
 		err := clearDirtyFlags(id, producer)
 		if err != nil {
-			return fmt.Errorf("failed to write clean FlushID for type %s: %v", typ, err)
+			return fmt.Errorf("failed to write clean FlushID for type %s: %w", typ, err)
 		}
 	}
 
@@ -139,23 +161,26 @@ func getLastEpochWithState(gdb *gossip.Store, epochsToTry idx.Epoch) (epochIdx i
 	return 0, nil, nil
 }
 
-func eraseTable(name string, producer kvdb.IterableDBProducer) error {
+func eraseTable(name string, producer kvdb.IterableDBProducer) (err error) {
 	log.Info("Cleaning table", "name", name)
-	db, err := producer.OpenDB(name)
+	store, err := producer.OpenDB(name)
 	if err != nil {
-		return fmt.Errorf("unable to open DB %s; %s", name, err)
+		return fmt.Errorf("unable to open DB %s: %w", name, err)
 	}
-	db = batched.Wrap(db)
-	defer func() { _ = db.Close() }()
+	// A failed batch must not be retried by Close or leave a store open.
+	defer func() { err = errors.Join(err, store.Close()) }()
+	db := batched.Wrap(store)
 	it := db.NewIterator(nil, nil)
 	defer it.Release()
 	for it.Next() {
-		err := db.Delete(it.Key())
-		if err != nil {
+		if err := db.Delete(it.Key()); err != nil {
 			return err
 		}
 	}
-	return nil
+	if err := it.Error(); err != nil {
+		return err
+	}
+	return db.Flush()
 }
 
 // clearDirtyFlags - writes the CleanPrefix into all databases
@@ -167,12 +192,18 @@ func clearDirtyFlags(id []byte, rawProducer kvdb.IterableDBProducer) error {
 			return err
 		}
 
-		err = db.Put(integration.FlushIDKey, append([]byte{flushable.CleanPrefix}, id...))
-		if err != nil {
-			return fmt.Errorf("failed to write CleanPrefix for %s: %v", name, err)
+		writeErr := db.Put(integration.FlushIDKey, append([]byte{flushable.CleanPrefix}, id...))
+		closeErr := db.Close()
+		if writeErr != nil {
+			writeErr = fmt.Errorf("failed to write CleanPrefix for %s: %w", name, writeErr)
+		}
+		if closeErr != nil {
+			closeErr = fmt.Errorf("failed to close %s: %w", name, closeErr)
+		}
+		if err := errors.Join(writeErr, closeErr); err != nil {
+			return err
 		}
 		log.Info("Database set clean", "name", name)
-		_ = db.Close()
 	}
 	return nil
 }

@@ -134,12 +134,20 @@ func migrate(dbs kvdb.FlushableDBProducer, cfg Configs) error {
 	return nil
 }
 
-func CheckStateInitialized(chaindataDir string, cfg DBsConfig) error {
+func CheckStateInitialized(chaindataDir string, cfg DBsConfig) (err error) {
+	if err := CheckTransformFinished(chaindataDir); err != nil {
+		return err
+	}
 	if isInterrupted(chaindataDir) {
 		return errors.New("genesis processing isn't finished")
 	}
-	runtimeProducers, runtimeScopedProducers := SupportedDBs(chaindataDir, cfg.RuntimeCache)
-	dbs, err := MakeMultiProducer(runtimeProducers, runtimeScopedProducers, cfg.Routing)
+	raw := rawDBs(chaindataDir, cfg.RuntimeCache)
+	for typ, producer := range raw {
+		checked := &checkProducer{IterableDBProducer: producer}
+		defer checked.closeRemaining(&err)
+		raw[typ] = checked
+	}
+	dbs, err := MakeMultiProducer(raw, scopedDBs(raw), cfg.Routing)
 	if err != nil {
 		return err
 	}
@@ -159,7 +167,9 @@ func compactDB(typ multidb.TypeName, name string, producer kvdb.DBProducer) erro
 func makeEngine(chaindataDir string, g *genesis.Genesis, genesisProc bool, cfg Configs) (*abft.Lachesis, *vecmt.Index, *gossip.Store, *abft.Store, gossip.BlockProc, func() error, error) {
 	// Genesis processing
 	if genesisProc {
-		setGenesisProcessing(chaindataDir)
+		if err := setGenesisProcessing(chaindataDir); err != nil {
+			return nil, nil, nil, nil, gossip.BlockProc{}, nil, fmt.Errorf("failed to mark genesis processing: %w", err)
+		}
 		// use increased DB cache for genesis processing
 		genesisProducers, _ := SupportedDBs(chaindataDir, cfg.DBs.GenesisCache)
 		if g == nil {
@@ -169,13 +179,15 @@ func makeEngine(chaindataDir string, g *genesis.Genesis, genesisProc bool, cfg C
 		if err != nil {
 			return nil, nil, nil, nil, gossip.BlockProc{}, nil, fmt.Errorf("failed to make DB multi-producer: %v", err)
 		}
-		err = applyGenesis(dbs, *g, cfg)
-		if err != nil {
-			_ = dbs.Close()
-			return nil, nil, nil, nil, gossip.BlockProc{}, nil, fmt.Errorf("failed to apply genesis state: %v", err)
+		if err := applyGenesis(dbs, *g, cfg); err != nil {
+			return nil, nil, nil, nil, gossip.BlockProc{}, nil, fmt.Errorf("failed to apply genesis state: %w", errors.Join(err, dbs.Close()))
 		}
-		_ = dbs.Close()
-		setGenesisComplete(chaindataDir)
+		if err := dbs.Close(); err != nil {
+			return nil, nil, nil, nil, gossip.BlockProc{}, nil, fmt.Errorf("failed to close genesis databases: %w", err)
+		}
+		if err := setGenesisComplete(chaindataDir); err != nil {
+			return nil, nil, nil, nil, gossip.BlockProc{}, nil, fmt.Errorf("failed to clear genesis marker: %w", err)
+		}
 	}
 	// Compact DBs after first launch
 	if genesisProc {
@@ -270,6 +282,14 @@ func MakeEngine(chaindataDir string, g *genesis.Genesis, cfg Configs) (*abft.Lac
 	if cfg.DBs.MigrationMode != "reformat" && cfg.DBs.MigrationMode != "rebuild" && cfg.DBs.MigrationMode != "" {
 		utils.Fatalf("MigrationMode must be 'reformat' or 'rebuild'")
 	}
+	unlock, err := LockChaindata(chaindataDir)
+	if err != nil {
+		utils.Fatalf("Failed to make engine: %v", err)
+	}
+	if err := CheckTransformFinished(chaindataDir); err != nil {
+		utils.Fatalf("Failed to make engine: %v", err)
+	}
+	warnTransformLeftover(chaindataDir)
 	if !isEmpty(path.Join(chaindataDir, "gossip")) {
 		MakeDBDirs(chaindataDir)
 		genesisProducers, _ := SupportedDBs(chaindataDir, cfg.DBs.GenesisCache)
@@ -284,14 +304,18 @@ func MakeEngine(chaindataDir string, g *genesis.Genesis, cfg Configs) (*abft.Lac
 		}
 	}
 
-	dropAllDBsIfInterrupted(chaindataDir)
+	if err := dropAllDBsIfInterrupted(chaindataDir); err != nil {
+		utils.Fatalf("Failed to clean up an interrupted first start: %v", err)
+	}
 	firstLaunch := FirstLaunchPending(chaindataDir)
 	MakeDBDirs(chaindataDir)
 
 	engine, vecClock, gdb, cdb, blockProc, closeDBs, err := makeEngine(chaindataDir, g, firstLaunch, cfg)
 	if err != nil {
 		if firstLaunch {
-			dropAllDBs(chaindataDir)
+			if dropErr := dropAllDBs(chaindataDir); dropErr != nil {
+				log.Error("Failed to clean up after a failed first start", "err", dropErr)
+			}
 		}
 		utils.Fatalf("Failed to make engine: %v", err)
 	}
@@ -304,7 +328,10 @@ func MakeEngine(chaindataDir string, g *genesis.Genesis, cfg Configs) (*abft.Lac
 		log.Info("Genesis is already written", "name", rules.Name, "id", rules.NetworkID, "genesis", genesisID.String())
 	}
 
-	return engine, vecClock, gdb, cdb, blockProc, closeDBs
+	return engine, vecClock, gdb, cdb, blockProc, func() error {
+		defer unlock()
+		return closeDBs()
+	}
 }
 
 // SetAccountKey sets key into accounts manager and unlocks it with pswd.

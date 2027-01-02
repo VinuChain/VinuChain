@@ -53,7 +53,8 @@ func importTxTraces(ctx *cli.Context) error {
 
 	cfg := makeAllConfigs(ctx)
 
-	rawDbs := makeDirectDBsProducer(cfg)
+	rawDbs, unlock := makeDirectDBsProducer(cfg)
+	defer unlock()
 	gdb, err := makeGossipStoreTrace(rawDbs, cfg)
 	if err != nil {
 		log.Crit("DB opening error", "datadir", cfg.Node.DataDir, "err", err)
@@ -114,7 +115,8 @@ func importTxTraces(ctx *cli.Context) error {
 func deleteTxTraces(ctx *cli.Context) error {
 	cfg := makeAllConfigs(ctx)
 
-	rawDbs := makeDirectDBsProducer(cfg)
+	rawDbs, unlock := makeDirectDBsProducer(cfg)
+	defer unlock()
 	gdb, err := makeGossipStoreTrace(rawDbs, cfg)
 	if err != nil {
 		log.Crit("DB opening error", "datadir", cfg.Node.DataDir, "err", err)
@@ -154,7 +156,8 @@ func exportTxTraces(ctx *cli.Context) error {
 
 	cfg := makeAllConfigs(ctx)
 
-	rawDbs := makeDirectDBsProducer(cfg)
+	rawDbs, unlock := makeDirectDBsProducer(cfg)
+	defer unlock()
 	gdb, err := makeGossipStoreTrace(rawDbs, cfg)
 	if err != nil {
 		log.Crit("DB opening error", "datadir", cfg.Node.DataDir, "err", err)

@@ -55,6 +55,13 @@ will compact all databases under datadir's chaindata.
 				Description: `
 opera db transform
 will migrate tables layout according to the configuration.
+Stop the node and make a backup of the data directory first. The command needs
+free space for a second copy of the databases, which it writes to the folder
+chaindata/transform. If interrupted, run the same command again with the same
+--db.preset. If there is a saved plan, the command finishes it and stops.
+Keep the working folder until the command finishes.
+If an existing transform-probe blocks the command, preserve it and check its
+contents before moving it aside and retrying.
 `,
 			},
 			{
@@ -97,11 +104,21 @@ func makeUncheckedCachedDBsProducers(chaindataDir string) map[multidb.TypeName]k
 	return wrappedDbTypes
 }
 
-func makeCheckedDBsProducers(cfg *config) map[multidb.TypeName]kvdb.IterableDBProducer {
-	if err := integration.CheckStateInitialized(path.Join(cfg.Node.DataDir, "chaindata"), cfg.DBs); err != nil {
-		utils.Fatalf(err.Error())
+// The caller must defer unlock before opening databases so it runs after all
+// database handles and any temporary files have been closed.
+func makeCheckedDBsProducers(cfg *config) (map[multidb.TypeName]kvdb.IterableDBProducer, func()) {
+	chaindataDir := path.Join(cfg.Node.DataDir, "chaindata")
+	unlock, err := integration.LockChaindata(chaindataDir)
+	if err != nil {
+		utils.Fatalf("%v", err)
 	}
-	return makeUncheckedDBsProducers(cfg)
+	if err := integration.CheckStateInitialized(chaindataDir, cfg.DBs); err != nil {
+		// Keep the lock even while reporting an initialization or close
+		// failure. Fatalf exits the process, which releases the lock.
+		defer unlock()
+		utils.Fatalf("%v", err)
+	}
+	return makeUncheckedDBsProducers(cfg), unlock
 }
 
 func makeDirectDBsProducerFrom(dbsList map[multidb.TypeName]kvdb.IterableDBProducer, cfg *config) kvdb.FullDBProducer {
@@ -112,9 +129,9 @@ func makeDirectDBsProducerFrom(dbsList map[multidb.TypeName]kvdb.IterableDBProdu
 	return multiRawDbs
 }
 
-func makeDirectDBsProducer(cfg *config) kvdb.FullDBProducer {
-	dbsList := makeCheckedDBsProducers(cfg)
-	return makeDirectDBsProducerFrom(dbsList, cfg)
+func makeDirectDBsProducer(cfg *config) (kvdb.FullDBProducer, func()) {
+	dbsList, unlock := makeCheckedDBsProducers(cfg)
+	return makeDirectDBsProducerFrom(dbsList, cfg), unlock
 }
 
 func makeGossipStore(producer kvdb.FlushableDBProducer, cfg *config) *gossip.Store {
@@ -125,7 +142,8 @@ func compact(ctx *cli.Context) error {
 
 	cfg := makeAllConfigs(ctx)
 
-	producers := makeCheckedDBsProducers(cfg)
+	producers, unlock := makeCheckedDBsProducers(cfg)
+	defer unlock()
 	for typ, p := range producers {
 		for _, name := range p.Names() {
 			if err := compactDB(typ, name, p); err != nil {

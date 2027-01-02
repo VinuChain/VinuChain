@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"fmt"
 	"io"
 	"os"
 	"path"
@@ -40,6 +41,11 @@ type DBsCacheConfig struct {
 }
 
 func SupportedDBs(chaindataDir string, cfg DBsCacheConfig) (map[multidb.TypeName]kvdb.IterableDBProducer, map[multidb.TypeName]kvdb.FullDBProducer) {
+	raw := rawDBs(chaindataDir, cfg)
+	return raw, scopedDBs(raw)
+}
+
+func rawDBs(chaindataDir string, cfg DBsCacheConfig) map[multidb.TypeName]kvdb.IterableDBProducer {
 	if chaindataDir == "inmemory" || chaindataDir == "" {
 		var mkdirErr error
 		chaindataDir, mkdirErr = os.MkdirTemp("", "opera-tmp")
@@ -69,20 +75,24 @@ func SupportedDBs(chaindataDir string, cfg DBsCacheConfig) (map[multidb.TypeName
 	}
 
 	return map[multidb.TypeName]kvdb.IterableDBProducer{
-			"leveldb-fsh": leveldbFsh,
-			"leveldb-flg": leveldbFlg,
-			"leveldb-drc": leveldbDrc,
-			"pebble-fsh":  pebbleFsh,
-			"pebble-flg":  pebbleFlg,
-			"pebble-drc":  pebbleDrc,
-		}, map[multidb.TypeName]kvdb.FullDBProducer{
-			"leveldb-fsh": flushable.NewSyncedPool(leveldbFsh, FlushIDKey),
-			"leveldb-flg": flaggedproducer.Wrap(leveldbFlg, FlushIDKey),
-			"leveldb-drc": &DummyScopedProducer{leveldbDrc},
-			"pebble-fsh":  asyncflushproducer.Wrap(flushable.NewSyncedPool(pebbleFsh, FlushIDKey), 200000),
-			"pebble-flg":  flaggedproducer.Wrap(pebbleFlg, FlushIDKey),
-			"pebble-drc":  &DummyScopedProducer{pebbleDrc},
-		}
+		"leveldb-fsh": leveldbFsh,
+		"leveldb-flg": leveldbFlg,
+		"leveldb-drc": leveldbDrc,
+		"pebble-fsh":  pebbleFsh,
+		"pebble-flg":  pebbleFlg,
+		"pebble-drc":  pebbleDrc,
+	}
+}
+
+func scopedDBs(raw map[multidb.TypeName]kvdb.IterableDBProducer) map[multidb.TypeName]kvdb.FullDBProducer {
+	return map[multidb.TypeName]kvdb.FullDBProducer{
+		"leveldb-fsh": flushable.NewSyncedPool(raw["leveldb-fsh"], FlushIDKey),
+		"leveldb-flg": flaggedproducer.Wrap(raw["leveldb-flg"], FlushIDKey),
+		"leveldb-drc": &DummyScopedProducer{raw["leveldb-drc"]},
+		"pebble-fsh":  asyncflushproducer.Wrap(flushable.NewSyncedPool(raw["pebble-fsh"], FlushIDKey), 200000),
+		"pebble-flg":  flaggedproducer.Wrap(raw["pebble-flg"], FlushIDKey),
+		"pebble-drc":  &DummyScopedProducer{raw["pebble-drc"]},
+	}
 }
 
 func dbCacheFdlimit(cfg DBsCacheConfig) (func(string) (int, int), error) {
@@ -128,15 +138,70 @@ func isEmpty(dir string) bool {
 	return err == io.EOF
 }
 
-func dropAllDBs(chaindataDir string) {
-	_ = os.RemoveAll(chaindataDir)
+// Keep the root, its aliases and the held lock intact. Check the complete
+// directory before deleting any database, and remove the retry marker last.
+func dropAllDBs(chaindataDir string) error {
+	info, err := os.Lstat(chaindataDir)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("refusing to clean up linked chaindata %s. Check the target before retrying from its real directory", chaindataDir)
+	}
+	entries, err := os.ReadDir(chaindataDir)
+	if err != nil {
+		return err
+	}
+	var dirs []string
+	haveMarker := false
+	for _, entry := range entries {
+		name := path.Join(chaindataDir, entry.Name())
+		switch {
+		case isDBDirectory(entry):
+			dirs = append(dirs, name)
+		case entry.Name() == chaindataLock || entry.Name() == "unfinished":
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			if !info.Mode().IsRegular() || info.Size() != 0 {
+				return fmt.Errorf("expected an empty regular file at %s during genesis cleanup", name)
+			}
+			if entry.Name() == "unfinished" {
+				haveMarker = true
+			}
+		default:
+			return fmt.Errorf("unexpected entry %s during genesis cleanup. Preserve the directory and check its contents", name)
+		}
+	}
+	// Compaction or migration can fail after the initial marker was removed.
+	// Restore it before deleting any data so an interrupted cleanup is retried.
+	if !haveMarker {
+		if err := setGenesisProcessing(chaindataDir); err != nil {
+			return fmt.Errorf("failed to mark genesis cleanup: %w", err)
+		}
+	}
+	for _, dir := range dirs {
+		// A database type directory may itself be a mount point.
+		children, err := os.ReadDir(dir)
+		if err != nil {
+			return err
+		}
+		for _, child := range children {
+			if err := os.RemoveAll(path.Join(dir, child.Name())); err != nil {
+				return err
+			}
+		}
+	}
+	return setGenesisComplete(chaindataDir)
 }
 
-func dropAllDBsIfInterrupted(chaindataDir string) {
+func dropAllDBsIfInterrupted(chaindataDir string) error {
 	if isInterrupted(chaindataDir) {
 		log.Info("Restarting genesis processing")
-		dropAllDBs(chaindataDir)
+		return dropAllDBs(chaindataDir)
 	}
+	return nil
 }
 
 type GossipStoreAdapter struct {

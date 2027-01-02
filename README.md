@@ -92,6 +92,46 @@ $ opera --your-favourite-flags dumpconfig
 
 `--tracenode` enables transaction trace recording. `--tracenode=false` disables it, even if `[OperaStore]` sets `TraceTransactions = true`. Earlier versions enabled recording whenever the flag was present.
 
+### Changing the database layout
+
+Stop the node and any other commands using the databases. Back up the entire data directory
+and leave room on the `chaindata` filesystem for a second copy. For example, to switch to
+`pbl-1`, run
+
+```shell
+$ opera --datadir /path/to/datadir --db.preset pbl-1 db transform
+```
+
+Keep the same preset when starting the node. If the transform stops, keep
+`chaindata/transform` and rerun the same command. If `chaindata/transform/plan.json` exists,
+the command finishes that plan and exits. The node and other database commands refuse
+to open the databases while the plan exists.
+
+If the plan is gone but the command could not confirm its removal, the new layout is
+in place. Startup is possible. Rerun the same command with the same preset before
+starting the node so that the command can finish cleanup safely. If a saved plan
+disagrees with the databases, preserve the entire data directory and ask a maintainer
+to check it.
+
+If the command reports an existing `transform-probe`, preserve that entry. A stopped
+run can leave an empty probe in a database or its parent. Check the path and its
+contents before moving it aside, then retry with the same preset. Do not remove
+files from the saved plan or its copies.
+
+The node and database commands share the empty file `chaindata/.opera.lock`. Leave it
+in place, including when using a link to another drive. An interrupted first start
+will not clear a linked `chaindata`. Check the target and back it up before restarting
+through its real directory. The snapshot script also expects real directories so
+it can archive the data and check for a pending transform.
+
+On a failed first start, cleanup keeps the database type directories in place so
+they can remain mounted. Leave `chaindata/unfinished` in place if cleanup stops.
+The next start uses it to retry cleanup before applying genesis.
+
+If an older version left databases in `tmp`, preserve both `tmp` and `chaindata`. Either may
+contain the only complete copy of a database. Back up both and ask a maintainer for help
+before moving or deleting anything.
+
 ### Node management calls
 
 The `admin` module is only available over IPC, not over HTTP or WebSocket:

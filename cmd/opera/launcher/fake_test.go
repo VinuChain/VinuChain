@@ -10,6 +10,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/params"
 
+	"github.com/Fantom-foundation/go-opera/integration"
 	"github.com/Fantom-foundation/go-opera/integration/makefakegenesis"
 	"github.com/Fantom-foundation/go-opera/inter/validatorpk"
 )
@@ -30,6 +31,10 @@ func TestFakeNetFlag_NonValidator(t *testing.T) {
 	cli.SetTemplateFunc("apis", func() string { return ipcAPIs })
 
 	waitForEndpoint(t, filepath.Join(cli.Datadir, "opera.ipc"), 60*time.Second)
+	// The node is already running. A transform must still be excluded.
+	if err := integration.CheckTransform(filepath.Join(cli.Datadir, "chaindata")); err == nil || !strings.Contains(err.Error(), "Another opera process") {
+		t.Errorf("expected a busy database lock while the node is running, got %v", err)
+	}
 
 	// Verify the actual welcome message to the required template
 	cli.Expect(`
