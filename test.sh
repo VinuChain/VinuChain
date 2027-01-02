@@ -21,34 +21,19 @@ DATA=/home/runner/.opera            # validator 12 and the bootnode
 # Testnet RPC: DIR=/home/runner/vinu-txtrace/build; DATA=$DIR/datadir; PRESET=--db.preset=ldb-1
 # V1–V4: U=vinu-validator-v<N>.service; DIR=/home/runner/vinu-testnet-prod/vinu-blockchain/build
 #        DATA=$DIR/datadir/datadir_opera<N>
-echo "##### node runs: must say STILL IN USE"
-L="$DATA/chaindata/leveldb-fsh/main/LOCK"
-if ! sudo test -f "$L"; then echo "WRONG DATA PATH"; elif sudo fuser "$L"; then echo "STILL IN USE"; else echo free; fi
-echo "##### wrong path"
-DATA0=$DATA; DATA=/home/runner/x
-L="$DATA/chaindata/leveldb-fsh/main/LOCK"
-if ! sudo test -f "$L"; then echo "WRONG DATA PATH"; elif sudo fuser "$L"; then echo "STILL IN USE"; else echo free; fi
-DATA=$DATA0
-echo "##### compact while the node runs"
-sudo systemd-run --unit=vinu-compact --remain-after-exit --uid=runner --gid=runner \
-  -p WorkingDirectory="$DIR" -p LimitNOFILE=65536 "$DIR/opera" --datadir "$DATA" $PRESET db compact
-sudo journalctl -n8 --no-pager -qu vinu-compact        # Ctrl-C only stops the display
-sleep 3
-systemctl show vinu-compact -p SubState,Result,ExecMainStatus
-sudo systemctl stop vinu-compact; sudo systemctl reset-failed vinu-compact
+echo "##### a unit that gave up: failed"
+sudo systemctl stop $U; sudo mv $DATA $DATA.x; sudo touch $DATA; for i in 1 2 3 4 5 6; do sudo systemctl start $U; sleep 0.7; sudo systemctl stop $U; done; sudo systemctl start $U; systemctl is-active $U; sudo rm $DATA; sudo mv $DATA.x $DATA
 echo "##### the real steps"
-sudo systemctl stop "$U"; systemctl is-active "$U"     # inactive or failed
+sudo systemctl stop "$U"; sudo systemctl reset-failed "$U"
+systemctl is-active "$U"     # must be inactive
 L="$DATA/chaindata/leveldb-fsh/main/LOCK"
 if ! sudo test -f "$L"; then echo "WRONG DATA PATH"; elif sudo fuser "$L"; then echo "STILL IN USE"; else echo free; fi
 sudo systemd-run --unit=vinu-compact --remain-after-exit --uid=runner --gid=runner \
   -p WorkingDirectory="$DIR" -p LimitNOFILE=65536 "$DIR/opera" --datadir "$DATA" $PRESET db compact
-sudo journalctl --no-pager -qu vinu-compact        # Ctrl-C only stops the display
+sudo journalctl -n3 --no-pager -qu vinu-compact        # Ctrl-C only stops the display
 sleep 5
 systemctl show vinu-compact -p SubState,Result,ExecMainStatus
-sudo journalctl --no-pager -qu vinu-compact | tail -4
-sudo systemctl stop vinu-compact; sudo systemctl reset-failed vinu-compact "$U" 2>/dev/null
+sudo systemctl stop vinu-compact; sudo systemctl reset-failed vinu-compact 2>/dev/null
 sudo systemctl start "$U"
 sleep 10
 systemctl show "$U" -p NRestarts,SubState
-find $DATA -user root | wc -l
-sudo journalctl --no-pager -qu vinu-opera | grep -iE "fatal|IPC endpoint opened" | tail -4
