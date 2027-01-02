@@ -37,6 +37,7 @@ import (
 
 	"github.com/Fantom-foundation/go-opera/gossip/evmstore"
 	"github.com/Fantom-foundation/go-opera/gossip/evmstore/evmpruner"
+	"github.com/Fantom-foundation/go-opera/integration"
 )
 
 var (
@@ -210,6 +211,9 @@ func pruneState(ctx *cli.Context) error {
 	}
 
 	tmpDir := path.Join(cfg.Node.DataDir, "tmp")
+	if err := integration.CheckNoTransformLeftovers(tmpDir); err != nil {
+		return err
+	}
 	_ = os.MkdirAll(tmpDir, 0700)
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 

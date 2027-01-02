@@ -6,6 +6,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/Fantom-foundation/lachesis-base/hash"
 	"github.com/Fantom-foundation/lachesis-base/inter/dag"
@@ -17,6 +18,7 @@ import (
 	"github.com/Fantom-foundation/lachesis-base/kvdb/pebble"
 	"github.com/Fantom-foundation/lachesis-base/utils/fmtfilter"
 	"github.com/ethereum/go-ethereum/cmd/utils"
+	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/metrics"
 
 	"github.com/Fantom-foundation/go-opera/gossip"
@@ -53,22 +55,30 @@ func validDBName(name string) bool {
 	return filepath.IsLocal(name) && filepath.Base(name) == name && name != "." && !strings.ContainsRune(name, 0)
 }
 
-// Earlier releases accepted a path as a database name. The backends don't list
-// such a store, so it isn't part of the checks on chaindata.
-func isPathDBName(name string) bool {
-	return strings.ContainsAny(name, "/"+string(filepath.Separator)) && !strings.ContainsRune(name, 0)
+// Earlier releases also accepted a path, ".", ".." or no name at all as a
+// database name. The backends don't list such a store, so it isn't part of the
+// checks on chaindata.
+func isUnlistedDBName(name string) bool {
+	return !validDBName(name) && !strings.ContainsRune(name, 0)
 }
 
 type localDBProducer struct {
 	kvdb.IterableDBProducer
-	paths bool // chaindata already held data when the producer was made
+	unlisted bool     // chaindata already held data when the producer was made
+	warned   sync.Map // names
 }
 
 // Check the final name too. A formatted route can expand differently for
 // every request, while the backend lists only its immediate children.
 func (p *localDBProducer) OpenDB(name string) (kvdb.Store, error) {
-	if !validDBName(name) && (!p.paths || !isPathDBName(name)) {
-		return nil, fmt.Errorf("invalid database name %q: expected a single directory name", name)
+	if !validDBName(name) {
+		if !p.unlisted || !isUnlistedDBName(name) {
+			return nil, fmt.Errorf("invalid database name %q: expected a single directory name", name)
+		}
+		// A template can expand to such a name, which no check before can see.
+		if _, seen := p.warned.LoadOrStore(name, true); !seen {
+			log.Warn("Opening a database that isn't checked", "name", name)
+		}
 	}
 	return p.IterableDBProducer.OpenDB(name)
 }
@@ -86,10 +96,10 @@ func SupportedDBs(chaindataDir string, cfg DBsCacheConfig) (map[multidb.TypeName
 		utils.Fatalf("Failed to create DB cacher: %v", err)
 	}
 
-	// A path is only for data that exists: a first start must stay inside
-	// the directories that it can inspect.
+	// An unlisted store is only for data that exists: a first start must stay
+	// inside the directories that it can inspect.
 	state, err := inspectChainData(chaindataDir)
-	paths := err == nil && !state.Empty
+	unlisted := err == nil && !state.Empty
 
 	raw := make(map[multidb.TypeName]kvdb.IterableDBProducer, len(dbBackends))
 	for typ, create := range dbBackends {
@@ -97,7 +107,7 @@ func SupportedDBs(chaindataDir string, cfg DBsCacheConfig) (map[multidb.TypeName
 		if metrics.Enabled {
 			p = WrapDatabaseWithMetrics(p)
 		}
-		raw[typ] = &localDBProducer{IterableDBProducer: p, paths: paths}
+		raw[typ] = &localDBProducer{IterableDBProducer: p, unlisted: unlisted}
 	}
 	return raw, map[multidb.TypeName]kvdb.FullDBProducer{
 		"leveldb-fsh": flushable.NewSyncedPool(raw["leveldb-fsh"], FlushIDKey),

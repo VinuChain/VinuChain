@@ -163,9 +163,11 @@ func migrate(dbs kvdb.FlushableDBProducer, cfg Configs) error {
 }
 
 func CheckStateInitialized(chaindataDir string, cfg DBsConfig) error {
-	if _, err := CheckChainData(chaindataDir, cfg.Routing); err != nil {
+	state, err := CheckChainData(chaindataDir, cfg.Routing)
+	if err != nil {
 		return err
 	}
+	state.WarnUnchecked()
 	runtimeProducers, runtimeScopedProducers := SupportedDBs(chaindataDir, cfg.RuntimeCache)
 	dbs, err := MakeMultiProducer(runtimeProducers, runtimeScopedProducers, cfg.Routing)
 	if err != nil {
@@ -295,7 +297,7 @@ func MakeEngine(chaindataDir string, g *genesis.Genesis, cfg Configs) (*abft.Lac
 	if firstLaunch && cfg.GenesisInitError != nil {
 		utils.Fatalf("%v", cfg.GenesisInitError)
 	}
-	state.WarnPathRoutes()
+	state.WarnUnchecked()
 	// Legacy migration creates the routed stores itself.
 	if !firstLaunch && !state.legacy {
 		if err := checkPathGossipStore(chaindataDir, cfg.DBs.Routing); err != nil {

@@ -79,18 +79,25 @@ backend. Startup checks the configured routes and follows backend directory
 links for inspection. If a directory cannot be read, check its path, mount
 and permissions before retrying.
 
-Earlier releases also accepted a path as a database name. A data directory that
-already holds chain data keeps working with such a route, and the node warns at
-start with each one. The stores on a path aren't checked: a missing or dirty one
-isn't detected, as in earlier releases. If one is on another disk, make sure it
-is mounted before you start the node or run `db heal --experimental` or
-`export genesis`, because empty stores are otherwise created there. The node
-refuses to start if the `gossip` store on a path is missing or empty.
-`db heal --experimental` doesn't check or repair stores on a path.
+Earlier releases also accepted a path, `.`, `..` or no name at all as a database
+name. A data directory that already holds chain data keeps working with such a
+route, and the node warns about it. These stores, and store directories that are
+symbolic links, aren't checked: a missing or dirty one isn't detected, as in
+earlier releases. If one is on another disk, make sure it is mounted before you
+start the node or run any database command, because empty stores are otherwise
+created there. The node refuses to start if the `gossip` store on a path is
+missing or empty. `db heal --experimental` changes these stores like the others
+(it rolls `gossip` back and erases `lachesis` and the current epoch stores), but
+doesn't check or clear their dirty mark. Back them up first.
 
-A first start refuses a path. `db transform` refuses a configuration with a path,
-as it reads only the stores inside `chaindata`. For the same reason, don't use
-it to move data off a path: it doesn't see that store.
+A first start needs single directory names. `db transform` refuses a
+configuration with such a route, and a store that is a symbolic link, as it reads
+only the stores inside `chaindata`. For the same reason, don't use it to move
+data off a path: it doesn't see that store.
+
+`export genesis` and `snapshot prune-state` remove the data directory's `tmp`.
+They refuse to run while it holds databases that an interrupted `db transform`
+left there.
 
 If you find an `unfinished` marker, stop the nodes and back up both directories,
 including keystores and validator keys. Startup and database maintenance refuse

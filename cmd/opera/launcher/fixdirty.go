@@ -35,7 +35,7 @@ func healDirty(ctx *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	state.WarnPathRoutes("They aren't repaired either")
+	state.WarnUnchecked("db heal changes these stores like the others, but doesn't check or clear their dirty mark, so back them up first")
 
 	log.Info("Opening databases")
 	dbTypes := makeUncheckedDBsProducers(cfg)

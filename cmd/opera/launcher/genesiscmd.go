@@ -235,7 +235,7 @@ func exportGenesis(ctx *cli.Context) error {
 	if err != nil {
 		return err
 	}
-	state.WarnPathRoutes()
+	state.WarnUnchecked()
 	var excludeEvmDB kvdb.Store
 	if excludeEvmDBPath := ctx.String(EvmExportExclude.Name); len(excludeEvmDBPath) > 0 {
 		db, err := pebble.New(excludeEvmDBPath, 1024*opt.MiB, utils.MakeDatabaseHandles()/2, nil, nil)
@@ -263,8 +263,11 @@ func exportGenesis(ctx *cli.Context) error {
 		}
 	}
 
-	rawDbs := makeDirectDBsProducer(cfg)
 	tmpPath := path.Join(cfg.Node.DataDir, "tmp")
+	if err := integration.CheckNoTransformLeftovers(tmpPath); err != nil {
+		return err
+	}
+	rawDbs := makeDirectDBsProducer(cfg)
 	_ = os.RemoveAll(tmpPath)
 	defer func() { _ = os.RemoveAll(tmpPath) }()
 

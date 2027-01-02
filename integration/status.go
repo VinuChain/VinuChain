@@ -48,27 +48,31 @@ func FirstLaunchPending(chaindataDir string) bool {
 // ChainDataState is valid only after a successful inspection.
 type ChainDataState struct {
 	Empty bool
-	// PathRoutes lists the routes that name a store by a path.
+	// PathRoutes lists the routes that name a store which the backends don't list.
 	PathRoutes []string
-	legacy     bool
+	// Links lists the symbolic links among the stores. They aren't listed either.
+	Links  []string
+	legacy bool
+	data   bool // a backend directory or the legacy gossip holds something
 }
 
-// WarnPathRoutes says which stores the checks on chaindata don't cover. A
-// command can add what else it doesn't do for them.
-func (s ChainDataState) WarnPathRoutes(also ...string) {
-	if len(s.PathRoutes) == 0 {
+// WarnUnchecked says which stores the checks on chaindata don't cover. A
+// command can add what else it does or doesn't do with them.
+func (s ChainDataState) WarnUnchecked(also ...string) {
+	unchecked := append(append([]string{}, s.PathRoutes...), s.Links...)
+	if len(unchecked) == 0 {
 		return
 	}
-	msg := "Database routes on a path aren't checked. If one of these stores is on another disk, " +
+	msg := "Database stores on a path or behind a symbolic link aren't checked. If one is on another disk, " +
 		"make sure that it is mounted, because the node otherwise creates empty stores there"
-	log.Warn(strings.Join(append([]string{msg}, also...), ". "), "routes", strings.Join(s.PathRoutes, ", "))
+	log.Warn(strings.Join(append([]string{msg}, also...), ". "), "stores", strings.Join(unchecked, ", "))
 }
 
 // checkPathGossipStore refuses a start whose gossip store is on a path and
 // isn't there. Opening it would create an empty store and then fail.
 func checkPathGossipStore(dir string, routing RoutingConfig) error {
-	route := routing.Table["gossip"]
-	if !isPathDBName(route.Name) || strings.Contains(route.Name, "%") {
+	route, ok := routing.Table["gossip"]
+	if !ok || !isUnlistedDBName(route.Name) || strings.Contains(route.Name, "%") {
 		return nil
 	}
 	store := filepath.Join(dir, string(route.Type), route.Name)
@@ -98,11 +102,11 @@ func CheckChainData(dir string, routing RoutingConfig) (ChainDataState, error) {
 		if (req == "" && route.Name == "") || validDBName(route.Name) {
 			continue
 		}
-		if !isPathDBName(route.Name) {
+		if !isUnlistedDBName(route.Name) {
 			return ChainDataState{}, fmt.Errorf("invalid database name %q for %q: expected a single directory name", route.Name, req)
 		}
 		if state.Empty {
-			return ChainDataState{}, fmt.Errorf("invalid database name %q for %q: it is a path, and a first start needs single "+
+			return ChainDataState{}, fmt.Errorf("invalid database name %q for %q: a first start needs single "+
 				"directory names, as %s holds no chain data. Nothing was changed. If this node already has data, "+
 				"check --datadir and that its disks are mounted", route.Name, req, dir)
 		}
@@ -111,8 +115,19 @@ func CheckChainData(dir string, routing RoutingConfig) (ChainDataState, error) {
 	sort.Strings(state.PathRoutes)
 	// Compile the same routing templates used to open stores, without
 	// opening any. All runtime expansions are checked by localDBProducer.
-	if _, err := multidb.NewProducer(nil, routing.Table, TablesKey); err != nil {
+	router, err := multidb.NewProducer(nil, routing.Table, TablesKey)
+	if err != nil {
 		return ChainDataState{}, fmt.Errorf("invalid database routing: %w", err)
+	}
+	// With nothing in the backend directories, a store that belongs there is
+	// missing. Opening the stores outside would write to them and then fail.
+	if len(state.PathRoutes) != 0 && !state.data {
+		for _, req := range []string{"gossip", "lachesis"} {
+			if validDBName(router.RouteOf(req).Name) {
+				return ChainDataState{}, fmt.Errorf("%s holds no database, but the %s store belongs there. Nothing was changed. "+
+					"Check --datadir and that its disks are mounted", dir, req)
+			}
+		}
 	}
 	// A concurrent first start can create its marker during inspection.
 	if err := CheckGenesisMarker(dir); err != nil {
@@ -162,8 +177,15 @@ func inspectChainData(chaindataDir string) (ChainDataState, error) {
 		}
 		if len(contents) != 0 {
 			state.Empty = false
+			state.data = true
 			if entry.Name() == "gossip" {
 				state.legacy = true
+				continue
+			}
+		}
+		for _, store := range contents {
+			if store.Type()&os.ModeSymlink != 0 && entry.Name() != "gossip" {
+				state.Links = append(state.Links, filepath.Join(chaindataDir, entry.Name(), store.Name()))
 			}
 		}
 	}
@@ -180,6 +202,31 @@ func CheckListableChainData(dir string, routing RoutingConfig) error {
 	if len(state.PathRoutes) != 0 {
 		return errors.New("invalid database name: this command doesn't support a route on a path, " +
 			"as it reads only the stores that the backends list. Nothing was changed")
+	}
+	if len(state.Links) != 0 {
+		return fmt.Errorf("this command doesn't support a store that is a symbolic link (%s), "+
+			"as it reads only the stores that the backends list. Nothing was changed", strings.Join(state.Links, ", "))
+	}
+	return nil
+}
+
+// CheckNoTransformLeftovers refuses a command that removes the datadir's tmp
+// directory while it holds databases. An interrupted db transform can leave the
+// only copy of a store there.
+func CheckNoTransformLeftovers(tmpDir string) error {
+	for typ := range dbBackends {
+		dir := filepath.Join(tmpDir, string(typ))
+		entries, err := os.ReadDir(dir)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("cannot inspect %s: %w", dir, err)
+		}
+		if len(entries) != 0 {
+			return fmt.Errorf("%s holds databases that an interrupted db transform left, possibly the only copy. "+
+				"Nothing was changed. Back up the datadir and recover them before you run this command", dir)
+		}
 	}
 	return nil
 }

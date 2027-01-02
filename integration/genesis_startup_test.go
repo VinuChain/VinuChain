@@ -590,7 +590,7 @@ func TestGenesisLegacyDirectoryInspection(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(gossip, "CURRENT"), []byte("keep"), 0600))
 	state, err = inspectChainData(dir)
 	require.NoError(t, err)
-	require.Equal(t, ChainDataState{legacy: true}, state)
+	require.Equal(t, ChainDataState{legacy: true, data: true}, state)
 }
 
 func TestGenesisDelayedStartChecksBeforeWritingMarker(t *testing.T) {
@@ -773,4 +773,75 @@ func TestGenesisStartFailedMarkerRemoval(t *testing.T) {
 			startAndClose(t, clean, nil, cfg)
 		})
 	}
+}
+
+// Earlier releases also ran with no name, or ".", as a database name. The store
+// is then the backend directory itself.
+func TestGenesisUnnamedStoreOnExistingData(t *testing.T) {
+	for _, backend := range []string{"leveldb", "pebble"} {
+		for _, name := range []string{"", "."} {
+			t.Run(backend+"/name "+name, func(t *testing.T) {
+				dir := filepath.Join(t.TempDir(), "chaindata")
+				cfg := startupConfig(backend)
+				route := cfg.DBs.Routing.Table["gossip"]
+				route.Type = multidb.TypeName(backend + "-drc")
+				route.Name = "apart"
+				cfg.DBs.Routing.Table["gossip"] = route
+				g := startupGenesis(t)
+				startAndClose(t, dir, &g, cfg)
+
+				root := filepath.Join(dir, string(route.Type))
+				files, err := os.ReadDir(filepath.Join(root, "apart"))
+				require.NoError(t, err)
+				for _, f := range files {
+					require.NoError(t, os.Rename(filepath.Join(root, "apart", f.Name()), filepath.Join(root, f.Name())))
+				}
+				require.NoError(t, os.Remove(filepath.Join(root, "apart")))
+				route.Name = name
+				cfg.DBs.Routing.Table["gossip"] = route
+
+				state, err := CheckChainData(dir, cfg.DBs.Routing)
+				require.NoError(t, err)
+				require.Len(t, state.PathRoutes, 1)
+				startAndClose(t, dir, nil, cfg)
+				startAndClose(t, dir, nil, cfg)
+
+				_, err = CheckChainData(filepath.Join(t.TempDir(), "chaindata"), cfg.DBs.Routing)
+				require.ErrorContains(t, err, "a first start needs single directory names")
+			})
+		}
+	}
+}
+
+func TestGenesisPathRouteNeedsCoreStores(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "chaindata")
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "lost+found"), 0700))
+	routing := Ldb1RoutingConfig()
+	routing.Table["gossip"] = multidb.Route{Type: "leveldb-drc", Name: "../../outside"}
+	_, err := CheckChainData(dir, routing)
+	require.ErrorContains(t, err, "holds no database")
+}
+
+func TestGenesisLinkedStoreIsUnchecked(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires symbolic links")
+	}
+	dir := filepath.Join(t.TempDir(), "chaindata")
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "leveldb-drc"), 0700))
+	link := filepath.Join(dir, "leveldb-drc", "evm-data")
+	require.NoError(t, os.Symlink(t.TempDir(), link))
+	state, err := CheckChainData(dir, Ldb1RoutingConfig())
+	require.NoError(t, err)
+	require.Equal(t, []string{link}, state.Links)
+	require.ErrorContains(t, CheckListableChainData(dir, Ldb1RoutingConfig()), link)
+}
+
+func TestCheckNoTransformLeftovers(t *testing.T) {
+	tmp := filepath.Join(t.TempDir(), "tmp")
+	require.NoError(t, CheckNoTransformLeftovers(tmp))
+	require.NoError(t, os.MkdirAll(filepath.Join(tmp, "leveldb-drc"), 0700))
+	require.NoError(t, os.MkdirAll(filepath.Join(tmp, "keys-in-use"), 0700))
+	require.NoError(t, CheckNoTransformLeftovers(tmp))
+	require.NoError(t, os.Mkdir(filepath.Join(tmp, "leveldb-drc", "gossip"), 0700))
+	require.ErrorContains(t, CheckNoTransformLeftovers(tmp), "interrupted db transform")
 }
