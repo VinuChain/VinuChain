@@ -24,6 +24,7 @@ import (
 	"path"
 	"time"
 
+	"github.com/Fantom-foundation/lachesis-base/hash"
 	"github.com/Fantom-foundation/lachesis-base/inter/idx"
 	"github.com/ethereum/go-ethereum/cmd/utils"
 	"github.com/ethereum/go-ethereum/common"
@@ -37,6 +38,7 @@ import (
 
 	"github.com/Fantom-foundation/go-opera/gossip/evmstore"
 	"github.com/Fantom-foundation/go-opera/gossip/evmstore/evmpruner"
+	"github.com/Fantom-foundation/go-opera/inter"
 )
 
 var (
@@ -67,7 +69,7 @@ var (
 			{
 				Name:      "prune-state",
 				Usage:     "Prune stale EVM state data based on the snapshot",
-				ArgsUsage: "<root> [--prune.exact] [--prune.genesis=false]",
+				ArgsUsage: "[--prune.exact] [--prune.genesis=false] [<state-root>]",
 				Action:    utils.MigrateFlags(pruneState),
 				Category:  "MISCELLANEOUS COMMANDS",
 				Flags: []cli.Flag{
@@ -82,13 +84,17 @@ var (
 					utils.BloomFilterSizeFlag,
 				},
 				Description: `
-opera snapshot prune-state <state-root>
-will prune historical state data with the help of the state snapshot.
-All trie nodes and contract codes that do not belong to the specified
-version state will be deleted from the database. After pruning, only
-two version states are available: genesis and the specific one.
+opera snapshot prune-state [--prune.exact] [--prune.genesis=false] [<state-root>]
+Prune historical EVM state while preserving HEAD. Use --prune.genesis=false to
+preserve the genesis state as well. The default Bloom filter can leave some
+stale keys. Use --prune.exact for exact membership checks.
 
-The default pruning target is the HEAD state.
+If interrupted, rerun the command with the same options before starting the
+node.
+
+An explicit <state-root> must be the head state's own root; any other root is
+refused, since this command can only guarantee HEAD survives the prune when
+HEAD is the target.
 
 WARNING: It's necessary to delete the trie clean cache after the pruning.
 If you set TrieCleanJournal in the config file, delete that path yourself after
@@ -199,7 +205,64 @@ eth_getTransaction will fail for the pruned block range.
 	}
 )
 
+// genesisKeepRoot decides the genesis root that pruning must not touch. With
+// keepGenesis set, it errors instead of silently pruning the genesis state
+// when that state can no longer be found, and it never looks the block up at
+// all when keepGenesis is false, so a store with no genesis block index
+// recorded still prunes fine by default. genesisIndex can legitimately be 0:
+// getBlock(0) then returns a synthetic, zero-root compatibility block rather
+// than the real one (a convention of Store.GetBlock, not a sign the real
+// state is actually unavailable), so a zero root is treated the same as a
+// missing block, never as "nothing to preserve".
+func genesisKeepRoot(keepGenesis bool, genesisIndex *idx.Block, getBlock func(idx.Block) *inter.Block, hasStateDB func(hash.Hash) bool) (common.Hash, error) {
+	if !keepGenesis {
+		return common.Hash{}, nil
+	}
+	const unavailable = "the genesis state isn't available to keep; leave out --prune.genesis=false to continue"
+	if genesisIndex == nil {
+		return common.Hash{}, errors.New(unavailable)
+	}
+	genesisBlock := getBlock(*genesisIndex)
+	if genesisBlock == nil {
+		return common.Hash{}, errors.New(unavailable)
+	}
+	root := common.Hash(genesisBlock.Root)
+	if root == (common.Hash{}) || !hasStateDB(genesisBlock.Root) {
+		return common.Hash{}, errors.New(unavailable)
+	}
+	log.Info("Excluding genesis state from pruning", "root", root)
+	return root, nil
+}
+
+// removeTmpDirIfEmptyAndReal removes tmpDir, but only when it is a real,
+// empty directory. os.Remove on a symbolic link removes only the link
+// itself; its target's files stay right where they are, untouched. Checking
+// !info.IsDir() catches that case along with anything else that isn't a
+// real directory, not just symlinks.
+func removeTmpDirIfEmptyAndReal(tmpDir string) {
+	if info, err := os.Lstat(tmpDir); err != nil || !info.IsDir() {
+		return
+	}
+	_ = os.Remove(tmpDir) // works only if it's empty
+}
+
 func pruneState(ctx *cli.Context) error {
+	// Validated before anything is opened, created or removed: an invalid
+	// invocation must leave every file it would have touched untouched.
+	if ctx.NArg() > 1 {
+		log.Error("Too many arguments given")
+		return errors.New("too many arguments")
+	}
+	var targetRoot common.Hash
+	if ctx.NArg() == 1 {
+		var err error
+		targetRoot, err = parseRoot(ctx.Args()[0])
+		if err != nil {
+			log.Error("Failed to resolve state root", "err", err)
+			return err
+		}
+	}
+
 	cfg := makeAllConfigs(ctx)
 	rawDbs := makeDirectDBsProducer(cfg)
 	gdb := makeGossipStore(rawDbs, cfg)
@@ -209,24 +272,33 @@ func pruneState(ctx *cli.Context) error {
 		return errors.New("failed to open snapshot tree: genesis is not written")
 	}
 
-	tmpDir := path.Join(cfg.Node.DataDir, "tmp")
-	_ = os.MkdirAll(tmpDir, 0700)
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-
-	genesisBlock := gdb.GetBlock(*gdb.GetGenesisBlockIndex())
-	genesisRoot := common.Hash{}
-	if !ctx.BoolT(PruneGenesisCommand.Name) && genesisBlock != nil {
-		if gdb.EvmStore().HasStateDB(genesisBlock.Root) {
-			genesisRoot = common.Hash(genesisBlock.Root)
-			log.Info("Excluding genesis state from pruning", "root", genesisRoot)
-		}
+	// Before the first removal: a refused run must leave everything as it was.
+	genesisRoot, err := genesisKeepRoot(!ctx.BoolT(PruneGenesisCommand.Name), gdb.GetGenesisBlockIndex(), gdb.GetBlock, gdb.EvmStore().HasStateDB)
+	if err != nil {
+		return err
 	}
+
+	tmpDir := path.Join(cfg.Node.DataDir, "tmp")
+	if err := os.MkdirAll(tmpDir, 0700); err != nil {
+		return fmt.Errorf("failed to create %s: %w", tmpDir, err)
+	}
+	if err := evmpruner.RemoveUnfinished(tmpDir); err != nil {
+		return fmt.Errorf("failed to remove the files of an interrupted prune: %w", err)
+	}
+	// Other commands use this folder too, and it can hold the only copy of a
+	// database after an interrupted one. So remove only the files of the prune.
+	defer func() {
+		if err := evmpruner.RemoveUnfinished(tmpDir); err != nil {
+			log.Warn("Failed to remove the temporary files of the prune", "err", err)
+		}
+		removeTmpDirIfEmptyAndReal(tmpDir)
+	}()
+
 	root := common.Hash(gdb.GetBlockState().FinalizedStateRoot)
 	var bloom evmpruner.StateBloom
-	var err error
 	if ctx.Bool(PruneExactCommand.Name) {
 		log.Info("Initializing LevelDB storage of in-use-keys")
-		lset, closer, err := evmpruner.NewLevelDBSet(path.Join(tmpDir, "keys-in-use"))
+		lset, closer, err := evmpruner.NewLevelDBSet(path.Join(tmpDir, evmpruner.ExactSetName))
 		if err != nil {
 			log.Error("Failed to create state bloom", "err", err)
 			return err
@@ -242,22 +314,10 @@ func pruneState(ctx *cli.Context) error {
 			return err
 		}
 	}
-	pruner, err := evmpruner.NewPruner(gdb.EvmStore().EvmDb, genesisRoot, root, tmpDir, bloom)
+	pruner, err := evmpruner.NewPruner(gdb.EvmStore().EvmDb, genesisRoot, root, bloom)
 	if err != nil {
 		log.Error("Failed to open snapshot tree", "err", err)
 		return err
-	}
-	if ctx.NArg() > 1 {
-		log.Error("Too many arguments given")
-		return errors.New("too many arguments")
-	}
-	var targetRoot common.Hash
-	if ctx.NArg() == 1 {
-		targetRoot, err = parseRoot(ctx.Args()[0])
-		if err != nil {
-			log.Error("Failed to resolve state root", "err", err)
-			return err
-		}
 	}
 	if err = pruner.Prune(targetRoot); err != nil {
 		log.Error("Failed to prune state", "err", err)

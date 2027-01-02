@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"fmt"
 	"io"
 	"os"
 	"path"
@@ -128,15 +129,87 @@ func isEmpty(dir string) bool {
 	return err == io.EOF
 }
 
-func dropAllDBs(chaindataDir string) {
-	_ = os.RemoveAll(chaindataDir)
+// recognizedDBDir reports whether name is one of the database directories
+// SupportedDBs creates directly under chaindataDir: the only directories
+// dropAllDBs may remove.
+func recognizedDBDir(name string) bool {
+	switch name {
+	case "leveldb-fsh", "leveldb-flg", "leveldb-drc", "pebble-fsh", "pebble-flg", "pebble-drc":
+		return true
+	default:
+		return false
+	}
 }
 
-func dropAllDBsIfInterrupted(chaindataDir string) {
-	if isInterrupted(chaindataDir) {
-		log.Info("Restarting genesis processing")
-		dropAllDBs(chaindataDir)
+// dropAllDBs removes the databases and the "unfinished" marker that this
+// node's own first start can leave in a real, non-symlinked chaindataDir,
+// and nothing else: a lost+found folder is always left alone, and so is
+// anything else this function doesn't recognize by its exact name and
+// type — it refuses instead, naming the unexpected path, rather than
+// guess. This cleanup only ever runs for an unfinished first start
+// (dropAllDBsIfInterrupted, or a failed attempt that has just written its
+// own marker), never for an established, healthy node, so refusing here
+// never affects a healthy start, a symlinked chaindataDir included.
+//
+// Nothing is removed until every entry has been checked, so a refusal never
+// leaves a half-cleaned directory; and the marker itself is removed last,
+// only once every other removal has already succeeded, so a cleanup that
+// fails partway through still leaves chaindataDir correctly flagged as
+// interrupted for the next start to retry.
+func dropAllDBs(chaindataDir string) error {
+	info, err := os.Lstat(chaindataDir)
+	if err != nil {
+		return err
 	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to clean up %s: it is a symlink", chaindataDir)
+	}
+	entries, err := os.ReadDir(chaindataDir)
+	if err != nil {
+		return err
+	}
+	var marker os.DirEntry
+	var dbDirs []os.DirEntry
+	for _, entry := range entries {
+		name := entry.Name()
+		switch {
+		case name == lostAndFound:
+		case name == "unfinished":
+			if entry.IsDir() {
+				return fmt.Errorf("refusing to clean up %s: %s is a directory, not the marker file", chaindataDir, name)
+			}
+			marker = entry
+		case recognizedDBDir(name):
+			if !entry.IsDir() {
+				return fmt.Errorf("refusing to clean up %s: %s is not a directory", chaindataDir, name)
+			}
+			dbDirs = append(dbDirs, entry)
+		default:
+			return fmt.Errorf("refusing to clean up %s: unexpected entry %s", chaindataDir, name)
+		}
+	}
+	for _, entry := range dbDirs {
+		if err := os.RemoveAll(path.Join(chaindataDir, entry.Name())); err != nil {
+			return err
+		}
+	}
+	if marker != nil {
+		if err := os.Remove(path.Join(chaindataDir, marker.Name())); err != nil {
+			return err
+		}
+	}
+	// Only succeeds when chaindataDir is now actually empty, i.e. there was
+	// no lost+found to keep it non-empty on purpose.
+	_ = os.Remove(chaindataDir)
+	return nil
+}
+
+func dropAllDBsIfInterrupted(chaindataDir string) error {
+	if !isInterrupted(chaindataDir) {
+		return nil
+	}
+	log.Info("Restarting genesis processing")
+	return dropAllDBs(chaindataDir)
 }
 
 type GossipStoreAdapter struct {

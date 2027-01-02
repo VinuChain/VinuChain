@@ -20,7 +20,6 @@ import (
 	"github.com/status-im/keycard-go/hexutils"
 
 	"github.com/Fantom-foundation/go-opera/gossip"
-	"github.com/Fantom-foundation/go-opera/gossip/evmstore/evmpruner"
 	"github.com/Fantom-foundation/go-opera/opera/genesis"
 	"github.com/Fantom-foundation/go-opera/utils/adapters/vecmt2dagidx"
 	"github.com/Fantom-foundation/go-opera/utils/compactdb"
@@ -225,15 +224,6 @@ func makeEngine(chaindataDir string, g *genesis.Genesis, genesisProc bool, cfg C
 		}
 	}()
 
-	if err = evmpruner.RecoverPruning(
-		chaindataDir,
-		gdb.EvmStore().EvmDb,
-		common.Hash(gdb.GetBlockState().FinalizedStateRoot),
-	); err != nil {
-		err = fmt.Errorf("failed to recover pruning: %v", err)
-		return nil, nil, nil, nil, gossip.BlockProc{}, dbs.Close, err
-	}
-
 	// compare genesis with the input
 	genesisID := gdb.GetGenesisID()
 	if genesisID == nil {
@@ -284,14 +274,18 @@ func MakeEngine(chaindataDir string, g *genesis.Genesis, cfg Configs) (*abft.Lac
 		}
 	}
 
-	dropAllDBsIfInterrupted(chaindataDir)
+	if err := dropAllDBsIfInterrupted(chaindataDir); err != nil {
+		utils.Fatalf("Failed to clean up an interrupted first start: %v", err)
+	}
 	firstLaunch := FirstLaunchPending(chaindataDir)
 	MakeDBDirs(chaindataDir)
 
 	engine, vecClock, gdb, cdb, blockProc, closeDBs, err := makeEngine(chaindataDir, g, firstLaunch, cfg)
 	if err != nil {
 		if firstLaunch {
-			dropAllDBs(chaindataDir)
+			if dropErr := dropAllDBs(chaindataDir); dropErr != nil {
+				log.Error("Failed to clean up after a failed first start", "err", dropErr)
+			}
 		}
 		utils.Fatalf("Failed to make engine: %v", err)
 	}

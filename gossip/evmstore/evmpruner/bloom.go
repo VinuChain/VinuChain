@@ -19,11 +19,9 @@ package evmpruner
 import (
 	"encoding/binary"
 	"errors"
-	"os"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/rawdb"
-	"github.com/ethereum/go-ethereum/log"
 	bloomfilter "github.com/holiman/bloomfilter/v2"
 )
 
@@ -51,9 +49,6 @@ func (f stateBloomHasher) Sum64() uint64                     { return binary.Big
 // potential issue is for fast sync. If we do another fast sync upon the pruned
 // database, it's problematic which will stop the expansion during the syncing.
 // TODO address it @rjl493456442 @holiman @karalabe.
-//
-// After the entire state is generated, the bloom filter should be persisted into
-// the disk. It indicates the whole generation procedure is finished.
 type stateBloom struct {
 	bloom *bloomfilter.Filter
 }
@@ -68,41 +63,6 @@ func newStateBloomWithSize(size uint64) (*stateBloom, error) {
 		return nil, err
 	}
 	return &stateBloom{bloom: bloom}, nil
-}
-
-// NewStateBloomFromDisk loads the state bloom from the given file.
-// In this case the assumption is held the bloom filter is complete.
-func NewStateBloomFromDisk(filename string) (*stateBloom, error) {
-	bloom, _, err := bloomfilter.ReadFile(filename)
-	if err != nil {
-		return nil, err
-	}
-	return &stateBloom{bloom: bloom}, nil
-}
-
-// Commit flushes the bloom filter content into the disk and marks the bloom
-// as complete.
-func (bloom *stateBloom) Commit(filename, tempname string) error {
-	log.Info("Writing state bloom to disk", "name", filename)
-	// Write the bloom out into a temporary file
-	_, err := bloom.bloom.WriteFile(tempname)
-	if err != nil {
-		return err
-	}
-	// Ensure the file is synced to disk
-	f, err := os.Open(tempname)
-	if err != nil {
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return err
-	}
-	_ = f.Close()
-
-	log.Info("State bloom filter committed", "name", filename)
-	// Move the teporary file into it's final location
-	return os.Rename(tempname, filename)
 }
 
 // Put implements the KeyValueWriter interface. But here only the key is needed.
