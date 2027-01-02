@@ -99,14 +99,49 @@ func TestPruneAfterInterruption(t *testing.T) {
 		return p.Prune(common.Hash{})
 	}
 	for batches := 0; batches < 2; batches++ {
-		require.ErrorIs(t, prune(&interruptedDB{db, batches}), errInterrupted)
+		err := prune(&interruptedDB{db, batches})
+		require.ErrorIs(t, err, errInterrupted)
+		require.ErrorIs(t, err, ErrPartlyPruned)
 		require.Equal(t, keys, stateKeys(t, db, root), "the head state")
 		require.NotZero(t, stale())
 		require.Equal(t, batches == 0, stale() == all)
 	}
-	require.NoError(t, prune(db))
+	// Compact even this small prune. No iterator may be open then.
+	defer func(n int) { rangeCompactionThreshold = n }(rangeCompactionThreshold)
+	rangeCompactionThreshold = 1
+	counting := &iteratorCountDB{Database: db}
+	require.NoError(t, prune(counting))
+	require.NotZero(t, counting.compactions)
+	require.Zero(t, counting.openAtCompaction)
 	require.Equal(t, keys, stateKeys(t, db, root), "the head state")
 	require.Zero(t, stale())
+}
+
+// iteratorCountDB counts the iterators that are open at each compaction.
+type iteratorCountDB struct {
+	ethdb.Database
+	open, openAtCompaction, compactions int
+}
+
+type countedIterator struct {
+	ethdb.Iterator
+	db *iteratorCountDB
+}
+
+func (db *iteratorCountDB) NewIterator(prefix, start []byte) ethdb.Iterator {
+	db.open++
+	return &countedIterator{db.Database.NewIterator(prefix, start), db}
+}
+
+func (it *countedIterator) Release() {
+	it.db.open--
+	it.Iterator.Release()
+}
+
+func (db *iteratorCountDB) Compact(start, limit []byte) error {
+	db.compactions++
+	db.openAtCompaction += db.open
+	return db.Database.Compact(start, limit)
 }
 
 // A prune that deletes genesis state can be interrupted. A later one that should
@@ -336,6 +371,7 @@ func TestPruneFailures(t *testing.T) {
 		err := pruner(func(s StateBloom) StateBloom { return &brokenSet{StateBloom: s, puts: puts} }).Prune(common.Hash{})
 		require.ErrorIs(t, err, ErrKeysNotRecorded)
 		require.ErrorIs(t, err, errBroken)
+		require.NotErrorIs(t, err, ErrPartlyPruned)
 		unchanged()
 	}
 	err = pruner(func(s StateBloom) StateBloom { return &brokenSet{StateBloom: s, puts: -1, noReads: true} }).Prune(common.Hash{})

@@ -9,7 +9,8 @@
 
 - The node no longer searches `chaindata` for an interrupted prune when it starts. While the search walked the files, database compaction could remove one, and the start then failed with `failed to recover pruning`. On a large database a node could stay unable to start. In the normal layout the search never found anything, as `opera snapshot prune-state` writes to `<datadir>/tmp`, which is outside `chaindata`.
 - After an interrupted or failed `opera snapshot prune-state`, run it again with the same options before you start the node. Without `--prune.genesis=false` it permanently deletes the genesis state, also if the earlier run was meant to keep it. It removes what the interrupted run left and starts over; the resume in earlier releases always failed. If it says that the databases are dirty, do not run `opera db heal`: leave the node stopped and ask the VinuChain team.
-- `opera snapshot prune-state --prune.exact` no longer deletes state that the node needs when it can't save the keys to keep, for example on a full disk. Earlier releases then reported success. It also fails now, instead of reporting success, when reading the database stops early.
+- `opera snapshot prune-state --prune.exact` no longer deletes state that the node needs when it can't save the keys to keep, for example on a full disk. Earlier releases then reported success.
+- `opera snapshot prune-state` now fails, instead of reporting success, when reading the database stops early.
 - `opera snapshot prune-state --prune.genesis=false` now stops with an error, before it deletes anything, if a part of the genesis state is missing or can't be read, or there is no record of the genesis block. Running without the flag then deletes what is left of the genesis state. Earlier releases could go on without keeping it.
 - `opera snapshot prune-state` removes only its own files from `<datadir>/tmp`, instead of the whole folder.
 

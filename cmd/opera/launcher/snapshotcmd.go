@@ -38,6 +38,7 @@ import (
 
 	"github.com/Fantom-foundation/go-opera/gossip/evmstore"
 	"github.com/Fantom-foundation/go-opera/gossip/evmstore/evmpruner"
+	"github.com/Fantom-foundation/go-opera/integration"
 	"github.com/Fantom-foundation/go-opera/inter"
 )
 
@@ -69,7 +70,7 @@ var (
 			{
 				Name:      "prune-state",
 				Usage:     "Prune stale EVM state data based on the snapshot",
-				ArgsUsage: "<root> [--prune.exact] [--prune.genesis=false]",
+				ArgsUsage: "[--prune.exact] [--prune.genesis=false] [<state-root>]",
 				Action:    utils.MigrateFlags(pruneState),
 				Category:  "MISCELLANEOUS COMMANDS",
 				Flags: []cli.Flag{
@@ -95,8 +96,10 @@ start the node. Without --prune.genesis=false it permanently deletes the genesis
 state, also if the earlier run was meant to keep it.
 If it then says that the databases are dirty, do not run "opera db heal", which
 can choose a partly deleted state: leave the node stopped and ask the VinuChain
-team. If it says "head doesn't match snapshot", start the node, wait until it has
-generated the snapshot, stop it and run prune-state again.
+team. If it says "head doesn't match snapshot", that the snapshot is not old
+enough, or that the head state is not in the database, nothing was deleted: start
+the node, wait until it has generated the snapshot, stop it and run prune-state
+again.
 If the run stopped while compacting, "opera db compact" frees the space.
 
 With --prune.genesis=false the command stops without deleting anything if a part
@@ -224,6 +227,13 @@ func genesisRootToKeep(index *idx.Block, getBlock func(idx.Block) *inter.Block) 
 
 func pruneState(ctx *cli.Context) error {
 	cfg := makeAllConfigs(ctx)
+	// The error for dirty databases names "db heal", which is wrong after an
+	// interrupted prune.
+	if err := integration.CheckStateInitialized(path.Join(cfg.Node.DataDir, "chaindata"), cfg.DBs); err != nil {
+		log.Error("If the databases are dirty after an interrupted prune-state, do not run \"opera db heal\", " +
+			"which can choose a partly deleted state. Leave the node stopped and ask the VinuChain team")
+		return err
+	}
 	rawDbs := makeDirectDBsProducer(cfg)
 	gdb := makeGossipStore(rawDbs, cfg)
 	defer gdb.Close()
@@ -232,7 +242,7 @@ func pruneState(ctx *cli.Context) error {
 		return errors.New("failed to open snapshot tree: genesis is not written")
 	}
 
-	// Before any file is touched: a refused run leaves everything as it was.
+	// Without a record of the genesis block, stop before any file is touched.
 	genesisRoot := common.Hash{}
 	if !ctx.BoolT(PruneGenesisCommand.Name) {
 		var err error
@@ -304,9 +314,15 @@ func pruneState(ctx *cli.Context) error {
 	}
 	if err = pruner.Prune(targetRoot); err != nil {
 		log.Error("Failed to prune state", "err", err)
-		if !errors.Is(err, evmpruner.ErrGenesisIncomplete) {
+		switch {
+		case errors.Is(err, evmpruner.ErrPartlyPruned):
 			log.Error("Run prune-state again with the same options before you start the node. " +
 				"Without --prune.genesis=false it permanently deletes the genesis state")
+		case errors.Is(err, evmpruner.ErrGenesisIncomplete), errors.Is(err, evmpruner.ErrKeysNotRecorded):
+			// The error says what to do.
+		default:
+			log.Error("Nothing was deleted. If the head state is not in the database or the snapshot is not " +
+				"ready, start the node, wait until it has generated the snapshot, stop it and run prune-state again")
 		}
 		return err
 	}

@@ -46,11 +46,6 @@ const (
 	// keys of the state that it keeps.
 	ExactSetName = "keys-in-use"
 
-	// rangeCompactionThreshold is the minimal deleted entry number for
-	// triggering range compaction. It's a quite arbitrary number but just
-	// to avoid triggering range compaction because of small deletion.
-	rangeCompactionThreshold = 100000
-
 	// snapshotsCount is the number of diff layers retrieved when selecting the
 	// prune target. Upstream go-ethereum uses 128 (one layer per block, covering
 	// the full in-memory diff layer window). Using a smaller value leaves
@@ -58,6 +53,11 @@ const (
 	// dangling trie nodes to survive pruning.
 	snapshotsCount = 128
 )
+
+// rangeCompactionThreshold is the minimal deleted entry number for
+// triggering range compaction. It's a quite arbitrary number but just
+// to avoid triggering range compaction because of small deletion.
+var rangeCompactionThreshold = 100000
 
 // ErrGenesisIncomplete is returned if the genesis state should be kept, but a
 // part of it can't be found.
@@ -68,6 +68,9 @@ var ErrGenesisIncomplete = errors.New("can't keep the genesis state, because a p
 // ErrKeysNotRecorded is returned if a key of a state to keep couldn't be saved.
 var ErrKeysNotRecorded = errors.New("couldn't record every key of the state to keep, so nothing was deleted. " +
 	"Free disk space or fix the cause, then run prune-state again with the same options")
+
+// ErrPartlyPruned is returned if the prune failed after it started to delete.
+var ErrPartlyPruned = errors.New("the prune stopped after it started to delete")
 
 // leveldbFile matches the files that LevelDB keeps in a database folder.
 var leveldbFile = regexp.MustCompile(`^(CURRENT(\.bak|\.[0-9]+)?|LOCK|LOG(\.old)?|MANIFEST-[0-9]+|[0-9]+\.(ldb|log|sst|tmp))$`)
@@ -199,6 +202,25 @@ func NewPruner(db ethdb.Database, genesisRoot, root common.Hash, stateBloom Stat
 }
 
 func prune(snaptree *snapshot.Tree, root common.Hash, maindb ethdb.Database, stateBloom StateBloom, middleStateRoots map[common.Hash]struct{}, start time.Time) error {
+	count, size, written, err := deleteStale(maindb, stateBloom, middleStateRoots)
+	if err == nil {
+		err = finishPrune(snaptree, root, maindb, count)
+	}
+	if err != nil {
+		if written {
+			return fmt.Errorf("%w (%w)", ErrPartlyPruned, err)
+		}
+		return err
+	}
+	log.Info("State pruning successful", "pruned", size, "elapsed", common.PrettyDuration(time.Since(start)))
+	return nil
+}
+
+// deleteStale deletes the state entries that aren't in the set. written says
+// that it started to delete, also if it then failed. It is a function of its own
+// so that the iterator is released before compaction: an open one keeps the old
+// table files on disk.
+func deleteStale(maindb ethdb.Database, stateBloom StateBloom, middleStateRoots map[common.Hash]struct{}) (count int, size common.StorageSize, written bool, err error) {
 	// Delete all stale trie nodes in the disk. With the help of state bloom
 	// the trie nodes(and codes) belong to the active state will be filtered
 	// out. A very small part of stale tries will also be filtered because of
@@ -207,14 +229,12 @@ func prune(snaptree *snapshot.Tree, root common.Hash, maindb ethdb.Database, sta
 	// dangling node is the state root is super low. So the dangling nodes in
 	// theory will never ever be visited again.
 	var (
-		count  int
-		size   common.StorageSize
 		pstart = time.Now()
 		logged = time.Now()
 		batch  = maindb.NewBatch()
 		iter   = maindb.NewIterator(nil, nil)
 	)
-	defer func() { iter.Release() }()
+	defer func() { iter.Release() }() // the loop replaces the iterator
 	for iter.Next() {
 		key := iter.Key()
 
@@ -232,7 +252,7 @@ func prune(snaptree *snapshot.Tree, root common.Hash, maindb ethdb.Database, sta
 				log.Debug("Forcibly delete the middle state roots", "hash", common.BytesToHash(checkKey))
 			} else {
 				if ok, err := stateBloom.Contain(checkKey); err != nil {
-					return err
+					return count, size, written, err
 				} else if ok {
 					continue
 				}
@@ -240,7 +260,7 @@ func prune(snaptree *snapshot.Tree, root common.Hash, maindb ethdb.Database, sta
 			count += 1
 			size += common.StorageSize(len(key) + len(iter.Value()))
 			if err := batch.Delete(key); err != nil {
-				return err
+				return count, size, written, err
 			}
 
 			var eta time.Duration // Realistically will never remain uninited
@@ -259,8 +279,9 @@ func prune(snaptree *snapshot.Tree, root common.Hash, maindb ethdb.Database, sta
 			// Recreate the iterator after every batch commit in order
 			// to allow the underlying compactor to delete the entries.
 			if batch.ValueSize() >= ethdb.IdealBatchSize {
+				written = true
 				if err := batch.Write(); err != nil {
-					return err
+					return count, size, written, err
 				}
 				batch.Reset()
 
@@ -271,16 +292,21 @@ func prune(snaptree *snapshot.Tree, root common.Hash, maindb ethdb.Database, sta
 	}
 	// An iterator that fails just ends, so the prune would look complete.
 	if err := iter.Error(); err != nil {
-		return fmt.Errorf("failed to read the database: %w", err)
+		return count, size, written, fmt.Errorf("failed to read the database: %w", err)
 	}
 	if batch.ValueSize() > 0 {
+		written = true
 		if err := batch.Write(); err != nil {
-			return err
+			return count, size, written, err
 		}
 		batch.Reset()
 	}
 	log.Info("Pruned state data", "nodes", count, "size", size, "elapsed", common.PrettyDuration(time.Since(pstart)))
+	return count, size, written, nil
+}
 
+// finishPrune writes the snapshot journal and compacts the database.
+func finishPrune(snaptree *snapshot.Tree, root common.Hash, maindb ethdb.Database, count int) error {
 	// Secondly, flushing the snapshot journal into the disk. All diff
 	// layers upon are dropped silently. Eventually the entire snapshot
 	// tree is converted into a single disk layer with the pruning target
@@ -309,7 +335,6 @@ func prune(snaptree *snapshot.Tree, root common.Hash, maindb ethdb.Database, sta
 		}
 		log.Info("Database compaction finished", "elapsed", common.PrettyDuration(time.Since(cstart)))
 	}
-	log.Info("State pruning successful", "pruned", size, "elapsed", common.PrettyDuration(time.Since(start)))
 	return nil
 }
 
@@ -355,6 +380,10 @@ func (p *Pruner) Prune(root common.Hash) error {
 	// is missing, and put all genesis state entries into the set.
 	if err := extractGenesis(p.db, p.genesisRoot, keys); err != nil {
 		return fmt.Errorf("%w (%w)", ErrGenesisIncomplete, err)
+	}
+	// Don't walk the whole head state if the prune will be refused anyway.
+	if err := keys.writeError(); err != nil {
+		return fmt.Errorf("%w (%w)", ErrKeysNotRecorded, err)
 	}
 	// Traverse the target state, re-construct the whole state trie and
 	// commit to the set.
