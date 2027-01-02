@@ -6,7 +6,7 @@ d=$work/data
 mkdir -p "$d"
 flags=(--fakenet 1/1 --datadir "$d" --db.preset "$preset" --nodiscover --maxpeers 0 --port 0 --nat none)
 node=
-fail() { echo "PROBE FAIL: $*"; tail -40 "$work"/*.log; [[ -n $node ]] && kill -9 "$node"; exit 1; }
+fail() { echo "PROBE FAIL: $*"; for f in "$work"/*.log; do echo "== $f"; grep -v "backtrace parse" "$f" | tail -n 15; done; [[ -n $node ]] && kill -9 "$node"; exit 1; }
 start() {
   "$bin" "${flags[@]}" --gcmode archive >"$work/$1.log" 2>&1 &
   node=$!
