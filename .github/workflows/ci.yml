@@ -479,3 +479,41 @@ jobs:
             exit 1
           fi
           echo "OK: CHANGELOG.md contains an entry for ${tag}"
+
+  exportheal:
+    name: export and heal with path routes (${{ matrix.backend }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [leveldb, pebble]
+    env:
+      PC_BACKEND: ${{ matrix.backend }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: new
+      - uses: actions/checkout@v6
+        with:
+          ref: 3c2a530057298a43b17d473fe438b138ee52e50d
+          path: old
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: old/go.mod
+          cache: false
+      - name: Prepare
+        run: |
+          cp new/probe174/pc_probe_test.go.txt old/integration/zz_pc_probe_test.go
+          cp new/probe174/pc_probe_test.go.txt new/integration/zz_pc_probe_test.go
+          {
+            echo "PC_ROOT=$RUNNER_TEMP/pc"
+            echo "OLD=$RUNNER_TEMP/opera-v2051"
+            echo "NEW=$RUNNER_TEMP/opera-candidate"
+            echo "PROBE=$PWD/new/probe174"
+          } >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/pc"
+          (cd old && go build -o "$RUNNER_TEMP/opera-v2051" ./cmd/opera)
+          (cd new && go build -o "$RUNNER_TEMP/opera-candidate" ./cmd/opera)
+      - name: Export and heal
+        run: bash "$PROBE/export_heal.sh" "$PC_BACKEND"

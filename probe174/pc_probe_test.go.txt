@@ -1,0 +1,603 @@
+package integration
+
+// Scratch probe: can a datadir that v2.0.51 ran with a path route be moved to
+// the candidate through a directory link with a single name?
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/Fantom-foundation/lachesis-base/abft"
+	"github.com/Fantom-foundation/lachesis-base/kvdb/flushable"
+	"github.com/Fantom-foundation/lachesis-base/kvdb"
+	"github.com/Fantom-foundation/lachesis-base/kvdb/leveldb"
+	"github.com/Fantom-foundation/lachesis-base/kvdb/multidb"
+	"github.com/Fantom-foundation/lachesis-base/kvdb/pebble"
+	"github.com/Fantom-foundation/lachesis-base/utils/cachescale"
+	"github.com/stretchr/testify/require"
+
+	"github.com/Fantom-foundation/go-opera/gossip"
+	"github.com/Fantom-foundation/go-opera/integration/makefakegenesis"
+	"github.com/Fantom-foundation/go-opera/utils"
+	"github.com/Fantom-foundation/go-opera/vecmt"
+)
+
+type pcCase struct{ backend, req, suffix string }
+
+func (c pcCase) String() string { return c.backend + "|" + c.req + "|" + c.suffix }
+func (c pcCase) typ() string    { return c.backend + "-" + c.suffix }
+func (c pcCase) epoch() bool    { return strings.Contains(c.req, "%d") }
+func (c pcCase) store() string {
+	if c.epoch() {
+		return "epoch-%d"
+	}
+	return "store"
+}
+func (c pcCase) root() string {
+	return filepath.Join(os.Getenv("PC_ROOT"), strings.NewReplacer("|", "_", "/", "-", "%", "").Replace(c.String()))+os.Getenv("PC_SUFFIX")
+}
+func (c pcCase) chaindata() string { return filepath.Join(c.root(), "dd", "chaindata") }
+
+func pcParse(s string) pcCase {
+	p := strings.Split(s, "|")
+	return pcCase{p[0], p[1], p[2]}
+}
+
+func pcPathCases(backend string) []pcCase {
+	reqs := []string{"gossip", "evm-logs", "gossip-%d", "lachesis-%d"}
+	if backend == "pebble" {
+		reqs = append(reqs, "gossip/e", "evm/M")
+	}
+	var out []pcCase
+	for _, req := range reqs {
+		for _, suffix := range []string{"drc", "flg", "fsh"} {
+			out = append(out, pcCase{backend, req, suffix})
+		}
+	}
+	return out
+}
+
+func pcConfig(t *testing.T, c pcCase, mode string) Configs {
+	preset := Ldb1DBsConfig
+	if c.backend == "pebble" {
+		preset = Pbl1DBsConfig
+	}
+	dbs := preset(func(n uint64) uint64 { return min(n, 8<<20) }, 256)
+	dbs.MigrationMode = ""
+	if mode != "default" {
+		route, ok := dbs.Routing.Table[c.req]
+		require.True(t, ok, "preset has no route %q", c.req)
+		route.Type = multidb.TypeName(c.typ())
+		name, err := filepath.Rel(filepath.Join(c.chaindata(), c.typ()), filepath.Join(c.root(), "separate", c.store()))
+		require.NoError(t, err)
+		route.Name = name
+		dbs.Routing.Table[c.req] = route
+	}
+	return Configs{
+		Opera:         gossip.DefaultConfig(cachescale.Identity),
+		OperaStore:    gossip.DefaultStoreConfig(cachescale.Identity),
+		Lachesis:      abft.DefaultConfig(),
+		LachesisStore: abft.DefaultStoreConfig(cachescale.Identity),
+		VectorClock:   vecmt.DefaultConfig(cachescale.Identity),
+		DBs:           dbs,
+	}
+}
+
+func TestPCChild(t *testing.T) {
+	step, id, mode := os.Getenv("PC_STEP"), os.Getenv("PC_CHILD_CASE"), os.Getenv("PC_MODE")
+	if step == "" {
+		t.Skip("child only")
+	}
+	c := pcParse(id)
+	cfg := pcConfig(t, c, mode)
+	store := makefakegenesis.FakeGenesisStore(1, utils.ToVC(1), utils.ToVC(1))
+	defer func() { _ = store.Close() }()
+	g := store.Genesis()
+	switch step {
+	case "create", "restart":
+		input := &g
+		if step == "restart" {
+			input = nil
+		}
+		_, _, gdb, cdb, _, closeDBs := MakeEngine(c.chaindata(), input, cfg)
+		require.NotNil(t, gdb.GetGenesisID())
+		require.Equal(t, g.GenesisID, *gdb.GetGenesisID())
+		gdb.Close()
+		require.NoError(t, cdb.Close())
+		require.NoError(t, closeDBs())
+	case "crash":
+		pcCrash(t, c, cfg)
+	case "write":
+		raw, scoped := SupportedDBs(c.chaindata(), cfg.DBs.RuntimeCache)
+		dbs, err := MakeMultiProducer(raw, scoped, cfg.DBs.Routing)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, dbs.Close()) }()
+		epoch := os.Getenv("PC_EPOCH")
+		if epoch == "" {
+			epoch = "73"
+		}
+		for _, name := range []string{"gossip-" + epoch, "lachesis-" + epoch} {
+			db, err := dbs.OpenDB(name)
+			require.NoError(t, err)
+			require.NoError(t, db.Put([]byte("probe fixture "+os.Getenv("PC_TAG")+name), []byte(name)))
+			require.NoError(t, db.Close())
+		}
+		require.NoError(t, dbs.Flush([]byte("probe-"+os.Getenv("PC_TAG"))))
+	}
+}
+
+// pcExec runs one step and returns all of its output.
+func pcExec(step string, c pcCase, mode string, env ...string) (bool, string) {
+	cmd := exec.Command(os.Args[0], "-test.run=^TestPCChild$", "-test.v")
+	cmd.Env = append(append(os.Environ(), "PC_STEP="+step, "PC_CHILD_CASE="+c.String(), "PC_MODE="+mode), env...)
+	out, err := cmd.CombinedOutput()
+	return err == nil, string(out)
+}
+
+func pcReason(out string) string {
+	for _, line := range strings.Split(out, "\n") {
+		if strings.Contains(line, "Fatal:") || strings.Contains(line, "CRIT") || strings.HasPrefix(line, "panic:") {
+			if line = strings.TrimSpace(line); len(line) > 420 {
+				line = line[:420]
+			}
+			return line
+		}
+	}
+	return ""
+}
+
+// pcRun runs one step in its own process, because a failed start calls Fatalf.
+// The crash step ends the process inside SyncedPool.flush, after the dirty
+// marks and after PC_CRASH_AT-1 stores got their data.
+var pcWrites, pcCrashAt int
+
+type pcCrashProducer struct{ kvdb.IterableDBProducer }
+
+func (p pcCrashProducer) OpenDB(name string) (kvdb.Store, error) {
+	db, err := p.IterableDBProducer.OpenDB(name)
+	if err != nil {
+		return nil, err
+	}
+	return pcCrashStore{db}, nil
+}
+
+type pcCrashStore struct{ kvdb.Store }
+
+func (s pcCrashStore) NewBatch() kvdb.Batch { return pcCrashBatch{s.Store.NewBatch()} }
+
+type pcCrashBatch struct{ kvdb.Batch }
+
+func (b pcCrashBatch) Write() error {
+	if pcCrashAt > 0 {
+		pcWrites++
+		if pcWrites == pcCrashAt {
+			os.Exit(3)
+		}
+	}
+	return b.Batch.Write()
+}
+
+func pcCrash(t *testing.T, c pcCase, cfg Configs) {
+	raw, scoped := SupportedDBs(c.chaindata(), cfg.DBs.RuntimeCache)
+	for typ, producer := range raw {
+		if strings.HasSuffix(string(typ), "-fsh") {
+			raw[typ] = pcCrashProducer{producer}
+			scoped[typ] = flushable.NewSyncedPool(raw[typ], FlushIDKey)
+		}
+	}
+	dbs, err := MakeMultiProducer(raw, scoped, cfg.DBs.Routing)
+	require.NoError(t, err)
+	for _, name := range []string{"gossip-73", "lachesis-73"} {
+		db, err := dbs.OpenDB(name)
+		require.NoError(t, err)
+		require.NoError(t, db.Put([]byte("probe crash "+name), []byte(name)))
+	}
+	// A path store that holds no epoch data must be part of the flush too.
+	if route := cfg.DBs.Routing.Table[c.req]; !c.epoch() && c.suffix == "fsh" {
+		db, err := scoped[route.Type].OpenDB(route.Name)
+		require.NoError(t, err)
+		require.NoError(t, db.Put([]byte("probe crash outside"), []byte("x")))
+	}
+	pcCrashAt, err = strconv.Atoi(os.Getenv("PC_CRASH_AT"))
+	require.NoError(t, err)
+	require.NoError(t, dbs.Flush([]byte("interrupted")))
+	t.Fatalf("no crash after %d writes", pcWrites)
+}
+
+// pcDirtyStores lists the stores that carry a dirty mark.
+func pcDirtyStores(stores map[string]map[string]string, root string) []string {
+	var out []string
+	for dir, keys := range stores {
+		if v := keys[string(FlushIDKey)]; len(v) > 0 && v[0] == flushable.DirtyPrefix {
+			rel, _ := filepath.Rel(root, dir)
+			out = append(out, rel)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func pcRun(step string, c pcCase, mode, tag string) (bool, string) {
+	cmd := exec.Command(os.Args[0], "-test.run=^TestPCChild$", "-test.v")
+	cmd.Env = append(os.Environ(), "PC_STEP="+step, "PC_CHILD_CASE="+c.String(), "PC_MODE="+mode, "PC_TAG="+tag)
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		return true, ""
+	}
+	var keep []string
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.Contains(line, "Fatal:") || strings.Contains(line, "CRIT") || strings.Contains(line, "panic:") ||
+			strings.Contains(line, "failed to") || strings.Contains(line, "incompatible") {
+			keep = append(keep, strings.TrimSpace(line))
+		}
+	}
+	if len(keep) == 0 {
+		lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+		keep = lines[max(0, len(lines)-8):]
+	}
+	s := step + ": " + strings.Join(keep, " / ")
+	if len(s) > 600 {
+		s = s[:600]
+	}
+	return false, s
+}
+
+// pcStores maps each physical store directory (links resolved) to its keys.
+func pcStores(t *testing.T, c pcCase) map[string]map[string]string {
+	out := map[string]map[string]string{}
+	add := func(dir string) {
+		real, err := filepath.EvalSymlinks(dir)
+		require.NoError(t, err)
+		if info, err := os.Stat(real); err != nil || !info.IsDir() {
+			return
+		}
+		if _, ok := out[real]; ok {
+			return
+		}
+		if _, err := os.Stat(filepath.Join(real, "CURRENT")); os.IsNotExist(err) {
+			if m, _ := filepath.Glob(filepath.Join(real, "MANIFEST-*")); len(m) == 0 {
+				return
+			}
+		}
+		create := leveldb.NewProducer
+		markers, _ := filepath.Glob(filepath.Join(real, "OPTIONS-*"))
+		if len(markers) > 0 {
+			create = pebble.NewProducer
+		}
+		var db kvdb.Store
+		db, err = create(filepath.Dir(real), func(string) (int, int) { return 8 << 20, 64 }).OpenDB(filepath.Base(real))
+		require.NoError(t, err, real)
+		keys := map[string]string{}
+		it := db.NewIterator(nil, nil)
+		for it.Next() {
+			keys[string(it.Key())] = string(bytes.Clone(it.Value()))
+		}
+		require.NoError(t, it.Error())
+		it.Release()
+		require.NoError(t, db.Close())
+		out[real] = keys
+	}
+	backends, err := filepath.Glob(filepath.Join(c.chaindata(), "*", "*"))
+	require.NoError(t, err)
+	external, err := filepath.Glob(filepath.Join(c.root(), "separate", "*"))
+	require.NoError(t, err)
+	for _, dir := range append(backends, external...) {
+		add(dir)
+	}
+	return out
+}
+
+func pcCompare(before, after map[string]map[string]string, root string) (string, bool) {
+	var notes []string
+	stores, keys, missing, changed := 0, 0, 0, 0
+	for dir, old := range before {
+		stores++
+		now, ok := after[dir]
+		rel, _ := filepath.Rel(root, dir)
+		if !ok {
+			return "store disappeared: " + rel, false
+		}
+		for k, v := range old {
+			keys++
+			if got, ok := now[k]; !ok {
+				missing++
+				notes = append(notes, fmt.Sprintf("missing %s %x", rel, k))
+			} else if got != v {
+				changed++
+				notes = append(notes, fmt.Sprintf("changed %s %x", rel, k))
+			}
+		}
+	}
+	for dir := range after {
+		if _, ok := before[dir]; !ok {
+			rel, _ := filepath.Rel(root, dir)
+			notes = append(notes, "new store "+rel)
+		}
+	}
+	sort.Strings(notes)
+	if len(notes) > 4 {
+		notes = notes[:4]
+	}
+	return fmt.Sprintf("stores=%d keys=%d missing=%d changed=%d %s", stores, keys, missing, changed, strings.Join(notes, "; ")), missing == 0
+}
+
+// pcTree hashes every entry under dir without following links.
+func pcTree(t *testing.T, dir string) map[string]string {
+	out := map[string]string{}
+	require.NoError(t, filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		val := info.Mode().String()
+		if info.Mode().IsRegular() {
+			f, err := os.Open(path)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = f.Close() }()
+			h := sha256.New()
+			if _, err := io.Copy(h, f); err != nil {
+				return err
+			}
+			val += fmt.Sprintf(" %x", h.Sum(nil))
+		}
+		out[path] = val
+		return nil
+	}))
+	return out
+}
+
+func pcOK(c pcCase) string { return c.root() + ".ok" }
+
+func pcVerifyOld(t *testing.T, c pcCase, label string) {
+	for _, step := range []string{"restart", "write", "restart"} {
+		if ok, why := pcRun(step, c, "path", "old-"); !ok {
+			fmt.Printf("RESULT v2.0.51 %s %s: DOES NOT WORK: %s\n", label, c, why)
+			return
+		}
+	}
+	external := 0
+	sep := filepath.Join(c.root(), "separate") + string(filepath.Separator)
+	for dir, keys := range pcStores(t, c) {
+		if strings.HasPrefix(dir, sep) {
+			external += len(keys)
+		}
+	}
+	if external == 0 {
+		fmt.Printf("RESULT v2.0.51 %s %s: starts, but the outside store holds no keys\n", label, c)
+		return
+	}
+	fmt.Printf("RESULT v2.0.51 %s %s: works, keys in the outside store=%d\n", label, c, external)
+	require.NoError(t, os.WriteFile(pcOK(c), []byte(label), 0600))
+}
+
+// pcCopy copies a case directory, so that each trial starts from the same data.
+func pcCopy(t *testing.T, c pcCase, suffix string) (string, []string) {
+	dst := c.root() + suffix
+	require.NoError(t, os.RemoveAll(dst))
+	require.NoError(t, exec.Command("cp", "-a", c.root(), dst).Run())
+	return dst, []string{"PC_SUFFIX=" + suffix}
+}
+
+func pcStoresAt(t *testing.T, c pcCase, root string) map[string]map[string]string {
+	t.Helper()
+	old := os.Getenv("PC_SUFFIX")
+	t.Setenv("PC_SUFFIX", strings.TrimPrefix(root, c.root()))
+	defer func() { t.Setenv("PC_SUFFIX", old) }()
+	return pcStores(t, c)
+}
+
+func pcAccept(t *testing.T, c pcCase, label string) {
+	report := func(format string, a ...any) {
+		fmt.Printf("RESULT case1 %s %s: %s\n", label, c, fmt.Sprintf(format, a...))
+	}
+	root, env := pcCopy(t, c, "-c1")
+	last := pcStoresAt(t, c, root)
+	warned := false
+	for _, epoch := range []string{"73", "74"} {
+		env := append(env, "PC_EPOCH="+epoch, "PC_TAG="+epoch)
+		for _, step := range []string{"restart", "write", "restart"} {
+			ok, out := pcExec(step, c, "path", env...)
+			warned = warned || strings.Contains(out, "A database route names a path")
+			if !ok {
+				report("FAILED at epoch %s %s: %s", epoch, step, pcReason(out))
+				return
+			}
+		}
+		now := pcStoresAt(t, c, root)
+		notes, intact := pcCompare(last, now, root)
+		report("two restarts, epoch %s written: intact=%t %s", epoch, intact, notes)
+		last = now
+	}
+	if c.epoch() {
+		_, err := os.Stat(filepath.Join(root, "separate", "epoch-74", "CURRENT"))
+		report("new epoch store created on the path=%t", err == nil)
+	}
+	report("warning logged=%t", warned)
+}
+
+func pcEmpty(t *testing.T, c pcCase, label string) {
+	for _, shape := range []string{"missing", "empty", "skeleton"} {
+		for _, step := range []string{"restart", "create"} {
+			root, env := pcCopy(t, c, "-c2")
+			chaindata := filepath.Join(root, "dd", "chaindata")
+			require.NoError(t, os.RemoveAll(chaindata))
+			if shape != "missing" {
+				require.NoError(t, os.Mkdir(chaindata, 0700))
+			}
+			if shape == "skeleton" {
+				MakeDBDirs(chaindata)
+			}
+			before := pcTree(t, root)
+			ok, out := pcExec(step, c, "path", env...)
+			refused := !ok && strings.Contains(out, "a first start needs single directory names")
+			unchanged := fmt.Sprint(before) == fmt.Sprint(pcTree(t, root))
+			genesis := map[string]string{"restart": "without", "create": "with"}[step]
+			fmt.Printf("RESULT case2 %s %s: chaindata %s, %s genesis: refused=%t unchanged=%t %s\n",
+				label, c, shape, genesis, refused, unchanged, map[bool]string{false: pcReason(out)}[refused && unchanged])
+		}
+	}
+}
+
+// pcMissing starts with chaindata intact and the outside stores gone, as with
+// a disk that isn't mounted.
+func pcMissing(t *testing.T, c pcCase, label string) {
+	full := pcStoresAt(t, c, c.root())
+	for _, step := range []string{"restart", "create"} {
+		genesis := map[string]string{"restart": "without", "create": "with"}[step]
+		report := func(format string, a ...any) {
+			fmt.Printf("RESULT case3 %s %s %s genesis: %s\n", label, c, genesis, fmt.Sprintf(format, a...))
+		}
+		root, env := pcCopy(t, c, "-c3")
+		require.NoError(t, os.Rename(filepath.Join(root, "separate"), filepath.Join(root, "away")))
+		require.NoError(t, os.Mkdir(filepath.Join(root, "separate"), 0700))
+		before := pcStoresAt(t, c, root)
+		ok, out := pcExec(step, c, "path", env...)
+		created, err := os.ReadDir(filepath.Join(root, "separate"))
+		require.NoError(t, err)
+		var names []string
+		for _, e := range created {
+			names = append(names, e.Name())
+		}
+		report("started=%t genesisApplied=%t createdOnPath=%v %s", ok, strings.Contains(out, "Applying genesis state"), names, pcReason(out))
+		notes, _ := pcCompare(before, pcStoresAt(t, c, root), root)
+		report("chaindata and outside after the start: %s", notes)
+		require.NoError(t, os.RemoveAll(filepath.Join(root, "separate")))
+		require.NoError(t, os.Rename(filepath.Join(root, "away"), filepath.Join(root, "separate")))
+		ok, out = pcExec("restart", c, "path", env...)
+		now := pcStoresAt(t, c, root)
+		moved := map[string]map[string]string{}
+		for dir, keys := range full {
+			rel, err := filepath.Rel(c.root(), dir)
+			require.NoError(t, err)
+			moved[filepath.Join(root, rel)] = keys
+		}
+		notes, _ = pcCompare(moved, now, root)
+		report("store back: starts=%t %s; against the data before the fault: %s", ok, pcReason(out), notes)
+	}
+}
+
+// pcDirty marks stores as an interrupted flush leaves them.
+func pcDirty(t *testing.T, c pcCase, label string) {
+	for _, where := range []string{"outside", "chaindata main (control)"} {
+		root, env := pcCopy(t, c, "-c4")
+		dirs, err := filepath.Glob(filepath.Join(root, "separate", "*"))
+		require.NoError(t, err)
+		if where != "outside" {
+			dirs = []string{filepath.Join(root, "dd", "chaindata", c.backend+"-fsh", "main")}
+		}
+		for _, dir := range dirs {
+			create := leveldb.NewProducer
+			if c.backend == "pebble" && !(where != "outside" && c.backend == "leveldb") {
+				create = pebble.NewProducer
+			}
+			db, err := create(filepath.Dir(dir), func(string) (int, int) { return 8 << 20, 64 }).OpenDB(filepath.Base(dir))
+			require.NoError(t, err)
+			require.NoError(t, db.Put(FlushIDKey, append([]byte{flushable.DirtyPrefix}, []byte("interrupted")...)))
+			require.NoError(t, db.Close())
+		}
+		ok, out := pcExec("restart", c, "path", env...)
+		fmt.Printf("RESULT case4 %s %s: dirty %s (%d stores): starts=%t %s\n", label, c, where, len(dirs), ok, pcReason(out))
+	}
+}
+
+func TestPC(t *testing.T) {
+	phase := os.Getenv("PC_PHASE")
+	switch phase {
+	case "":
+		t.Skip("set PC_PHASE")
+	case "dirty":
+		c := pcParse(os.Getenv("PC_CASE"))
+		fmt.Printf("RESULT dirty stores %v\n", pcDirtyStores(pcStores(t, c), c.root()))
+	case "compare":
+		c := pcParse(os.Getenv("PC_CASE"))
+		load := func(suffix string) map[string]map[string]string {
+			root := c.root() + suffix
+			out := map[string]map[string]string{}
+			for dir, keys := range pcStoresAt(t, c, root) {
+				rel, err := filepath.Rel(root, dir)
+				require.NoError(t, err)
+				delete(keys, string(FlushIDKey))
+				out[rel] = keys
+			}
+			return out
+		}
+		a, b := load(os.Getenv("PC_A")), load(os.Getenv("PC_B"))
+		differ, total := 0, 0
+		for store, keys := range a {
+			for k, v := range keys {
+				total++
+				if got, ok := b[store][k]; !ok || got != v {
+					differ++
+				}
+			}
+		}
+		for store, keys := range b {
+			for k := range keys {
+				if _, ok := a[store][k]; !ok {
+					differ++
+				}
+			}
+		}
+		fmt.Printf("RESULT compare stores=%d/%d keys=%d differing=%d\n", len(a), len(b), total, differ)
+	case "old-path":
+		for _, c := range pcPathCases(os.Getenv("PC_BACKEND")) {
+			if !strings.Contains(" "+os.Getenv("PC_CASES")+" ", " "+c.req+":"+c.suffix+" ") {
+				continue
+			}
+			if ok, why := pcRun("create", c, "path", ""); !ok {
+				fmt.Printf("RESULT v2.0.51 path %s: DOES NOT WORK: %s\n", c, why)
+				continue
+			}
+			pcVerifyOld(t, c, "path")
+		}
+	case "old-default":
+		ok, why := pcRun("create", pcParse(os.Getenv("PC_CASE")), "default", "")
+		require.True(t, ok, why)
+	case "old-transformed":
+		pcVerifyOld(t, pcParse(os.Getenv("PC_CASE")), "transform")
+	case "accept", "empty", "faults":
+		all := pcPathCases(os.Getenv("PC_BACKEND"))
+		markers, err := filepath.Glob(filepath.Join(os.Getenv("PC_ROOT"), "*.ok"))
+		require.NoError(t, err)
+		ran := 0
+		for _, marker := range markers {
+			label, err := os.ReadFile(marker)
+			require.NoError(t, err)
+			label = []byte(os.Getenv("PC_LABEL") + " " + string(label))
+			for _, c := range all {
+				if pcOK(c) != marker {
+					continue
+				}
+				switch phase {
+				case "accept":
+					pcAccept(t, c, string(label))
+				case "empty":
+					pcEmpty(t, c, string(label))
+				case "faults":
+					// One route per store kind keeps the log readable.
+					if c.suffix == "fsh" || (c.req == "gossip" && c.suffix == "drc") {
+						pcMissing(t, c, string(label))
+						pcDirty(t, c, string(label))
+					}
+				}
+				ran++
+			}
+		}
+		fmt.Printf("RESULT %s %s: %d datadirs that worked on v2.0.51\n", phase, os.Getenv("PC_LABEL"), ran)
+	}
+}
