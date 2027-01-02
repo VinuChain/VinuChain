@@ -104,6 +104,11 @@ func removeTransformDir(chaindataDir string) error {
 // moved, because it is on another filesystem than chaindata.
 func checkMovable(chaindataDir string, dbs []multidb.DBLocator) error {
 	probe := filepath.Join(integration.TransformDir(chaindataDir), transformProbe)
+	if found, err := exists(probe); err != nil {
+		return err
+	} else if found {
+		return fmt.Errorf("unexpected move probe at %s. Preserve it and check its contents", probe)
+	}
 	for _, db := range dbs {
 		for _, dir := range []string{filepath.Join(chaindataDir, string(db.Type)), dbPath(chaindataDir, db)} {
 			if found, err := exists(dir); err != nil {
@@ -113,7 +118,7 @@ func checkMovable(chaindataDir string, dbs []multidb.DBLocator) error {
 			}
 			file := filepath.Join(dir, transformProbe)
 			if err := writeSynced(file, nil); err != nil {
-				return err
+				return fmt.Errorf("cannot create move probe %s. Check for an existing entry before retrying: %w", file, err)
 			}
 			if err := os.Rename(file, probe); err != nil {
 				return errors.Join(fmt.Errorf("databases can't be moved from %s. It must be on the same filesystem as %s: %w", dir, chaindataDir, err), os.Remove(file))
@@ -131,12 +136,14 @@ func checkMovable(chaindataDir string, dbs []multidb.DBLocator) error {
 func checkLinks(chaindataDir string, types []multidb.TypeName) error {
 	for _, typ := range types {
 		dir := filepath.Join(chaindataDir, string(typ))
-		_ = os.Remove(filepath.Join(dir, transformProbe)) // from an interrupted run
 		entries, err := os.ReadDir(dir)
 		if err != nil {
 			return err
 		}
 		for _, entry := range entries {
+			if entry.Name() == transformProbe {
+				return fmt.Errorf("unexpected move probe at %s. Preserve it and check its contents", filepath.Join(dir, entry.Name()))
+			}
 			if entry.Type()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
 				return fmt.Errorf("%s is a link. Replace it with the database itself", filepath.Join(dir, entry.Name()))
 			}
@@ -381,12 +388,21 @@ func checkTransformInventory(dir string, plan transformPlan) error {
 		return errors.New("transform plan has a destination without tables")
 	}
 	remaining := maps.Clone(plan.Tables)
+	stillOriginal := maps.Clone(originals)
 	for _, db := range plan.Originals {
 		root, raw := dir, live
 		if moved, err := exists(dbPath(originalsDir(dir), db)); err != nil {
 			return err
 		} else if moved {
 			root, raw = originalsDir(dir), backups
+			delete(stillOriginal, db)
+			if !copies[db] {
+				if found, err := exists(dbPath(dir, db)); err != nil {
+					return err
+				} else if found {
+					return fmt.Errorf("both %s and %s exist", dbPath(dir, db), dbPath(root, db))
+				}
+			}
 		}
 		tables, err := readTransformTables(root, db, raw)
 		if err != nil {
@@ -405,6 +421,11 @@ func checkTransformInventory(dir string, plan transformPlan) error {
 		if moved, err := exists(dbPath(dir, change.New)); err != nil {
 			return err
 		} else if moved {
+			if found, err := exists(dbPath(dir, change.Old)); err != nil {
+				return err
+			} else if found {
+				return fmt.Errorf("both %s and %s exist", dbPath(dir, change.Old), dbPath(dir, change.New))
+			}
 			db = change.New
 		}
 		tables, err := readTransformTables(dir, db, live)
@@ -421,6 +442,32 @@ func checkTransformInventory(dir string, plan transformPlan) error {
 	}
 	if len(remaining) != 0 {
 		return errors.New("transform plan has tables without a source")
+	}
+	// Every copy must be accounted for before the first move. A live
+	// database at a reused path is still the original until it is backed up.
+	staged, _ := integration.SupportedDBs(copiesDir(dir), checkCache)
+	expected := plan.expectedTables()
+	for _, db := range plan.Copies {
+		root, raw := copiesDir(dir), staged
+		pending, err := exists(dbPath(root, db))
+		if err != nil {
+			return err
+		}
+		installed, err := exists(dbPath(dir, db))
+		if err != nil {
+			return err
+		}
+		if installed && !stillOriginal[db] {
+			if pending {
+				return fmt.Errorf("both %s and %s exist", dbPath(root, db), dbPath(dir, db))
+			}
+			root, raw = dir, live
+		} else if !pending {
+			return fmt.Errorf("missing copy at %s", dbPath(root, db))
+		}
+		if err := checkTransformTables(root, db, raw, expected[db]); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -484,9 +531,7 @@ func readTransformTables(dir string, db multidb.DBLocator, raw map[multidb.TypeN
 	return tables, nil
 }
 
-// Listing the databases that happen to be present cannot detect a missing
-// database. Check each destination and its entire table list against the plan.
-func checkMovedTables(chaindataDir string, plan transformPlan) error {
+func (plan transformPlan) expectedTables() map[multidb.DBLocator]map[string]string {
 	expected := make(map[multidb.DBLocator]map[string]string)
 	for req, route := range plan.Tables {
 		locator := dbLocatorOf(route)
@@ -495,21 +540,33 @@ func checkMovedTables(chaindataDir string, plan transformPlan) error {
 		}
 		expected[locator][req] = route.Table
 	}
+	return expected
+}
+
+// Consume one expected list so duplicates, omissions and extra tables all fail.
+func checkTransformTables(root string, db multidb.DBLocator, raw map[multidb.TypeName]kvdb.IterableDBProducer, want map[string]string) error {
+	tables, err := readTransformTables(root, db, raw)
+	if err != nil {
+		return err
+	}
+	for _, table := range tables {
+		if prefix, ok := want[table.Req]; !ok || prefix != table.Table {
+			return fmt.Errorf("unexpected table %q in %s", table.Req, dbPath(root, db))
+		}
+		delete(want, table.Req)
+	}
+	if len(want) != 0 {
+		return fmt.Errorf("missing planned tables in %s", dbPath(root, db))
+	}
+	return nil
+}
+
+// Check the destinations again after the moves, before retiring backups.
+func checkMovedTables(chaindataDir string, plan transformPlan) error {
 	raw, _ := integration.SupportedDBs(chaindataDir, checkCache)
-	for locator, want := range expected {
-		name := dbPath(chaindataDir, locator)
-		tables, err := readTransformTables(chaindataDir, locator, raw)
-		if err != nil {
+	for locator, want := range plan.expectedTables() {
+		if err := checkTransformTables(chaindataDir, locator, raw, want); err != nil {
 			return err
-		}
-		for _, table := range tables {
-			if prefix, ok := want[table.Req]; !ok || prefix != table.Table {
-				return fmt.Errorf("unexpected table %q in %s", table.Req, name)
-			}
-			delete(want, table.Req)
-		}
-		if len(want) != 0 {
-			return fmt.Errorf("missing planned tables in %s", name)
 		}
 	}
 	return nil
@@ -545,12 +602,17 @@ func syncTransformDir(dir string) error {
 }
 
 func writeSynced(name string, text []byte) error {
-	f, err := os.Create(name)
+	// A probe can be inside an original database. Never follow or replace
+	// an existing entry, even if it looks like an earlier probe.
+	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
 	}
 	_, err = f.Write(text)
-	return errors.Join(err, syncFile(f), f.Close())
+	if err := errors.Join(err, syncFile(f), f.Close()); err != nil {
+		return errors.Join(err, os.Remove(name))
+	}
+	return nil
 }
 
 func sortedDBs(dbs map[multidb.DBLocator]bool) []multidb.DBLocator {

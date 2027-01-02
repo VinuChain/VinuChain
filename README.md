@@ -113,11 +113,20 @@ starting the node so that the command can finish cleanup safely. If a saved plan
 disagrees with the databases, preserve the entire data directory and ask a maintainer
 to check it.
 
+If the command reports an existing `transform-probe`, preserve that entry. A stopped
+run can leave an empty probe in a database or its parent. Check the path and its
+contents before moving it aside, then retry with the same preset. Do not remove
+files from the saved plan or its copies.
+
 The node and database commands share the empty file `chaindata/.opera.lock`. Leave it
 in place, including when using a link to another drive. An interrupted first start
 will not clear a linked `chaindata`. Check the target and back it up before restarting
 through its real directory. The snapshot script also expects real directories so
 it can archive the data and check for a pending transform.
+
+On a failed first start, cleanup keeps the database type directories in place so
+they can remain mounted. Leave `chaindata/unfinished` in place if cleanup stops.
+The next start uses it to retry cleanup before applying genesis.
 
 If an older version left databases in `tmp`, preserve both `tmp` and `chaindata`. Either may
 contain the only complete copy of a database. Back up both and ask a maintainer for help

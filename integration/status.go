@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"errors"
 	"os"
 	"path"
 )
@@ -51,13 +52,14 @@ func isEmptyDBSkeleton(chaindataDir string) bool {
 	return true
 }
 
-func setGenesisProcessing(chaindataDir string) {
-	f, _ := os.Create(path.Join(chaindataDir, "unfinished"))
-	if f != nil {
-		_ = f.Close()
+func setGenesisProcessing(chaindataDir string) error {
+	f, err := os.OpenFile(path.Join(chaindataDir, "unfinished"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
 	}
+	return errors.Join(f.Sync(), f.Close())
 }
 
-func setGenesisComplete(chaindataDir string) {
-	_ = os.Remove(path.Join(chaindataDir, "unfinished"))
+func setGenesisComplete(chaindataDir string) error {
+	return os.Remove(path.Join(chaindataDir, "unfinished"))
 }

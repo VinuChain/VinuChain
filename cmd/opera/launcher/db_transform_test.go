@@ -532,16 +532,18 @@ func TestReadFlushIDReleasesDatabases(t *testing.T) {
 	}
 }
 
-// An unfinished run left copies or originals, or the folder of a check. The next
-// one removes them.
+// The private workspace can contain copies, originals and an empty probe.
+// Names in live database directories are checked separately and preserved.
 func TestTransformDBsRemovesLeftovers(t *testing.T) {
 	test := newTransformTest(t, "ldb-1", nil)
-	for _, name := range []string{"transform/copies/leveldb-fsh/main", "transform/originals/pebble-fsh/main", "leveldb-fsh/" + transformProbe} {
+	for _, name := range []string{"transform/copies/leveldb-fsh/main", "transform/originals/pebble-fsh/main"} {
 		require.NoError(t, os.MkdirAll(filepath.Join(test.chaindata, name), 0700))
 	}
+	probe := filepath.Join(integration.TransformDir(test.chaindata), transformProbe)
+	require.NoError(t, os.WriteFile(probe, nil, 0600))
 	require.NoError(t, transformDBs(test.cfg))
 	test.requireDone()
-	require.NoDirExists(t, filepath.Join(test.chaindata, "leveldb-fsh", transformProbe))
+	require.NoFileExists(t, probe)
 }
 
 // chaindata, one type of databases, or one database is on another filesystem.

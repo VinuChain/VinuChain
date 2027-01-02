@@ -134,15 +134,20 @@ func migrate(dbs kvdb.FlushableDBProducer, cfg Configs) error {
 	return nil
 }
 
-func CheckStateInitialized(chaindataDir string, cfg DBsConfig) error {
+func CheckStateInitialized(chaindataDir string, cfg DBsConfig) (err error) {
 	if err := CheckTransformFinished(chaindataDir); err != nil {
 		return err
 	}
 	if isInterrupted(chaindataDir) {
 		return errors.New("genesis processing isn't finished")
 	}
-	runtimeProducers, runtimeScopedProducers := SupportedDBs(chaindataDir, cfg.RuntimeCache)
-	dbs, err := MakeMultiProducer(runtimeProducers, runtimeScopedProducers, cfg.Routing)
+	raw := rawDBs(chaindataDir, cfg.RuntimeCache)
+	for typ, producer := range raw {
+		checked := &checkProducer{IterableDBProducer: producer}
+		defer checked.closeRemaining(&err)
+		raw[typ] = checked
+	}
+	dbs, err := MakeMultiProducer(raw, scopedDBs(raw), cfg.Routing)
 	if err != nil {
 		return err
 	}
@@ -162,7 +167,9 @@ func compactDB(typ multidb.TypeName, name string, producer kvdb.DBProducer) erro
 func makeEngine(chaindataDir string, g *genesis.Genesis, genesisProc bool, cfg Configs) (*abft.Lachesis, *vecmt.Index, *gossip.Store, *abft.Store, gossip.BlockProc, func() error, error) {
 	// Genesis processing
 	if genesisProc {
-		setGenesisProcessing(chaindataDir)
+		if err := setGenesisProcessing(chaindataDir); err != nil {
+			return nil, nil, nil, nil, gossip.BlockProc{}, nil, fmt.Errorf("failed to mark genesis processing: %w", err)
+		}
 		// use increased DB cache for genesis processing
 		genesisProducers, _ := SupportedDBs(chaindataDir, cfg.DBs.GenesisCache)
 		if g == nil {
@@ -172,13 +179,15 @@ func makeEngine(chaindataDir string, g *genesis.Genesis, genesisProc bool, cfg C
 		if err != nil {
 			return nil, nil, nil, nil, gossip.BlockProc{}, nil, fmt.Errorf("failed to make DB multi-producer: %v", err)
 		}
-		err = applyGenesis(dbs, *g, cfg)
-		if err != nil {
-			_ = dbs.Close()
-			return nil, nil, nil, nil, gossip.BlockProc{}, nil, fmt.Errorf("failed to apply genesis state: %v", err)
+		if err := applyGenesis(dbs, *g, cfg); err != nil {
+			return nil, nil, nil, nil, gossip.BlockProc{}, nil, fmt.Errorf("failed to apply genesis state: %w", errors.Join(err, dbs.Close()))
 		}
-		_ = dbs.Close()
-		setGenesisComplete(chaindataDir)
+		if err := dbs.Close(); err != nil {
+			return nil, nil, nil, nil, gossip.BlockProc{}, nil, fmt.Errorf("failed to close genesis databases: %w", err)
+		}
+		if err := setGenesisComplete(chaindataDir); err != nil {
+			return nil, nil, nil, nil, gossip.BlockProc{}, nil, fmt.Errorf("failed to clear genesis marker: %w", err)
+		}
 	}
 	// Compact DBs after first launch
 	if genesisProc {

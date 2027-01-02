@@ -60,6 +60,8 @@ free space for a second copy of the databases, which it writes to the folder
 chaindata/transform. If interrupted, run the same command again with the same
 --db.preset. If there is a saved plan, the command finishes it and stops.
 Keep the working folder until the command finishes.
+If an existing transform-probe blocks the command, preserve it and check its
+contents before moving it aside and retrying.
 `,
 			},
 			{
@@ -111,7 +113,9 @@ func makeCheckedDBsProducers(cfg *config) (map[multidb.TypeName]kvdb.IterableDBP
 		utils.Fatalf("%v", err)
 	}
 	if err := integration.CheckStateInitialized(chaindataDir, cfg.DBs); err != nil {
-		unlock()
+		// Keep the lock even while reporting an initialization or close
+		// failure. Fatalf exits the process, which releases the lock.
+		defer unlock()
 		utils.Fatalf("%v", err)
 	}
 	return makeUncheckedDBsProducers(cfg), unlock

@@ -7,6 +7,9 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/Fantom-foundation/lachesis-base/abft"
+	"github.com/Fantom-foundation/lachesis-base/inter/idx"
+	"github.com/Fantom-foundation/lachesis-base/inter/pos"
 	"github.com/Fantom-foundation/lachesis-base/kvdb"
 	"github.com/Fantom-foundation/lachesis-base/kvdb/flushable"
 	"github.com/Fantom-foundation/lachesis-base/kvdb/multidb"
@@ -14,6 +17,250 @@ import (
 
 	"github.com/Fantom-foundation/go-opera/integration"
 )
+
+func TestTransformProbePreservesExistingEntries(t *testing.T) {
+	for _, where := range []string{"type", "database", "working directory"} {
+		for _, kind := range []string{"file", "link", "empty directory"} {
+			t.Run(where+"/"+kind, func(t *testing.T) {
+				dir := t.TempDir()
+				db := multidb.DBLocator{Type: "leveldb-fsh", Name: "main"}
+				typ := filepath.Join(dir, string(db.Type))
+				live := dbPath(dir, db)
+				work := integration.TransformDir(dir)
+				require.NoError(t, os.MkdirAll(live, 0700))
+				require.NoError(t, os.MkdirAll(work, 0700))
+				parent := map[string]string{"type": typ, "database": live, "working directory": work}[where]
+				name := filepath.Join(parent, transformProbe)
+				target := name
+				switch kind {
+				case "link":
+					target = filepath.Join(t.TempDir(), "keep")
+					if err := os.Symlink(target, name); err != nil {
+						t.Skip("needs file links:", err)
+					}
+				case "empty directory":
+					require.NoError(t, os.Mkdir(name, 0700))
+				}
+				if kind != "empty directory" {
+					require.NoError(t, os.WriteFile(target, []byte("keep"), 0600))
+				}
+				// A type-level collision must be rejected before enumerating DBs.
+				err := checkLinks(dir, []multidb.TypeName{db.Type})
+				if err == nil {
+					err = checkMovable(dir, []multidb.DBLocator{db})
+				}
+				require.ErrorContains(t, err, name)
+				info, err := os.Lstat(name)
+				require.NoError(t, err)
+				require.Equal(t, kind == "link", info.Mode()&os.ModeSymlink != 0)
+				require.Equal(t, kind == "empty directory", info.IsDir())
+				if kind != "empty directory" {
+					data, err := os.ReadFile(target)
+					require.NoError(t, err)
+					require.Equal(t, "keep", string(data))
+				}
+			})
+		}
+	}
+}
+
+func TestTransformRetryChecksCopiesBeforeMoving(t *testing.T) {
+	for _, tc := range []struct {
+		name, layout, typ  string
+		installed, badList bool
+	}{
+		{"missing staged copy", "ldb-1", "leveldb-fsh", false, false},
+		{"missing replacement at reused path", "legacy-pbl", "pebble-fsh", false, false},
+		{"staged table list", "ldb-1", "leveldb-fsh", false, true},
+		{"installed table list", "legacy-pbl", "pebble-fsh", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			test := newTransformTest(t, tc.layout, nil)
+			t.Cleanup(resetSteps)
+			dir := test.chaindata
+			plan := integration.TransformPlan(dir)
+			stop := errors.New("leave saved plan")
+			renameDB = func(from, to string) error {
+				if to != plan && !tc.installed {
+					return stop
+				}
+				return os.Rename(from, to)
+			}
+			removeAll = func(name string) error {
+				if name == plan {
+					return stop
+				}
+				return os.RemoveAll(name)
+			}
+			require.ErrorIs(t, transformDBs(test.cfg), stop)
+			resetSteps()
+			root := copiesDir(dir)
+			if tc.installed {
+				root = dir
+			}
+			db := multidb.DBLocator{Type: multidb.TypeName(tc.typ), Name: "main"}
+			name := dbPath(root, db)
+			require.DirExists(t, name)
+			var restore func()
+			if tc.badList {
+				raw, _ := integration.SupportedDBs(root, checkCache)
+				write := func(tables []multidb.TableRecord) []multidb.TableRecord {
+					t.Helper()
+					store, err := raw[db.Type].OpenDB(db.Name)
+					require.NoError(t, err)
+					before, err := multidb.ReadTablesList(store, integration.TablesKey)
+					require.NoError(t, err)
+					require.NoError(t, errors.Join(multidb.WriteTablesList(store, integration.TablesKey, tables), store.Close()))
+					return before
+				}
+				tables := write([]multidb.TableRecord{{Req: "unexpected"}})
+				restore = func() { write(tables) }
+			} else {
+				aside := filepath.Join(test.cfg.Node.DataDir, "saved")
+				require.NoError(t, os.Rename(name, aside))
+				restore = func() { require.NoError(t, os.Rename(aside, name)) }
+			}
+			count := atStep(t, 0, false, false, nil)
+			err := transformDBs(test.cfg)
+			resetSteps()
+			require.Error(t, err)
+			require.Zero(t, *count, "validate copies before any move or removal")
+			require.FileExists(t, plan)
+			if !tc.installed {
+				require.DirExists(t, filepath.Join(dir, "pebble-fsh", "main"))
+				require.NoDirExists(t, filepath.Join(originalsDir(dir), "pebble-fsh", "main"))
+			}
+			restore()
+			require.True(t, test.requireFinishes())
+		})
+	}
+}
+
+func TestTransformPreservesUnexpectedWorkspaceProbe(t *testing.T) {
+	test := newTransformTest(t, "ldb-1", nil)
+	work := integration.TransformDir(test.chaindata)
+	require.NoError(t, os.Mkdir(work, 0700))
+	name := filepath.Join(work, transformProbe)
+	require.NoError(t, os.WriteFile(name, []byte("keep"), 0600))
+	require.ErrorContains(t, transformDBs(test.cfg), "isn't from 'db transform'")
+	data, err := os.ReadFile(name)
+	require.NoError(t, err)
+	require.Equal(t, "keep", string(data))
+	require.NoError(t, os.Rename(name, filepath.Join(test.cfg.Node.DataDir, "saved")))
+	require.NoError(t, transformDBs(test.cfg))
+	test.requireDone()
+}
+
+func TestInitializationClosesEarlierDatabases(t *testing.T) {
+	for _, failure := range []string{"busy", "dirty"} {
+		t.Run(failure, func(t *testing.T) {
+			cfg := transformConfig(t.TempDir(), "ldb-1")
+			dir := filepath.Join(cfg.Node.DataDir, "chaindata")
+			integration.MakeDBDirs(dir)
+			unlock, err := integration.LockChaindata(dir)
+			require.NoError(t, err)
+			defer unlock()
+			raw, _ := integration.SupportedDBs(dir, checkCache)
+			producer := raw["leveldb-fsh"]
+			a, err := producer.OpenDB("a")
+			require.NoError(t, err)
+			require.NoError(t, a.Close())
+			b, err := producer.OpenDB("b")
+			require.NoError(t, err)
+			if failure == "dirty" {
+				require.NoError(t, b.Put(integration.FlushIDKey, []byte{flushable.DirtyPrefix, 1}))
+				require.NoError(t, b.Close())
+			}
+			err = integration.CheckStateInitialized(dir, cfg.DBs)
+			if failure == "busy" {
+				require.NoError(t, b.Close())
+				require.Error(t, err)
+			} else {
+				require.ErrorContains(t, err, "dirty state")
+			}
+			require.ErrorContains(t, integration.CheckTransform(dir), "Another opera process")
+			for _, name := range []string{"a", "b"} {
+				reopened, err := producer.OpenDB(name)
+				require.NoError(t, err, "still open before unlocking: "+name)
+				require.NoError(t, reopened.Close())
+			}
+		})
+	}
+}
+
+func TestHealConsensusBeforeMarkingClean(t *testing.T) {
+	for _, step := range []string{"apply", "close", "both", "success"} {
+		t.Run(step, func(t *testing.T) {
+			producer := newMetadataProducer(t)
+			main, err := producer.OpenDB("main")
+			require.NoError(t, err)
+			require.NoError(t, main.Put(integration.FlushIDKey, []byte{flushable.DirtyPrefix, 1}))
+			consensus := abft.NewStore(main, nil, panics("test"), abft.LiteStoreConfig())
+			var genesis *abft.Genesis
+			if step == "success" || step == "close" {
+				genesis = &abft.Genesis{Epoch: 1, Validators: pos.EqualWeightValidators([]idx.ValidatorID{1}, 1)}
+			}
+			if step == "close" || step == "both" {
+				producer.closeErr = errors.New("consensus close failed")
+			}
+			err = finishHeal(consensus, genesis, map[multidb.TypeName]kvdb.IterableDBProducer{"leveldb-fsh": producer})
+			if genesis == nil {
+				require.ErrorContains(t, err, "failed to init consensus database")
+			}
+			if producer.closeErr != nil {
+				require.ErrorIs(t, err, producer.closeErr)
+			}
+			want := byte(flushable.DirtyPrefix)
+			if step == "success" {
+				require.NoError(t, err)
+				want = flushable.CleanPrefix
+				require.Equal(t, 2, producer.opens)
+			} else {
+				require.Equal(t, 1, producer.opens, "must not open a writer for clean markers")
+			}
+			require.Equal(t, producer.opens, producer.closes)
+			db, err := producer.FullDBProducer.OpenDB("main")
+			require.NoError(t, err)
+			marker, err := db.Get(integration.FlushIDKey)
+			require.NoError(t, errors.Join(err, db.Close()))
+			require.NotEmpty(t, marker)
+			require.Equal(t, want, marker[0])
+		})
+	}
+}
+
+func TestHealEraseClosesAfterFailedFlush(t *testing.T) {
+	p := newMetadataProducer(t)
+	db, err := p.FullDBProducer.OpenDB("main")
+	require.NoError(t, err)
+	require.NoError(t, errors.Join(db.Put([]byte("key"), []byte("value")), db.Close()))
+	p.batchErr = errors.New("delete batch failed")
+	p.closeErr = errors.New("close failed")
+	err = eraseTable("main", p)
+	require.ErrorIs(t, err, p.batchErr)
+	require.ErrorIs(t, err, p.closeErr)
+	require.Equal(t, 1, p.writes)
+	require.Equal(t, 1, p.closes)
+}
+
+func TestHealEraseStopsOnIteratorError(t *testing.T) {
+	p := newMetadataProducer(t)
+	db, err := p.FullDBProducer.OpenDB("main")
+	require.NoError(t, err)
+	require.NoError(t, errors.Join(db.Put([]byte("key"), []byte("value")), db.Close()))
+	p.iteratorErr = errors.New("iteration failed")
+	p.closeErr = errors.New("close failed")
+	err = eraseTable("main", p)
+	require.ErrorIs(t, err, p.iteratorErr)
+	require.ErrorIs(t, err, p.closeErr)
+	require.Zero(t, p.writes)
+	require.Equal(t, 1, p.closes)
+	db, err = p.FullDBProducer.OpenDB("main")
+	require.NoError(t, err)
+	value, err := db.Get([]byte("key"))
+	require.NoError(t, errors.Join(err, db.Close()))
+	require.Equal(t, []byte("value"), value)
+}
 
 func TestTransformSyncBeforePublication(t *testing.T) {
 	for _, step := range []string{"probe", "temporary plan", "copy file", "originals parent", "working folder", "chaindata"} {
@@ -391,6 +638,7 @@ type metadataProducer struct {
 	putErr, closeErr error
 	opens, closes    int
 	batchErr         error
+	iteratorErr      error
 	writes           int
 }
 
@@ -404,6 +652,9 @@ func (p *metadataProducer) OpenDB(name string) (kvdb.Store, error) {
 	db, err := p.FullDBProducer.OpenDB(name)
 	if err != nil {
 		return nil, err
+	}
+	if p.iteratorErr != nil {
+		db = &brokenDB{Store: db, records: 1, err: p.iteratorErr}
 	}
 	return &metadataStore{db, p}, nil
 }
