@@ -5,13 +5,11 @@ import (
 	"testing"
 
 	"github.com/Fantom-foundation/lachesis-base/inter/idx"
-	"github.com/Fantom-foundation/lachesis-base/kvdb/memorydb"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/opentracing/opentracing-go"
 	"github.com/opentracing/opentracing-go/mocktracer"
 	"github.com/stretchr/testify/require"
 
-	gossiptxtrace "github.com/Fantom-foundation/go-opera/gossip/txtrace"
 	"github.com/Fantom-foundation/go-opera/inter"
 	"github.com/Fantom-foundation/go-opera/logger"
 	"github.com/Fantom-foundation/go-opera/tracing"
@@ -35,7 +33,7 @@ func TestBlockWithSkippedTx(t *testing.T) {
 
 	env := newTestEnv(2, 3)
 	defer env.Close()
-	env.store.txtraceStore = gossiptxtrace.NewStore(memorydb.New())
+	env.store.txtraceStore = newTraceStore()
 
 	applied := env.Transfer(1, 2, utils.ToVC(1))
 	env.incNonce(env.Address(1)) // the nonce gap makes the block skip the next transaction
