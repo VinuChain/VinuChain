@@ -166,11 +166,12 @@ Do not write to the same destination concurrently. When the filesystem
 reports hard links as unsupported, another writer can create a file between
 the final check and the rename and have its file overwritten.
 
-An interruption can leave an incomplete .partial file. If the final link or
-rename fails, the error names the complete .partial file to recover. If only
-temporary-file cleanup fails, both names refer to the same complete file.
-Remove the extra name without editing it. Pipes and devices receive output
-directly and may contain partial data on failure.
+An interruption can leave an incomplete .partial or .partial.gz file. If the
+final link or rename fails, import the complete file from the reported path.
+If only temporary-file cleanup fails, both names refer to the same complete
+file. Remove the extra name without editing it. If directory sync fails or is
+unsupported, verify the backup before deleting traces. Pipes and devices
+receive output directly and may contain partial data on failure.
 `,
 			},
 		},

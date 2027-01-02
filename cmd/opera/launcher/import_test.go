@@ -59,8 +59,8 @@ func encodeEventRecords(t *testing.T, events ...*inter.EventPayload) *bufio.Read
 // ever appended while waiting for the next one, then handed to a
 // processBatch call that failed.
 func TestImportEventRecordsCountsOnlyProcessedBatches(t *testing.T) {
-	e1 := fakeEventPayload(1)
-	e2 := fakeEventPayload(2)
+	e1 := eventWithTransactions(1, 2)
+	e2 := eventWithTransactions(2, 3)
 	buffered := encodeEventRecords(t, e1, e2)
 
 	var processed int
@@ -73,11 +73,12 @@ func TestImportEventRecordsCountsOnlyProcessedBatches(t *testing.T) {
 		return hash.Event{}, errFakeProcessBatch
 	}
 
-	events, txs, _, err := importEventRecords(buffered, maxImportStreamSize, nil, 8*1024*1024, processBatch)
+	events, txs, last, err := importEventRecords(buffered, maxImportStreamSize, nil, 8*1024*1024, processBatch)
 
 	require.ErrorIs(t, err, errFakeProcessBatch)
 	require.Equal(t, 1, events, "only the first, successfully submitted batch should be counted")
-	require.Equal(t, 0, txs)
+	require.Equal(t, 2, txs)
+	require.Equal(t, e1.ID(), last)
 	require.Equal(t, 2, processed, "both batches must have reached processBatch")
 }
 
@@ -221,16 +222,21 @@ func TestImportEventsReportsSubmissions(t *testing.T) {
 	require.NotContains(t, out, "imported=2")
 }
 
-func TestImportEventsInterruptedDuringFinalBatch(t *testing.T) {
+func eventWithTransactions(epoch idx.Epoch, count int) *inter.EventPayload {
 	e := new(inter.MutableEventPayload)
 	e.SetVersion(1)
-	e.SetEpoch(1)
-	e.SetTxs(types.Transactions{
-		types.NewTransaction(1, common.Address{}, new(big.Int), 0, new(big.Int), nil),
-		types.NewTransaction(2, common.Address{}, new(big.Int), 0, new(big.Int), nil),
-	})
+	e.SetEpoch(epoch)
+	txs := make(types.Transactions, count)
+	for i := range txs {
+		txs[i] = types.NewTransaction(uint64(i+1), common.Address{}, new(big.Int), 0, new(big.Int), nil)
+	}
+	e.SetTxs(txs)
 	e.SetPayloadHash(inter.CalcPayloadHash(e))
-	event := e.Build()
+	return e.Build()
+}
+
+func TestImportEventsInterruptedDuringFinalBatch(t *testing.T) {
+	event := eventWithTransactions(1, 2)
 	stop := make(chan os.Signal, 1)
 	events, txs, last, err := importEventRecords(encodeEventRecords(t, event), maxImportStreamSize, stop, 8*1024*1024, func(batch inter.EventPayloads) (hash.Event, error) {
 		require.Len(t, batch, 1)

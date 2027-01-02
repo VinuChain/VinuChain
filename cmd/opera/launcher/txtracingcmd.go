@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -214,18 +215,26 @@ func limitRange(gdb *gossip.Store, from, to idx.Block) (idx.Block, error) {
 // exportTraceToFile publishes regular files only after the export is complete.
 // Existing pipes and devices receive the output directly.
 func exportTraceToFile(fn string, gdb *gossip.Store, bounds *traceRange) error {
-	write := func(w io.Writer) error { return exportAllTraceTo(w, gdb) }
+	return exportTraceToFileWithLimit(fn, gdb, bounds, maxImportStreamSize)
+}
+
+func exportTraceToFileWithLimit(fn string, gdb *gossip.Store, bounds *traceRange, recordLimit uint64) error {
+	write := func(w io.Writer) error { return exportAllTraceTo(w, gdb, recordLimit) }
 	if bounds != nil {
 		to, err := limitRange(gdb, bounds.from, bounds.to)
 		if err != nil {
 			return err
 		}
-		write = func(w io.Writer) error { return exportTraceTo(w, gdb, bounds.from, to) }
+		write = func(w io.Writer) error { return exportTraceTo(w, gdb, bounds.from, to, recordLimit) }
 	} else if _, err := gdb.TraceBlockHeight(); err != nil {
 		// An uninitialized data directory must not look like an empty backup.
 		return err
 	}
+	pattern := filepath.Base(fn) + ".*.partial"
 	if strings.HasSuffix(fn, ".gz") {
+		// A complete file retained after a failed publication must be
+		// directly importable. The importer selects gzip by the last suffix.
+		pattern = strings.TrimSuffix(filepath.Base(fn), ".gz") + ".*.partial.gz"
 		encode := write
 		write = func(w io.Writer) error { return exportTraceGz(w, encode) }
 	}
@@ -237,7 +246,7 @@ func exportTraceToFile(fn string, gdb *gossip.Store, bounds *traceRange) error {
 	if err := checkNoFile(fn); err != nil {
 		return err
 	}
-	fh, err := os.CreateTemp(filepath.Dir(fn), filepath.Base(fn)+".*.partial")
+	fh, err := os.CreateTemp(filepath.Dir(fn), pattern)
 	if err != nil {
 		return err
 	}
@@ -274,6 +283,42 @@ type traceExportFile interface {
 	Name() string
 }
 
+type traceDirectory interface {
+	io.Closer
+	Sync() error
+}
+
+var openTraceDirectory = func(dir string) (traceDirectory, error) {
+	if runtime.GOOS == "windows" {
+		return nil, errors.ErrUnsupported
+	}
+	return os.Open(dir)
+}
+
+// The file has already been synced and closed. Keep it on any directory
+// error and tell the operator which name needs to be checked.
+func syncTraceExportName(fn string) error {
+	dir := filepath.Dir(fn)
+	d, err := openTraceDirectory(dir)
+	if err == nil {
+		err = d.Sync()
+		// Some filesystems reject fsync on directory handles with EINVAL.
+		if errors.Is(err, syscall.EINVAL) || errors.Is(err, errors.ErrUnsupported) {
+			log.Warn("Directory sync is unavailable for the trace export", "file", fn, "err", err)
+			err = nil
+		}
+		err = errors.Join(err, d.Close())
+	} else if errors.Is(err, errors.ErrUnsupported) {
+		log.Warn("Directory sync is unavailable for the trace export", "file", fn, "err", err)
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("the export is complete at %s, but its directory could not be synced and closed. "+
+			"Verify the backup before deleting traces: %w", fn, err)
+	}
+	return nil
+}
+
 func writeTraceFileAndPublish(fn string, fh traceExportFile, write func(io.Writer) error) error {
 	if err := errors.Join(write(fh), fh.Sync(), fh.Close()); err != nil {
 		return errors.Join(fmt.Errorf("the export is not complete, so there is no file %s: %w", fn, err), os.Remove(fh.Name()))
@@ -283,20 +328,14 @@ func writeTraceFileAndPublish(fn string, fh traceExportFile, write func(io.Write
 		if err == nil {
 			err = errors.New("linkOrRenameIfAbsent reported failure without an error")
 		}
-		return fmt.Errorf("the export is in %s: %w", fh.Name(), err)
+		return errors.Join(fmt.Errorf("the export is in %s: %w", fh.Name(), err), syncTraceExportName(fh.Name()))
 	}
-	// fn already has the complete, final content under its own name here, even
-	// if err below is a failed removal of the now-harmless tmp file: the
-	// directory sync must still happen, and callers must not read this as the
-	// export having failed.
-	if d, derr := os.Open(filepath.Dir(fn)); derr == nil {
-		_ = d.Sync() // the new name, which Windows can't sync
-		_ = d.Close()
-	}
+	// Both links name the same complete file if temporary-name removal
+	// failed. A cleanup warning must not hide a directory sync error.
 	if err != nil {
 		log.Warn("Export finished, but removing its temporary file failed", "file", fn, "tmp", fh.Name(), "err", err)
 	}
-	return nil
+	return syncTraceExportName(fn)
 }
 
 func checkNoFile(fn string) error {
@@ -451,7 +490,7 @@ func makeGossipStoreTrace(producer kvdb.FlushableDBProducer, cfg *config) (*goss
 	return gdb, nil
 }
 
-func exportTraceTo(w io.Writer, gdb *gossip.Store, from, to idx.Block) error {
+func exportTraceTo(w io.Writer, gdb *gossip.Store, from, to idx.Block, recordLimit uint64) error {
 	start, reported := time.Now(), time.Now()
 	var counter, missing int
 	for i := from; i <= to; i++ {
@@ -469,7 +508,7 @@ func exportTraceTo(w io.Writer, gdb *gossip.Store, from, to idx.Block) error {
 			}
 			if present {
 				counter++
-				if err := writeTraceRecord(w, TracePayload{tx.Hash(), traces}, maxImportStreamSize); err != nil {
+				if err := writeTraceRecord(w, TracePayload{tx.Hash(), traces}, recordLimit); err != nil {
 					return fmt.Errorf("block %d: failed to write trace for tx %s: %w", i, tx.Hash(), err)
 				}
 			}
@@ -486,14 +525,14 @@ func exportTraceTo(w io.Writer, gdb *gossip.Store, from, to idx.Block) error {
 	return nil
 }
 
-func exportAllTraceTo(w io.Writer, gdb *gossip.Store) error {
+func exportAllTraceTo(w io.Writer, gdb *gossip.Store, recordLimit uint64) error {
 	start, reported := time.Now(), time.Now()
 	var counter int
 	var exportErr error
 
 	readErr := gdb.TxTraceStore().ForEachTxtrace(func(key common.Hash, traces []byte) bool {
 		counter++
-		exportErr = writeTraceRecord(w, TracePayload{key, traces}, maxImportStreamSize)
+		exportErr = writeTraceRecord(w, TracePayload{key, traces}, recordLimit)
 		if exportErr != nil {
 			return false
 		}

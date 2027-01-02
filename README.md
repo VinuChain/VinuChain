@@ -142,10 +142,13 @@ traces with matching transaction hashes, including earlier entries in the file.
 Export to a new regular file, an existing named pipe or a device. Use a unique
 filename. If the filesystem reports hard links as unsupported, a concurrent
 writer can lose its file between the final check and rename. An interrupted
-export may leave an incomplete `.partial` file. If naming a complete export
-fails, the error gives its recovery path. A cleanup warning means both names
-refer to the same file. Remove the extra name without editing it. Pipes and
-devices receive output directly and can contain incomplete data on failure.
+export may leave an incomplete `.partial` or `.partial.gz` file. If naming a
+complete export fails, import it directly from the recovery path in the error.
+A cleanup warning means both names refer to the same file. Remove the extra
+name without editing it. A directory sync error or an unsupported sync warning
+means the file is complete but its name may not survive a power loss. Verify
+the backup before deleting traces. Pipes and devices receive output directly
+and can contain incomplete data on failure.
 
 Keep the input file unchanged during import. The 600 MiB limit applies to each
 encoded record before compression. Trace export refuses larger records because

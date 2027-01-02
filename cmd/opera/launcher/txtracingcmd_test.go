@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -297,6 +298,31 @@ func TestTraceRecordLimit(t *testing.T) {
 			require.NoError(t, writeTraceRecord(&w, record, limit))
 			require.Equal(t, want, w.Bytes())
 		}
+	}
+}
+
+func TestTraceExportRecordLimit(t *testing.T) {
+	store, _, hashes := newTracesStore(t)
+	defer store.Close()
+	data, err := rlp.EncodeToBytes(TracePayload{hashes[0], []byte{1}})
+	require.NoError(t, err)
+	limit := uint64(len(data))
+	for _, tc := range []struct {
+		name   string
+		bounds *traceRange
+	}{
+		{"all", nil}, {"range", &traceRange{1, 3}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, name := range []string{"backup", "backup.gz"} {
+				dir := t.TempDir()
+				fn := filepath.Join(dir, name)
+				require.ErrorContains(t, exportTraceToFileWithLimit(fn, store, tc.bounds, limit-1), "import limit")
+				require.Empty(t, fileNames(t, dir))
+				require.NoError(t, exportTraceToFileWithLimit(fn, store, tc.bounds, limit))
+				require.ElementsMatch(t, hashes, exportedTraces(t, fn))
+			}
+		})
 	}
 }
 
@@ -637,9 +663,8 @@ func TestDeleteTracesCountsMissingBlocks(t *testing.T) {
 
 // TestExportTraceCountsMissingBlocks proves that a range export skips and
 // counts a block missing from the middle of the range, instead of failing or
-// silently leaving it out of the reported count. from=1, to=2 keeps this off
-// the "export everything" fast path (which takes effect only once to covers
-// the latest block), so exportTraceTo's own missing-block counting runs.
+// silently leaving it out of the reported count. Every explicit range uses
+// the block scan, even if it includes the latest block.
 func TestExportTraceCountsMissingBlocks(t *testing.T) {
 	cfg := gossip.LiteStoreConfig()
 	cfg.TraceTransactions = true
@@ -898,12 +923,12 @@ func TestExportTraces(t *testing.T) {
 	require.Equal(t, hashes[:2], export(1, 2))
 
 	// gzip writes its header at once, and the rest when it is closed
-	writeAll := func(w io.Writer) error { return exportAllTraceTo(w, store) }
+	writeAll := func(w io.Writer) error { return exportAllTraceTo(w, store, maxImportStreamSize) }
 	require.ErrorIs(t, exportTraceGz(&fullWriter{0}, writeAll), errFull)
 	require.ErrorIs(t, exportTraceGz(&fullWriter{1}, writeAll), errFull)
 	require.ErrorIs(t, writeAll(&fullWriter{0}), errFull)
-	require.ErrorIs(t, exportTraceTo(&fullWriter{0}, store, 1, 3), errFull)
-	require.ErrorIs(t, exportTraceTo(&fullWriter{0}, store, 2, 3), errFull)
+	require.ErrorIs(t, exportTraceTo(&fullWriter{0}, store, 1, 3, maxImportStreamSize), errFull)
+	require.ErrorIs(t, exportTraceTo(&fullWriter{0}, store, 2, 3, maxImportStreamSize), errFull)
 	dir := t.TempDir()
 	if _, err := os.Stat("/dev/full"); err == nil {
 		require.NoError(t, os.Symlink("/dev/full", filepath.Join(dir, "full.gz")))
@@ -984,6 +1009,115 @@ func TestTraceExportFinalizationErrors(t *testing.T) {
 			require.NoError(t, f.fileCloseErr)
 			require.Empty(t, fileNames(t, dir))
 		})
+	}
+}
+
+func TestTraceExportDirectoryErrors(t *testing.T) {
+	openErr := errors.New("directory open failed")
+	syncErr := errors.New("directory sync failed")
+	closeErr := errors.New("directory close failed")
+	for _, tc := range []struct {
+		name                       string
+		openErr, syncErr, closeErr error
+		unsupported                bool
+	}{
+		{"open", openErr, nil, nil, false},
+		{"sync", nil, syncErr, nil, false},
+		{"close", nil, nil, closeErr, false},
+		{"sync and close", nil, syncErr, closeErr, false},
+		{"unsupported platform", errors.ErrUnsupported, nil, nil, true},
+		{"unsupported filesystem", nil, errors.ErrUnsupported, nil, true},
+		{"invalid sync operation", nil, syscall.EINVAL, nil, true},
+		{"unsupported sync and failed close", nil, errors.ErrUnsupported, closeErr, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, _, hashes := newTracesStore(t)
+			defer store.Close()
+			dir := t.TempDir()
+			fn := filepath.Join(dir, "traces")
+			var f *failingTraceFile
+			previous := openTraceDirectory
+			t.Cleanup(func() { openTraceDirectory = previous })
+			openTraceDirectory = func(name string) (traceDirectory, error) {
+				require.Equal(t, dir, name)
+				require.FileExists(t, fn)
+				if tc.openErr != nil {
+					return nil, tc.openErr
+				}
+				file, err := os.Open(name)
+				require.NoError(t, err)
+				f = &failingTraceFile{File: file, syncErr: tc.syncErr, closeErr: tc.closeErr}
+				return f, nil
+			}
+			warned := false
+			handler := log.Root().GetHandler()
+			defer log.Root().SetHandler(handler)
+			log.Root().SetHandler(log.FuncHandler(func(r *log.Record) error {
+				if r.Msg == "Directory sync is unavailable for the trace export" {
+					warned = true
+				}
+				return handler.Log(r)
+			}))
+			err := exportTraceToFile(fn, store, nil)
+			require.Equal(t, tc.unsupported, warned)
+			if tc.unsupported && tc.closeErr == nil {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, fn)
+				for _, want := range []error{openErr, syncErr, closeErr} {
+					if want == tc.openErr || want == tc.syncErr || want == tc.closeErr {
+						require.ErrorIs(t, err, want)
+					}
+				}
+			}
+			if tc.openErr == nil {
+				require.NotNil(t, f)
+				require.Equal(t, []string{"sync", "close"}, f.calls)
+				require.NoError(t, f.fileCloseErr)
+			}
+			require.Equal(t, []string{"traces"}, fileNames(t, dir))
+			require.ElementsMatch(t, hashes, exportedTraces(t, fn))
+		})
+	}
+}
+
+func TestTraceExportRetainedGzip(t *testing.T) {
+	store, _, hashes := newTracesStore(t)
+	defer store.Close()
+	fn := filepath.Join(t.TempDir(), "backup.gz")
+	publication := errors.New("publication failed")
+	var partial string
+	previous := linkOrRenameForExport
+	t.Cleanup(func() { linkOrRenameForExport = previous })
+	open := openTraceDirectory
+	t.Cleanup(func() { openTraceDirectory = open })
+	directoryErr := errors.New("directory open failed")
+	openTraceDirectory = func(dir string) (traceDirectory, error) {
+		require.Equal(t, filepath.Dir(fn), dir)
+		require.FileExists(t, partial)
+		return nil, directoryErr
+	}
+	linkOrRenameForExport = func(tmp, final string) (bool, error) {
+		require.Equal(t, fn, final)
+		partial = tmp
+		return false, publication
+	}
+	err := exportTraceToFile(fn, store, &traceRange{1, 3})
+	require.ErrorIs(t, err, publication)
+	require.ErrorIs(t, err, directoryErr)
+	require.NotEmpty(t, partial)
+	require.ErrorContains(t, err, partial)
+	require.NoFileExists(t, fn)
+	restored := newEmptyTracesStore()
+	defer restored.Close()
+	require.NoError(t, importTraceFile(partial, restored, maxImportStreamSize))
+	require.True(t, strings.HasSuffix(partial, ".partial.gz"))
+	require.Equal(t, len(hashes), savedTraces(t, restored))
+	for i, hash := range hashes {
+		value, present, err := restored.TxTraceStore().LookupTx(hash)
+		require.NoError(t, err)
+		require.True(t, present)
+		require.Equal(t, []byte{byte(i + 1)}, value)
 	}
 }
 
