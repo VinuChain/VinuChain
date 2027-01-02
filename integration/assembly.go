@@ -108,20 +108,44 @@ func rawMakeEngine(gdb *gossip.Store, cdb *abft.Store, g *genesis.Genesis, cfg C
 	return engine, vecClock, blockProc, nil
 }
 
-func applyGenesis(dbs kvdb.FlushableDBProducer, g genesis.Genesis, cfg Configs) error {
+func applyGenesis(dbs kvdb.FlushableDBProducer, g genesis.Genesis, cfg Configs) (err error) {
 	gdb, cdb := getStores(dbs, cfg)
 	defer gdb.Close()
-	defer func() { _ = cdb.Close() }()
+	defer func() { err = errors.Join(err, cdb.Close()) }()
 	log.Info("Applying genesis state")
-	err := rawApplyGenesis(gdb, cdb, g, cfg)
-	if err != nil {
+	if err := rawApplyGenesis(gdb, cdb, g, cfg); err != nil {
 		return err
 	}
-	err = gdb.Commit()
+	return gdb.Commit()
+}
+
+func writeGenesis(dir string, g genesis.Genesis, cfg Configs, raw map[multidb.TypeName]kvdb.IterableDBProducer) error {
+	marker, err := setGenesisProcessing(dir)
 	if err != nil {
-		return err
+		return fmt.Errorf("cannot create genesis marker: %w", err)
+	}
+	if err := writeGenesisStores(g, cfg, raw); err != nil {
+		// Leave the marker in place, even when the last physical close failed.
+		return errors.Join(fmt.Errorf("failed to apply genesis state: %w", err), marker.Close())
+	}
+	if err := setGenesisComplete(dir, marker); err != nil {
+		return fmt.Errorf("cannot remove genesis marker: %w", err)
 	}
 	return nil
+}
+
+func writeGenesisStores(g genesis.Genesis, cfg Configs, raw map[multidb.TypeName]kvdb.IterableDBProducer) (err error) {
+	producers := make(map[multidb.TypeName]kvdb.IterableDBProducer, len(raw))
+	for typ, producer := range raw {
+		tracked := &genesisProducer{IterableDBProducer: producer}
+		defer tracked.closeRemaining(&err)
+		producers[typ] = tracked
+	}
+	dbs, err := MakeDirectMultiProducer(producers, cfg.DBs.Routing)
+	if err != nil {
+		return fmt.Errorf("failed to make DB multi-producer: %w", err)
+	}
+	return errors.Join(applyGenesis(dbs, g, cfg), dbs.Close())
 }
 
 func migrate(dbs kvdb.FlushableDBProducer, cfg Configs) error {
@@ -163,26 +187,10 @@ func makeEngine(chaindataDir string, g *genesis.Genesis, genesisProc bool, cfg C
 		if g == nil {
 			return nil, nil, nil, nil, gossip.BlockProc{}, nil, fmt.Errorf("missing --genesis flag for an empty datadir")
 		}
-		marker, err := setGenesisProcessing(chaindataDir)
-		if err != nil {
-			return nil, nil, nil, nil, gossip.BlockProc{}, nil, fmt.Errorf("cannot create genesis marker: %w", err)
-		}
 		// use increased DB cache for genesis processing
 		genesisProducers, _ := SupportedDBs(chaindataDir, cfg.DBs.GenesisCache)
-		dbs, err := MakeDirectMultiProducer(genesisProducers, cfg.DBs.Routing)
-		if err != nil {
-			return nil, nil, nil, nil, gossip.BlockProc{}, nil, fmt.Errorf("failed to make DB multi-producer: %v", err)
-		}
-		err = applyGenesis(dbs, *g, cfg)
-		if err != nil {
-			_ = dbs.Close()
-			return nil, nil, nil, nil, gossip.BlockProc{}, nil, fmt.Errorf("failed to apply genesis state: %v", err)
-		}
-		if err := dbs.Close(); err != nil {
-			return nil, nil, nil, nil, gossip.BlockProc{}, nil, fmt.Errorf("cannot close genesis databases: %w", err)
-		}
-		if err := setGenesisComplete(chaindataDir, marker); err != nil {
-			return nil, nil, nil, nil, gossip.BlockProc{}, nil, fmt.Errorf("cannot remove genesis marker: %w", err)
+		if err := writeGenesis(chaindataDir, *g, cfg, genesisProducers); err != nil {
+			return nil, nil, nil, nil, gossip.BlockProc{}, nil, err
 		}
 	}
 	// Compact DBs after first launch
@@ -279,6 +287,15 @@ func MakeEngine(chaindataDir string, g *genesis.Genesis, cfg Configs) (*abft.Lac
 	if err := checkGenesisMarker(chaindataDir); err != nil {
 		utils.Fatalf("Failed to make engine: %v", err)
 	}
+	firstLaunch, err := inspectChainData(chaindataDir)
+	if err != nil {
+		utils.Fatalf("Failed to make engine: cannot inspect chain data: %v", err)
+	}
+	// A concurrent first start may have created the marker while we listed
+	// the directory. Its partial databases are not existing chain state.
+	if err := checkGenesisMarker(chaindataDir); err != nil {
+		utils.Fatalf("Failed to make engine: %v", err)
+	}
 	// Legacy DBs migrate
 	if cfg.DBs.MigrationMode != "reformat" && cfg.DBs.MigrationMode != "rebuild" && cfg.DBs.MigrationMode != "" {
 		utils.Fatalf("MigrationMode must be 'reformat' or 'rebuild'")
@@ -297,7 +314,6 @@ func MakeEngine(chaindataDir string, g *genesis.Genesis, cfg Configs) (*abft.Lac
 		}
 	}
 
-	firstLaunch := FirstLaunchPending(chaindataDir)
 	MakeDBDirs(chaindataDir)
 
 	engine, vecClock, gdb, cdb, blockProc, closeDBs, err := makeEngine(chaindataDir, g, firstLaunch, cfg)

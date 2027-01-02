@@ -103,24 +103,28 @@ func resolveDataDir(home, goos, winAppData string) (dir string, note string) {
 		if _, err := os.Stat(legacyDir); os.IsNotExist(err) {
 			return newDir, ""
 		}
-		// The legacy directory keeps winning until .vinuchain independently
-		// holds openable chain state. Mere existence of .vinuchain is not
-		// enough: read-only subcommands (account/console/attach) create it as a
-		// side effect, a flagless start that dies on a missing --genesis leaves
-		// it behind, and an interrupted genesis can leave just an empty
-		// marker. Treating any of those as a completed
-		// migration would strand a populated .opera and resync from genesis.
-		//
-		// Consequence, deliberately: the migration no longer completes on its
-		// own. Moving to .vinuchain is an explicit operator action — copy the
-		// directory and restart with --datadir.
-		if isUnusedDataDir(newDir) {
+		// A shell or marker alone leaves the old default in use. Partial
+		// databases and a restored snapshot look alike, so keep the new
+		// default in that case and let startup refuse the marker.
+		unused := isUnusedDataDir(newDir)
+		marker := filepath.Join(newDir, "chaindata", "unfinished")
+		if _, err := os.Lstat(marker); err == nil {
+			selected := newDir
+			if unused {
+				selected = legacyDir
+			}
+			return selected, fmt.Sprintf(
+				"Found %s. Selected %s. Preserve both directories and back up their contents. "+
+					"If you have verified the existing node in %s, select it explicitly with --datadir %s",
+				marker, selected, legacyDir, legacyDir)
+		}
+		if unused {
 			return legacyDir, fmt.Sprintf(
-				"Using legacy data directory %s. To migrate: stop the node, copy it to %s, and restart with an explicit --datadir",
-				legacyDir, newDir)
+				"Using legacy data directory %s. Back up the directory before migrating and use --datadir to select the verified copy",
+				legacyDir)
 		}
 		return newDir, fmt.Sprintf(
-			"Both %s and %s carry chain state; using %s. Remove the unused directory and pass --datadir explicitly to avoid ambiguity",
+			"Both %s and %s may carry chain state. Using %s. Preserve both directories and use --datadir to select a verified copy",
 			legacyDir, newDir, newDir)
 	}
 }

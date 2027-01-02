@@ -1,7 +1,9 @@
 package integration
 
 import (
+	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/Fantom-foundation/lachesis-base/kvdb"
 	"github.com/Fantom-foundation/lachesis-base/kvdb/cachedproducer"
@@ -11,6 +13,32 @@ import (
 
 type RoutingConfig struct {
 	Table map[string]multidb.Route
+}
+
+// Direct producers do not close their stores. Some table owners only log
+// close errors, or stop after the first one. During genesis, remember each
+// underlying close result so all writes must succeed before clearing the marker.
+type genesisProducer struct {
+	kvdb.IterableDBProducer
+	closers []func() error
+}
+
+func (p *genesisProducer) OpenDB(name string) (kvdb.Store, error) {
+	db, err := p.IterableDBProducer.OpenDB(name)
+	if err != nil {
+		return nil, err
+	}
+	closeDB := sync.OnceValue(db.Close)
+	p.closers = append(p.closers, closeDB)
+	return &cachedproducer.StoreWithFn{Store: db, CloseFn: closeDB, DropFn: db.Drop}, nil
+}
+
+func (p *genesisProducer) closeRemaining(err *error) {
+	for _, closeDB := range p.closers {
+		if closeErr := closeDB(); closeErr != nil && !errors.Is(*err, closeErr) {
+			*err = errors.Join(*err, fmt.Errorf("cannot close genesis database: %w", closeErr))
+		}
+	}
 }
 
 func MakeMultiProducer(rawProducers map[multidb.TypeName]kvdb.IterableDBProducer, scopedProducers map[multidb.TypeName]kvdb.FullDBProducer, cfg RoutingConfig) (kvdb.FullDBProducer, error) {

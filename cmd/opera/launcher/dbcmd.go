@@ -99,7 +99,7 @@ func makeUncheckedCachedDBsProducers(chaindataDir string) map[multidb.TypeName]k
 
 func makeCheckedDBsProducers(cfg *config) map[multidb.TypeName]kvdb.IterableDBProducer {
 	if err := integration.CheckStateInitialized(path.Join(cfg.Node.DataDir, "chaindata"), cfg.DBs); err != nil {
-		utils.Fatalf(err.Error())
+		utils.Fatalf("%v", err)
 	}
 	return makeUncheckedDBsProducers(cfg)
 }

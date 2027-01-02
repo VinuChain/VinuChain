@@ -3,6 +3,7 @@ package integration
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"flag"
 	"io/fs"
 	"os"
@@ -13,6 +14,8 @@ import (
 	"time"
 
 	"github.com/Fantom-foundation/lachesis-base/abft"
+	"github.com/Fantom-foundation/lachesis-base/kvdb"
+	"github.com/Fantom-foundation/lachesis-base/kvdb/cachedproducer"
 	"github.com/Fantom-foundation/lachesis-base/kvdb/leveldb"
 	"github.com/Fantom-foundation/lachesis-base/kvdb/pebble"
 	"github.com/Fantom-foundation/lachesis-base/utils/cachescale"
@@ -78,6 +81,13 @@ func TestGenesisStartChild(t *testing.T) {
 	dir := filepath.Join(root, "chaindata")
 	var g *genesis.Genesis
 	switch flag.Arg(2) {
+	case "delayed":
+		// The other start finished between the empty-directory check and
+		// exclusive marker creation. Resume with the stale first-launch flag.
+		valid := startupGenesis(t)
+		_, _, _, _, _, _, err := makeEngine(dir, &valid, true, startupConfig(flag.Arg(1)))
+		require.NoError(t, err)
+		return
 	case "with-genesis":
 		valid := startupGenesis(t)
 		g = &valid
@@ -184,7 +194,125 @@ func TestGenesisStartMarkerAlone(t *testing.T) {
 		require.Contains(t, out, filepath.Join(dir, "unfinished"))
 		require.Contains(t, out, "Preserve "+dir+" and its contents")
 		require.Contains(t, out, "use --datadir with a new, empty datadir")
+		require.Contains(t, out, "restore a snapshot")
+		require.Contains(t, out, "no other node")
+		require.Contains(t, out, "older version")
+		require.Contains(t, out, "keystore")
+		require.Contains(t, out, "Do not delete the marker")
 		require.Equal(t, before, startupTree(t, dir))
+	}
+}
+
+func TestGenesisDelayedStartPreservesCompletedState(t *testing.T) {
+	for _, layout := range []string{"leveldb", "pebble"} {
+		t.Run(layout, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "chaindata")
+			cfg := startupConfig(layout)
+			g := startupGenesis(t)
+			require.True(t, FirstLaunchPending(dir))
+			startAndClose(t, dir, &g, cfg)
+			before := startupTree(t, dir)
+			out := refusedStart(t, dir, layout, "delayed")
+			require.Contains(t, out, "chain data changed")
+			require.Equal(t, before, startupTree(t, dir))
+			require.NoFileExists(t, filepath.Join(dir, "unfinished"))
+			startAndClose(t, dir, nil, cfg)
+		})
+	}
+}
+
+// Fail a physical close after actually releasing its file handles.
+type failGenesisClose struct {
+	kvdb.IterableDBProducer
+	failures *[]error
+}
+
+func (p failGenesisClose) OpenDB(name string) (kvdb.Store, error) {
+	db, err := p.IterableDBProducer.OpenDB(name)
+	if err != nil {
+		return nil, err
+	}
+	fail := errors.New("physical genesis close failed for " + name)
+	*p.failures = append(*p.failures, fail)
+	return &cachedproducer.StoreWithFn{Store: db, DropFn: db.Drop, CloseFn: func() error {
+		return errors.Join(db.Close(), fail)
+	}}, nil
+}
+
+func TestGenesisReportsPhysicalCloseFailure(t *testing.T) {
+	for _, layout := range []string{"leveldb", "pebble"} {
+		t.Run(layout, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "chaindata")
+			MakeDBDirs(dir)
+			cfg := startupConfig(layout)
+			g := startupGenesis(t)
+			raw, _ := SupportedDBs(dir, cfg.DBs.GenesisCache)
+			var failures []error
+			for typ, p := range raw {
+				raw[typ] = failGenesisClose{p, &failures}
+			}
+			err := writeGenesis(dir, g, cfg, raw)
+			require.NotEmpty(t, failures)
+			for _, failure := range failures {
+				require.ErrorIs(t, err, failure)
+			}
+			require.FileExists(t, filepath.Join(dir, "unfinished"))
+			checkInterruptedStart(t, dir, layout)
+			// A failed close must not strand any other open store.
+			reopen, _ := SupportedDBs(dir, cfg.DBs.RuntimeCache)
+			for _, producer := range reopen {
+				for _, name := range producer.Names() {
+					db, err := producer.OpenDB(name)
+					require.NoError(t, err, name)
+					require.NoError(t, db.Close(), name)
+				}
+			}
+		})
+	}
+}
+
+func TestGenesisMarkerRecreated(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "unfinished")
+	created, err := setGenesisProcessing(dir)
+	require.NoError(t, err)
+	original, err := os.Lstat(marker)
+	require.NoError(t, err)
+	if err := os.Remove(marker); runtime.GOOS == "windows" && err != nil {
+		// Windows can deny deletion until the creator closes its handle.
+		require.NoError(t, setGenesisComplete(dir, created))
+		require.NoFileExists(t, marker)
+		return
+	} else {
+		require.NoError(t, err)
+	}
+	require.NoError(t, os.WriteFile(marker, nil, 0600))
+	replacement, err := os.Lstat(marker)
+	require.NoError(t, err)
+	require.ErrorContains(t, setGenesisComplete(dir, created), "changed")
+	require.False(t, os.SameFile(original, replacement))
+	require.FileExists(t, marker)
+}
+
+func TestGenesisCannotListDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("requires Unix directory permissions")
+	}
+	for _, name := range []string{".", "leveldb-fsh"} {
+		t.Run(name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "chaindata")
+			blocked := filepath.Join(dir, name)
+			require.NoError(t, os.MkdirAll(blocked, 0700))
+			before := startupTree(t, dir)
+			t.Cleanup(func() { _ = os.Chmod(blocked, 0700) })
+			require.NoError(t, os.Chmod(blocked, 0300))
+			require.False(t, FirstLaunchPending(dir))
+			out := refusedStart(t, dir, "leveldb", "with-genesis")
+			require.NoError(t, os.Chmod(blocked, 0700))
+			require.Contains(t, out, "cannot inspect chain data")
+			require.Contains(t, out, blocked)
+			require.Equal(t, before, startupTree(t, dir))
+		})
 	}
 }
 
@@ -195,7 +323,13 @@ func TestGenesisMarkerOwnership(t *testing.T) {
 	require.NoError(t, err)
 	_, err = setGenesisProcessing(dir)
 	require.ErrorIs(t, err, os.ErrExist)
-	require.NoError(t, os.Rename(marker, marker+".original"))
+	if err := os.Rename(marker, marker+".original"); runtime.GOOS == "windows" && err != nil {
+		require.NoError(t, setGenesisComplete(dir, created))
+		require.NoFileExists(t, marker)
+		return
+	} else {
+		require.NoError(t, err)
+	}
 	require.NoError(t, os.WriteFile(marker, nil, 0600))
 	require.ErrorContains(t, setGenesisComplete(dir, created), "changed")
 	require.FileExists(t, marker)

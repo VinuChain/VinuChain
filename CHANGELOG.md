@@ -7,7 +7,8 @@
 
 ### Unreleased
 
-- Startup stops before migration if it finds `chaindata/unfinished`. A failed first start preserves the directory. Back it up and retry in a new, empty data directory (#174).
+- Startup stops before migration if it finds `chaindata/unfinished` and preserves the data after a failed first start (#174). Check that no other node is running. Back up the whole data directory, including the keystore and validator keys. Do not remove the marker or start an older version there. Retry genesis or restore a snapshot with `--datadir` pointing to a new, empty directory. This does not transfer keys.
+- On Linux, if `.vinuchain` contains a marker and partial or restored databases, a start without flags now stops there even when `.opera` exists. Preserve both directories. To continue using a verified legacy node, specify `--datadir "$HOME/.opera"`. A marker alone still leaves `.opera` as the default.
 
 ### v2.0.51-elemont — 2027-01-02
 
