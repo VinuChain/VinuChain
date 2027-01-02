@@ -17,10 +17,20 @@ start() {
   done
   return 1
 }
-stop() { kill -INT "$node"; wait "$node"; local s=$?; node=; return $s; }
+stop() {
+  kill -INT "$node"
+  for _ in $(seq 120); do kill -0 "$node" 2>/dev/null || break; sleep 1; done
+  if kill -0 "$node" 2>/dev/null; then
+    echo "PROBE $preset HANG: node still running 120s after SIGINT"
+    kill -QUIT "$node"; sleep 5
+    for f in "$work"/*.log; do grep -q '^goroutine ' "$f" && { echo "== $f"; grep -A14 '^goroutine ' "$f" | head -400; }; done
+    kill -9 "$node" 2>/dev/null; node=; exit 1
+  fi
+  wait "$node"; local s=$?; node=; return $s
+}
 rpc() { IPC="$d/opera.ipc" python3 "$(dirname "$0")/rpc.py" "$@"; }
 state() { rpc state; }
-traverse() { "$bin" --datadir "$d" --db.preset "$preset" snapshot traverse-state >"$work/$1.log" 2>&1; local s=$?; echo "PROBE $preset $1: traverse-state exit $s: $(grep -E 'State is complete|Fatal|ERROR|rror' "$work/$1.log" | head -3 | cut -c1-200 | tr '\n' ' ')"; return $s; }
+traverse() { echo "PROBE $preset $1: traverse-state starting"; timeout -s QUIT 180 "$bin" --datadir "$d" --db.preset "$preset" snapshot traverse-state >"$work/$1.log" 2>&1; local s=$?; [[ $s == 124 ]] && grep -A14 "^goroutine " "$work/$1.log" | head -400; echo "PROBE $preset $1: traverse-state exit $s: $(grep -E 'State is complete|Fatal|ERROR|rror' "$work/$1.log" | head -3 | cut -c1-200 | tr '\n' ' ')"; return $s; }
 prune() { "$bin" --datadir "$d" --db.preset "$preset" snapshot prune-state --bloomfilter.size 256; }
 
 start build || fail "first start"

@@ -4,17 +4,17 @@ permissions:
   contents: read
 jobs:
   interrupt:
-    name: interrupted prune-state, ${{ matrix.label }} ${{ matrix.preset }}
+    name: interrupted prune-state, ${{ matrix.label }} ${{ matrix.preset }} ${{ matrix.attempt }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        label: [v2.0.51, fix, pr]
-        preset: [ldb-1, pbl-1]
+        label: [v2.0.51, pr]
+        preset: [ldb-1]
+        attempt: [1, 2, 3, 4, 5]
         include:
           - { label: v2.0.51, ref: 3c2a530057298a43b17d473fe438b138ee52e50d }
-          - { label: fix, ref: c727b48 }
           - { label: pr, ref: 36a659d5d78b4095493aa4701314598f4dc79773 }
     steps:
       - uses: actions/checkout@v6
