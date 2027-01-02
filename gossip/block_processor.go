@@ -74,32 +74,6 @@ type BlockProcessor struct {
 	newValidators     *pos.Validators
 }
 
-func newBlockProcessor(
-	parallelTasks *workers.Workers,
-	wg *sync.WaitGroup,
-	blockBusyFlag *uint32,
-	store *Store,
-	blockProc BlockProc,
-	txIndex bool,
-	feed *ServiceFeed,
-	emitters *[]*emitter.Emitter,
-	verWatcher *verwatcher.VerWarcher,
-	pc *payback.PaybackCache,
-) *BlockProcessor {
-	return &BlockProcessor{
-		parallelTasks: parallelTasks,
-		wg:            wg,
-		blockBusyFlag: blockBusyFlag,
-		store:         store,
-		blockProc:     blockProc,
-		txIndex:       txIndex,
-		feed:          feed,
-		emitters:      emitters,
-		verWatcher:    verWatcher,
-		pc:            pc,
-	}
-}
-
 // reset zeroes all per-block mutable state so that no field from the previous
 // block leaks into the next invocation. Fields that Begin() unconditionally
 // reassigns (e.g. cBlock, bs, es, statedb) are still reset here for defence
@@ -178,7 +152,6 @@ func (bp *BlockProcessor) applyEvent(_e dag.Event) {
 	e, ok := _e.(inter.EventI)
 	if !ok {
 		log.Crit("applyEvent received non-inter.EventI event", "type", fmt.Sprintf("%T", _e))
-		return
 	}
 	if bp.cBlock.Atropos == e.ID() {
 		bp.atroposTime = e.MedianTime()
@@ -191,7 +164,6 @@ func (bp *BlockProcessor) applyEvent(_e dag.Event) {
 		payload := bp.store.GetEventPayload(e.ID())
 		if payload == nil {
 			log.Crit("Event payload not found for confirmed event with misbehaviour proofs", "id", e.ID())
-			return
 		}
 		reportCheater := func(_, cheater idx.ValidatorID) {
 			bp.mpsCheatersMap[cheater] = struct{}{}
@@ -736,31 +708,8 @@ func (bp *BlockProcessor) processBlock() {
 	// (via statedb.TxIndex) no longer matches the final BlockOffset. Correct
 	// the stored trace bytes only for transactions whose position shifted.
 	if len(skippedTxs) > 0 && bp.store.TxTraceStore() != nil {
-		// Pre-compute which non-skipped txs need position correction.
-		// tx at evmBlock.Transactions[j] needs correction iff its original block
-		// index (what statedb.TxIndex returned during execution) differs from j,
-		// which happens when there is at least one skipped tx before it.
-		skipSet := make(map[uint32]struct{}, len(skippedTxs))
-		for _, s := range skippedTxs {
-			skipSet[s] = struct{}{}
-		}
-		totalOriginal := len(evmBlock.Transactions) + len(skippedTxs)
-		needsCorrection := make([]bool, len(evmBlock.Transactions))
-		evmIdx := 0
-		for origIdx := 0; origIdx < totalOriginal && evmIdx < len(evmBlock.Transactions); origIdx++ {
-			if _, ok := skipSet[uint32(origIdx)]; ok {
-				continue
-			}
-			if origIdx != evmIdx {
-				needsCorrection[evmIdx] = true
-			}
-			evmIdx++
-		}
-
-		for j, tx := range evmBlock.Transactions {
-			if !needsCorrection[j] {
-				continue
-			}
+		// skippedTxs is ascending, so only the txs before the first skipped one kept their index.
+		for _, tx := range evmBlock.Transactions[skippedTxs[0]:] {
 			txBytes, err := bp.store.TxTraceStore().GetTx(tx.Hash())
 			if err != nil {
 				log.Error("Failed to read tx trace for position correction", "tx", tx.Hash(), "err", err)
@@ -771,14 +720,19 @@ func (bp *BlockProcessor) processBlock() {
 			}
 			var traces []txtrace.ActionTrace
 			if err := json.Unmarshal(txBytes, &traces); err != nil {
+				log.Error("Failed to decode tx trace for position correction", "tx", tx.Hash(), "err", err)
 				continue
 			}
 			pos := uint64(txPositions[tx.Hash()].BlockOffset)
 			for i := range traces {
 				traces[i].TransactionPosition = pos
 			}
-			if corrected, err := json.Marshal(traces); err == nil {
-				_ = bp.store.TxTraceStore().SetTxTrace(tx.Hash(), corrected)
+			corrected, err := json.Marshal(traces)
+			if err == nil {
+				err = bp.store.TxTraceStore().SetTxTrace(tx.Hash(), corrected)
+			}
+			if err != nil {
+				log.Error("Failed to save tx trace after position correction", "tx", tx.Hash(), "err", err)
 			}
 		}
 	}
@@ -884,15 +838,7 @@ func (bp *BlockProcessor) dispatchBlock() {
 		err := bp.parallelTasks.Enqueue(func() {
 			defer atomic.StoreUint32(bp.blockBusyFlag, 0)
 			defer bp.wg.Done()
-			defer func() {
-				if r := recover(); r != nil {
-					// log.Crit exits without flush — acceptable here because a panic
-					// in block processing indicates corrupted consensus state; the
-					// node cannot safely continue.
-					log.Crit("Panic in block processing", "err", r, "stack", string(debug.Stack()))
-				}
-			}()
-			bp.processBlock()
+			bp.processBlockOrCrit()
 		})
 		if err != nil {
 			// log.Crit exits without flush — acceptable here because the
@@ -901,13 +847,19 @@ func (bp *BlockProcessor) dispatchBlock() {
 			log.Crit("Failed to enqueue block processing", "err", err)
 		}
 	} else {
-		defer func() {
-			if r := recover(); r != nil {
-				log.Crit("Panic in block processing", "err", r, "stack", string(debug.Stack()))
-			}
-		}()
-		bp.processBlock()
+		bp.processBlockOrCrit()
 	}
+}
+
+// processBlockOrCrit stops the node if processBlock panics. The consensus state may be
+// corrupted then, so the node cannot safely continue.
+func (bp *BlockProcessor) processBlockOrCrit() {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Crit("Panic in block processing", "err", r, "stack", string(debug.Stack()))
+		}
+	}()
+	bp.processBlock()
 }
 
 func (bp *BlockProcessor) endBlock() *pos.Validators {

@@ -443,7 +443,6 @@ func (st *StateTransition) refundGas(refundQuotient uint64) {
 	remaining := new(big.Int).Mul(new(big.Int).SetUint64(st.gas), st.gasPrice)
 
 	fee := new(big.Int).Mul(new(big.Int).SetUint64(st.gasUsed()), st.gasPrice)
-	feeRefund := big.NewInt(0) //nolint:staticcheck // zero init kept; var is unconditionally reassigned before read in the refund branch, early returns never read it
 
 	if st.availableQuota == nil {
 		st.state.AddBalance(st.msg.From(), remaining)
@@ -462,19 +461,9 @@ func (st *StateTransition) refundGas(refundQuotient uint64) {
 		return
 	}
 
-	if st.msg.From() != (common.Address{}) && st.availableQuota.Cmp(big.NewInt(0)) != 0 {
-		log.Debug("refundGas: QuotaValue", "address", st.msg.From().String(), "available", st.availableQuota.String())
-		log.Debug("refundGas: Fee", "address", st.msg.From().String(), "fee", fee.String())
-	}
-
+	feeRefund := fee
 	if fee.Cmp(st.availableQuota) > 0 {
 		feeRefund = new(big.Int).Set(st.availableQuota)
-	} else {
-		feeRefund = fee
-	}
-
-	if st.msg.From() != (common.Address{}) && st.availableQuota.Cmp(big.NewInt(0)) != 0 {
-		log.Debug("refundGas: FeeRefund", "address", st.msg.From().String(), "feeRefund", feeRefund.String())
 	}
 
 	if feeRefund.Sign() > 0 {

@@ -49,18 +49,18 @@ type ExtendedTxPosition struct {
 
 // GetConsensusCallbacks returns single (for Service) callback instance.
 func (s *Service) GetConsensusCallbacks() lachesis.ConsensusCallbacks {
-	bp := newBlockProcessor(
-		s.blockProcTasks,
-		&s.blockProcWg,
-		&s.blockBusyFlag,
-		s.store,
-		s.blockProcModules,
-		s.config.TxIndex,
-		&s.feed,
-		&s.emitters,
-		s.verWatcher,
-		s.paybackCache,
-	)
+	bp := &BlockProcessor{
+		parallelTasks: s.blockProcTasks,
+		wg:            &s.blockProcWg,
+		blockBusyFlag: &s.blockBusyFlag,
+		store:         s.store,
+		blockProc:     s.blockProcModules,
+		txIndex:       s.config.TxIndex,
+		feed:          &s.feed,
+		emitters:      &s.emitters,
+		verWatcher:    s.verWatcher,
+		pc:            s.paybackCache,
+	}
 	return lachesis.ConsensusCallbacks{
 		BeginBlock: bp.Begin,
 	}
