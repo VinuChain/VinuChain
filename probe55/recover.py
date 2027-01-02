@@ -139,7 +139,7 @@ def make_base(d):
     n.stop()
     peer.stop()
     shutil.rmtree(f'{d}-peer')
-    subprocess.run([TOOL, 'bigfill' if MODE == 'full' else 'fill', main_db(d), KEYS, TABLE], check=True)
+    subprocess.run([TOOL, 'bigfill' if MODE in ('full', 'killstart') else 'fill', main_db(d), KEYS, TABLE], check=True)
     say('filled', files(d), 'files,', size(d) >> 20, 'MiB')
     n = starts(d, 300 if MODE == 'full' else 1, 'first start of the base folder')[0]
     if not n:
@@ -306,6 +306,49 @@ if MODE == 'full':   # mainnet size; the work folder is on btrfs, so copies are 
     shutil.rmtree(f'{WORK}/try')
     r = subprocess.run([TOOL, 'bigcheck', main_db(live), KEYS, str(rnd)], capture_output=True, text=True)
     say('RESULT data check:', r.stdout.strip() or r.stderr[-500:])
+    sys.exit(r.returncode)
+
+
+if MODE == 'killstart':   # stop signals at random moments of a start; TABLE: stuck or good
+    import random
+    random.seed(int(os.environ['SEED']))
+    rnd = 1
+    subprocess.run([TOOL, 'bigload', main_db(live), KEYS, '1'], check=True)
+    if TABLE == 'good':
+        assert compact(live, False)
+    res, last = {}, {}
+    for i in range(300):
+        text_was = ''
+        with open(f'{live}.log', 'w') as log:
+            p = subprocess.Popen([V51, '--datadir', live, '--fakenet=1/1' if i % 2 else '--fakenet=0/1', '--port', '40001', '--nat=none', '--nodiscover', '--bootnodes=',
+                                  '--ipcpath', '/tmp/ks.ipc', '--verbosity=3'], stdout=log, stderr=log)
+            t = random.uniform(0, 0.5 if TABLE == 'stuck' else 1.6)
+            time.sleep(t)
+            sig = signal.SIGTERM if i % 3 == 0 else signal.SIGINT
+            p.send_signal(sig)
+            code = p.wait(120)
+        text = open(f'{live}.log').read()
+        fatal = [x for x in text.splitlines() if x.startswith(('Fatal', 'panic'))]
+        kind = 'killed at once' if code < 0 else 'clean stop' if 'Got interrupt' in text else 'had already failed: ' + (fatal[0][:70] if fatal else f'exit {code}')
+        last_line = [x for x in text.splitlines() if x.startswith(('INFO', 'WARN', 'ERROR'))]
+        if code < 0:
+            k = last_line[-1][28:58].strip() if last_line else 'nothing logged yet'
+            last[k] = last.get(k, 0) + 1
+        res[kind] = res.get(kind, 0) + 1
+        if 'dirty' in text or 'heal' in text:
+            raise SystemExit('DIRTY after a kill\n' + text[-1500:])
+    say('RESULT 300 signals:', res)
+    say('last log line before the kill:', dict(sorted(last.items(), key=lambda x: -x[1])))
+    if TABLE == 'stuck':
+        assert compact(live, False)
+    n, f = starts(live, LIMIT, 'afterwards')
+    got = chain(n.ipc)
+    got['genesisID'] = genesis_id(live)
+    n.stop()
+    if TABLE == 'stuck':   # in the good job a validator may have added blocks
+        assert got == want, got
+    r = subprocess.run([TOOL, 'bigcheck', main_db(live), KEYS, '1'], capture_output=True, text=True)
+    say('RESULT failed starts afterwards:', f, '| same chain:', got == want, got['head'], '|', r.stdout.strip() or r.stderr[-400:])
     sys.exit(r.returncode)
 
 

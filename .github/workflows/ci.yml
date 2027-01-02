@@ -17,10 +17,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { mode: full, keys: 3000000, table: warm, seed: 1 }
-          - { mode: full, keys: 100000000, table: warm, seed: 2 }
-          - { mode: full, keys: 100000000, table: warm, seed: 3 }
-          - { mode: full, keys: 100000000, table: cold, seed: 4 }
+          - { mode: killstart, keys: 2000000, table: stuck, seed: 1 }
+          - { mode: killstart, keys: 2000000, table: stuck, seed: 2 }
+          - { mode: killstart, keys: 2000000, table: good, seed: 3 }
+          - { mode: killstart, keys: 2000000, table: good, seed: 4 }
     steps:
       - uses: actions/checkout@v6
       - uses: actions/checkout@v6
