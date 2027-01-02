@@ -382,6 +382,9 @@ type config struct {
 	LachesisStore abft.StoreConfig
 	VectorClock   vecmt.IndexConfig
 	DBs           integration.DBsConfig
+
+	// Set by trusted preset selection only, never by the config file.
+	genesisInitError error
 }
 
 func (c *config) AppConfigs() integration.Configs {
@@ -392,6 +395,8 @@ func (c *config) AppConfigs() integration.Configs {
 		LachesisStore: c.LachesisStore,
 		VectorClock:   c.VectorClock,
 		DBs:           c.DBs,
+
+		GenesisInitError: c.genesisInitError,
 	}
 }
 
@@ -415,7 +420,7 @@ func loadAllConfigs(file string, cfg *config) error {
 	return nil
 }
 
-func mayGetGenesisStore(ctx *cli.Context, dataDir string) *genesisstore.Store {
+func mayGetGenesisStore(ctx *cli.Context, cfg *config) *genesisstore.Store {
 	switch {
 	case ctx.GlobalIsSet(FakeNetFlag.Name):
 		_, num, err := parseFakeGen(ctx.GlobalString(FakeNetFlag.Name))
@@ -424,8 +429,9 @@ func mayGetGenesisStore(ctx *cli.Context, dataDir string) *genesisstore.Store {
 		}
 		return makefakegenesis.FakeGenesisStore(num, futils.ToVC(333_333_333), futils.ToVC(200_000))
 	case ctx.GlobalIsSet(GenesisFlag.Name):
-		chaindata := path.Join(dataDir, "chaindata")
-		if err := integration.CheckGenesisMarker(chaindata); err != nil {
+		chaindata := path.Join(cfg.Node.DataDir, "chaindata")
+		state, err := integration.CheckChainData(chaindata, cfg.DBs.Routing)
+		if err != nil {
 			utils.Fatalf("%v", err)
 		}
 		genesisPath := ctx.GlobalString(GenesisFlag.Name)
@@ -458,9 +464,11 @@ func mayGetGenesisStore(ctx *cli.Context, dataDir string) *genesisstore.Store {
 			}
 			switch {
 			case matched != nil && matched.SupersededBy != "":
-				firstLaunchPending := integration.FirstLaunchPending(chaindata)
-				if err := checkGenesisPresetFreshness(*matched, firstLaunchPending); err != nil {
-					utils.Fatalf("%v", err)
+				// Preserve the restriction even if the directory changes
+				// between preset selection and the engine's final decision.
+				cfg.genesisInitError = checkGenesisPresetFreshness(*matched, true)
+				if state.Empty {
+					utils.Fatalf("%v", cfg.genesisInitError)
 				}
 				log.Warn("Genesis preset is superseded. Startup checks existing chain state against the binary's upgrade activation seals. Fresh installs must use the replacement",
 					"name", matched.Name, "replacement", matched.SupersededBy)

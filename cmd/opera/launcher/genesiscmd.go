@@ -231,7 +231,7 @@ func exportGenesis(ctx *cli.Context) error {
 
 	// The optional exclusion database can be inside the selected datadir.
 	cfg := makeAllConfigs(ctx)
-	if err := integration.CheckGenesisMarker(path.Join(cfg.Node.DataDir, "chaindata")); err != nil {
+	if _, err := integration.CheckChainData(path.Join(cfg.Node.DataDir, "chaindata"), cfg.DBs.Routing); err != nil {
 		return err
 	}
 	var excludeEvmDB kvdb.Store

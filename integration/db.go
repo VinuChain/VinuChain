@@ -1,8 +1,10 @@
 package integration
 
 import (
+	"fmt"
 	"os"
 	"path"
+	"path/filepath"
 	"strings"
 
 	"github.com/Fantom-foundation/lachesis-base/hash"
@@ -37,6 +39,31 @@ type DBsCacheConfig struct {
 	Table map[string]DBCacheConfig
 }
 
+// Inspection, directory creation and store opening share the same roots.
+var dbBackends = map[multidb.TypeName]func(string, func(string) (int, int)) kvdb.IterableDBProducer{
+	"leveldb-fsh": leveldb.NewProducer,
+	"leveldb-flg": leveldb.NewProducer,
+	"leveldb-drc": leveldb.NewProducer,
+	"pebble-fsh":  pebble.NewProducer,
+	"pebble-flg":  pebble.NewProducer,
+	"pebble-drc":  pebble.NewProducer,
+}
+
+func validDBName(name string) bool {
+	return filepath.IsLocal(name) && filepath.Base(name) == name && name != "." && !strings.ContainsRune(name, 0)
+}
+
+type localDBProducer struct{ kvdb.IterableDBProducer }
+
+// Check the final name too. A formatted route can expand differently for
+// every request, while the backend lists only its immediate children.
+func (p *localDBProducer) OpenDB(name string) (kvdb.Store, error) {
+	if !validDBName(name) {
+		return nil, fmt.Errorf("invalid database name %q: expected a single directory name", name)
+	}
+	return p.IterableDBProducer.OpenDB(name)
+}
+
 func SupportedDBs(chaindataDir string, cfg DBsCacheConfig) (map[multidb.TypeName]kvdb.IterableDBProducer, map[multidb.TypeName]kvdb.FullDBProducer) {
 	if chaindataDir == "inmemory" || chaindataDir == "" {
 		var mkdirErr error
@@ -50,37 +77,22 @@ func SupportedDBs(chaindataDir string, cfg DBsCacheConfig) (map[multidb.TypeName
 		utils.Fatalf("Failed to create DB cacher: %v", err)
 	}
 
-	leveldbFsh := leveldb.NewProducer(path.Join(chaindataDir, "leveldb-fsh"), cacher)
-	leveldbFlg := leveldb.NewProducer(path.Join(chaindataDir, "leveldb-flg"), cacher)
-	leveldbDrc := leveldb.NewProducer(path.Join(chaindataDir, "leveldb-drc"), cacher)
-	pebbleFsh := pebble.NewProducer(path.Join(chaindataDir, "pebble-fsh"), cacher)
-	pebbleFlg := pebble.NewProducer(path.Join(chaindataDir, "pebble-flg"), cacher)
-	pebbleDrc := pebble.NewProducer(path.Join(chaindataDir, "pebble-drc"), cacher)
-
-	if metrics.Enabled {
-		leveldbFsh = WrapDatabaseWithMetrics(leveldbFsh)
-		leveldbFlg = WrapDatabaseWithMetrics(leveldbFlg)
-		leveldbDrc = WrapDatabaseWithMetrics(leveldbDrc)
-		pebbleFsh = WrapDatabaseWithMetrics(pebbleFsh)
-		pebbleFlg = WrapDatabaseWithMetrics(pebbleFlg)
-		pebbleDrc = WrapDatabaseWithMetrics(pebbleDrc)
-	}
-
-	return map[multidb.TypeName]kvdb.IterableDBProducer{
-			"leveldb-fsh": leveldbFsh,
-			"leveldb-flg": leveldbFlg,
-			"leveldb-drc": leveldbDrc,
-			"pebble-fsh":  pebbleFsh,
-			"pebble-flg":  pebbleFlg,
-			"pebble-drc":  pebbleDrc,
-		}, map[multidb.TypeName]kvdb.FullDBProducer{
-			"leveldb-fsh": flushable.NewSyncedPool(leveldbFsh, FlushIDKey),
-			"leveldb-flg": flaggedproducer.Wrap(leveldbFlg, FlushIDKey),
-			"leveldb-drc": &DummyScopedProducer{leveldbDrc},
-			"pebble-fsh":  asyncflushproducer.Wrap(flushable.NewSyncedPool(pebbleFsh, FlushIDKey), 200000),
-			"pebble-flg":  flaggedproducer.Wrap(pebbleFlg, FlushIDKey),
-			"pebble-drc":  &DummyScopedProducer{pebbleDrc},
+	raw := make(map[multidb.TypeName]kvdb.IterableDBProducer, len(dbBackends))
+	for typ, create := range dbBackends {
+		p := create(path.Join(chaindataDir, string(typ)), cacher)
+		if metrics.Enabled {
+			p = WrapDatabaseWithMetrics(p)
 		}
+		raw[typ] = &localDBProducer{p}
+	}
+	return raw, map[multidb.TypeName]kvdb.FullDBProducer{
+		"leveldb-fsh": flushable.NewSyncedPool(raw["leveldb-fsh"], FlushIDKey),
+		"leveldb-flg": flaggedproducer.Wrap(raw["leveldb-flg"], FlushIDKey),
+		"leveldb-drc": &DummyScopedProducer{raw["leveldb-drc"]},
+		"pebble-fsh":  asyncflushproducer.Wrap(flushable.NewSyncedPool(raw["pebble-fsh"], FlushIDKey), 200000),
+		"pebble-flg":  flaggedproducer.Wrap(raw["pebble-flg"], FlushIDKey),
+		"pebble-drc":  &DummyScopedProducer{raw["pebble-drc"]},
+	}
 }
 
 func dbCacheFdlimit(cfg DBsCacheConfig) (func(string) (int, int), error) {
@@ -129,8 +141,7 @@ func (g *GossipStoreAdapter) GetEvent(id hash.Event) dag.Event {
 }
 
 func MakeDBDirs(chaindataDir string) {
-	dbs, _ := SupportedDBs(chaindataDir, DBsCacheConfig{})
-	for typ := range dbs {
+	for typ := range dbBackends {
 		if err := os.MkdirAll(path.Join(chaindataDir, string(typ)), 0700); err != nil {
 			utils.Fatalf("Failed to create chaindata/leveldb directory: %v", err)
 		}

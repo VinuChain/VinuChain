@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"gopkg.in/urfave/cli.v1"
 
+	"github.com/Fantom-foundation/go-opera/integration"
 	"github.com/Fantom-foundation/go-opera/opera/genesis"
 )
 
@@ -91,7 +92,7 @@ func markerFiles(t *testing.T, home string) map[string][sha256.Size]byte {
 }
 
 func TestGenesisMarkerBeforePresetSelection(t *testing.T) {
-	if flag.NArg() == 1 && flag.Arg(0) == "preset-child" {
+	if flag.NArg() == 2 && flag.Arg(0) == "preset-child" {
 		dir, err := os.Getwd()
 		require.NoError(t, err)
 		f, err := os.Create(filepath.Join(dir, "preset.g"))
@@ -111,16 +112,39 @@ func TestGenesisMarkerBeforePresetSelection(t *testing.T) {
 		flags := flag.NewFlagSet("preset", flag.ContinueOnError)
 		flags.String(GenesisFlag.Name, "", "")
 		require.NoError(t, flags.Parse([]string{"--" + GenesisFlag.Name, f.Name()}))
-		store := mayGetGenesisStore(cli.NewContext(cli.NewApp(), flags, nil), dir)
+		cfg := &config{DBs: integration.Ldb1DBsConfig(func(n uint64) uint64 { return n }, 256)}
+		cfg.Node.DataDir = dir
+		store := mayGetGenesisStore(cli.NewContext(cli.NewApp(), flags, nil), cfg)
+		require.NotNil(t, store)
+		if flag.Arg(1) == "became empty" {
+			// The preset was accepted for a restart. Before the engine
+			// opens anything, the directory is replaced by an empty one.
+			data := filepath.Join(dir, "chaindata")
+			require.NoError(t, os.Rename(data, filepath.Join(dir, "preserved")))
+			require.NoError(t, os.Mkdir(data, 0700))
+			g := store.Genesis()
+			integration.MakeEngine(data, &g, cfg.AppConfigs())
+			t.Fatal("initialized an empty directory from a superseded preset")
+		}
 		if store != nil {
 			require.NoError(t, store.Close())
 		}
 		return
 	}
-	for _, kind := range []string{"unmarked", "bare marker", "marker and data"} {
+	for _, kind := range []string{"unmarked", "bare marker", "marker and data", "unreadable", "restart", "became empty"} {
 		t.Run(kind, func(t *testing.T) {
 			dir := t.TempDir()
-			if kind != "unmarked" {
+			if kind == "unreadable" {
+				if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+					t.Skip("requires Unix directory permissions")
+				}
+				blocked := filepath.Join(dir, "chaindata", "leveldb-fsh")
+				require.NoError(t, os.MkdirAll(blocked, 0700))
+				t.Cleanup(func() { _ = os.Chmod(blocked, 0700) })
+				require.NoError(t, os.Chmod(blocked, 0300))
+			} else if kind == "restart" || kind == "became empty" {
+				mkChainState(t, dir)
+			} else if kind != "unmarked" {
 				mkInterrupted(t, dir)
 			}
 			if kind == "marker and data" {
@@ -128,14 +152,31 @@ func TestGenesisMarkerBeforePresetSelection(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 			defer cancel()
-			cmd := osexec.CommandContext(ctx, os.Args[0], "-test.run=^TestGenesisMarkerBeforePresetSelection$", "--", "preset-child")
+			cmd := osexec.CommandContext(ctx, os.Args[0], "-test.run=^TestGenesisMarkerBeforePresetSelection$", "--", "preset-child", kind)
 			cmd.Dir = dir
 			out, err := cmd.CombinedOutput()
+			if kind == "restart" {
+				require.NoError(t, err, "%s", out)
+				require.FileExists(t, filepath.Join(dir, "chaindata", "CURRENT"))
+				return
+			}
 			var exit *osexec.ExitError
 			require.ErrorAs(t, err, &exit, "%s", out)
 			require.Equal(t, 1, exit.ExitCode(), "%s", out)
-			if kind == "unmarked" {
+			if kind == "unreadable" {
+				require.Contains(t, string(out), "cannot inspect chain data")
+				require.Contains(t, string(out), "leveldb-fsh")
+				return
+			}
+			if kind == "became empty" {
+				require.FileExists(t, filepath.Join(dir, "preserved", "CURRENT"))
+				entries, err := os.ReadDir(filepath.Join(dir, "chaindata"))
+				require.NoError(t, err)
+				require.Empty(t, entries)
+			}
+			if kind == "unmarked" || kind == "became empty" {
 				require.Contains(t, string(out), "superseded and unsafe for fresh installs")
+				require.Contains(t, string(out), "new fixture")
 				return
 			}
 			require.Contains(t, string(out), filepath.Join(dir, "chaindata", "unfinished"))

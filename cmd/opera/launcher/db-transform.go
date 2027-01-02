@@ -23,7 +23,7 @@ import (
 func dbTransform(ctx *cli.Context) error {
 	cfg := makeAllConfigs(ctx)
 	chaindata := path.Join(cfg.Node.DataDir, "chaindata")
-	if err := integration.CheckGenesisMarker(chaindata); err != nil {
+	if _, err := integration.CheckChainData(chaindata, cfg.DBs.Routing); err != nil {
 		return err
 	}
 

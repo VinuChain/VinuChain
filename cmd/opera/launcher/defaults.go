@@ -145,13 +145,7 @@ func resolveDataDir(home, goos, winAppData string) (dir string, note string) {
 // run on a host that still has a legacy .opera builds its network under .opera
 // rather than reusing one under .vinuchain. Pass --datadir to pin it.
 func isUnusedDataDir(dir string) bool {
-	chaindata := filepath.Join(dir, "chaindata")
-	f, err := os.Open(chaindata)
-	if err != nil {
-		return os.IsNotExist(err)
-	}
-	_ = f.Close()
-	return integration.FirstLaunchPending(chaindata)
+	return integration.FirstLaunchPending(filepath.Join(dir, "chaindata"))
 }
 
 // LogDefaultDataDirNote surfaces how the default data directory resolved, for

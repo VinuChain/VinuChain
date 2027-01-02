@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/Fantom-foundation/lachesis-base/kvdb/multidb"
 )
 
 func genesisRecovery(dir string) string {
@@ -33,59 +35,91 @@ func CheckGenesisMarker(dir string) error {
 }
 
 // FirstLaunchPending reports whether the directory holds no chain state.
-// A bare marker is empty for default directory selection. Commands still
-// have to call CheckGenesisMarker before using the selected directory.
+// A bare marker is empty for default directory selection. On an inspection
+// error, keep the new default so CheckChainData can report the error.
 func FirstLaunchPending(chaindataDir string) bool {
 	state, err := inspectChainData(chaindataDir)
-	return err == nil && state.empty
+	return err == nil && state.Empty
 }
 
-type chainDataState struct {
-	empty  bool
+// ChainDataState is valid only after a successful inspection.
+type ChainDataState struct {
+	Empty  bool
 	legacy bool
+}
+
+// CheckChainData checks the selected directory and routes before opening
+// databases. Maintenance commands can still repair an unmarked dirty store.
+func CheckChainData(dir string, routing RoutingConfig) (ChainDataState, error) {
+	if err := CheckGenesisMarker(dir); err != nil {
+		return ChainDataState{}, err
+	}
+	state, err := inspectChainData(dir)
+	if err != nil {
+		return ChainDataState{}, fmt.Errorf("cannot inspect chain data: %w", err)
+	}
+	for req, route := range routing.Table {
+		if _, ok := dbBackends[route.Type]; !ok {
+			return ChainDataState{}, fmt.Errorf("unknown database backend %q for %q", route.Type, req)
+		}
+		// The default route derives the database name from the request.
+		if (req != "" || route.Name != "") && !validDBName(route.Name) {
+			return ChainDataState{}, fmt.Errorf("invalid database name %q for %q: expected a single directory name", route.Name, req)
+		}
+	}
+	// Compile the same routing templates used to open stores, without
+	// opening any. All runtime expansions are checked by localDBProducer.
+	if _, err := multidb.NewProducer(nil, routing.Table, TablesKey); err != nil {
+		return ChainDataState{}, fmt.Errorf("invalid database routing: %w", err)
+	}
+	// A concurrent first start can create its marker during inspection.
+	if err := CheckGenesisMarker(dir); err != nil {
+		return ChainDataState{}, err
+	}
+	return state, nil
 }
 
 // Startup must distinguish an existing database from one it cannot inspect.
 // An unreadable directory must never cause us to open or create stores.
-func inspectChainData(chaindataDir string) (chainDataState, error) {
+func inspectChainData(chaindataDir string) (ChainDataState, error) {
 	entries, err := os.ReadDir(chaindataDir)
 	if os.IsNotExist(err) {
-		return chainDataState{empty: true}, nil
+		if _, statErr := os.Lstat(chaindataDir); os.IsNotExist(statErr) {
+			return ChainDataState{Empty: true}, nil
+		}
 	}
 	if err != nil {
-		return chainDataState{}, err
+		return ChainDataState{}, err
 	}
-	state := chainDataState{empty: true}
+	state := ChainDataState{Empty: true}
 	for _, entry := range entries {
 		switch entry.Name() {
 		case "unfinished":
 			info, err := entry.Info()
 			if err != nil {
-				return chainDataState{}, err
+				return ChainDataState{}, err
 			}
 			if !info.Mode().IsRegular() || info.Size() != 0 {
-				state.empty = false
+				state.Empty = false
 			}
 			continue
 		case "gossip":
 			// Even an empty legacy directory is outside the fresh skeleton.
 			// Only a nonempty one needs migration.
-			state.empty = false
-		case "leveldb-fsh", "leveldb-flg", "leveldb-drc", "pebble-fsh", "pebble-flg", "pebble-drc":
-			if !entry.IsDir() {
-				state.empty = false
+			state.Empty = false
+		default:
+			if _, known := dbBackends[multidb.TypeName(entry.Name())]; !known {
+				state.Empty = false
 				continue
 			}
-		default:
-			state.empty = false
-			continue
 		}
+		// The backend follows directory links, so inspect the same target.
 		contents, err := os.ReadDir(filepath.Join(chaindataDir, entry.Name()))
 		if err != nil {
-			return chainDataState{}, err
+			return ChainDataState{}, err
 		}
 		if len(contents) != 0 {
-			state.empty = false
+			state.Empty = false
 			if entry.Name() == "gossip" {
 				state.legacy = true
 			}
@@ -99,7 +133,7 @@ func requireEmptyForGenesis(dir string) error {
 	if err != nil {
 		return fmt.Errorf("cannot inspect chain data: %w", err)
 	}
-	if !state.empty {
+	if !state.Empty {
 		return fmt.Errorf("chain data changed before genesis in %s. Another node may be running or another start may have finished. "+
 			"Once all nodes are stopped, verify the data and try starting without --genesis only if there is no unfinished marker", dir)
 	}
@@ -111,6 +145,10 @@ func setGenesisProcessing(dir string) (*os.File, error) {
 	if err := requireEmptyForGenesis(dir); err != nil {
 		return nil, err
 	}
+	return createGenesisMarker(dir)
+}
+
+func createGenesisMarker(dir string) (*os.File, error) {
 	f, err := os.OpenFile(filepath.Join(dir, "unfinished"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return nil, err

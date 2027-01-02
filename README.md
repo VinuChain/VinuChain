@@ -74,6 +74,11 @@ has a bare `chaindata/unfinished` marker. If the new directory also contains
 database files, the default is `~/.vinuchain`. This choice also affects
 account and validator commands that use the default keystore.
 
+For a custom database layout, use a single directory name within each
+backend. Startup checks the configured routes and follows backend directory
+links for inspection. If a directory cannot be read, check its path, mount
+and permissions before retrying.
+
 If you find an `unfinished` marker, stop the nodes and back up both directories,
 including keystores and validator keys. Startup and database maintenance refuse
 the marked directory. Leave it intact and never run an older binary on it.

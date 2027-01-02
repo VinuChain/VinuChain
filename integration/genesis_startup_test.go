@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 	"github.com/Fantom-foundation/lachesis-base/kvdb"
 	"github.com/Fantom-foundation/lachesis-base/kvdb/cachedproducer"
 	"github.com/Fantom-foundation/lachesis-base/kvdb/leveldb"
+	"github.com/Fantom-foundation/lachesis-base/kvdb/multidb"
 	"github.com/Fantom-foundation/lachesis-base/kvdb/pebble"
 	"github.com/Fantom-foundation/lachesis-base/utils/cachescale"
 	"github.com/stretchr/testify/require"
@@ -81,6 +83,15 @@ func TestGenesisStartChild(t *testing.T) {
 	dir := filepath.Join(root, "chaindata")
 	var g *genesis.Genesis
 	switch flag.Arg(2) {
+	case "custom":
+		cfg := startupConfig(flag.Arg(1))
+		route := cfg.DBs.Routing.Table["gossip"]
+		route.Name, err = filepath.Rel(filepath.Join(dir, string(route.Type)), filepath.Join(root, "other", "main"))
+		require.NoError(t, err)
+		cfg.DBs.Routing.Table["gossip"] = route
+		valid := startupGenesis(t)
+		startAndClose(t, dir, &valid, cfg)
+		return
 	case "delayed":
 		// The other start finished between the empty-directory check and
 		// exclusive marker creation. Resume with the stale first-launch flag.
@@ -221,6 +232,34 @@ func TestGenesisDelayedStartPreservesCompletedState(t *testing.T) {
 	}
 }
 
+func TestGenesisStartCompletesBetweenCheckAndCreate(t *testing.T) {
+	for _, backend := range []string{"leveldb", "pebble"} {
+		t.Run(backend, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "chaindata")
+			MakeDBDirs(dir)
+			require.NoError(t, requireEmptyForGenesis(dir))
+
+			// Pause the first caller immediately before the exclusive create.
+			// Another caller starts, finishes genesis and releases its marker.
+			cfg := startupConfig(backend)
+			g := startupGenesis(t)
+			startAndClose(t, dir, &g, cfg)
+			before := startupTree(t, dir)
+
+			// Resume at the create itself. Only the post-create inspection
+			// can now see that the earlier emptiness check is stale.
+			marker, err := createGenesisMarker(dir)
+			if marker != nil {
+				require.NoError(t, marker.Close())
+			}
+			require.ErrorContains(t, err, "chain data changed")
+			require.NoFileExists(t, filepath.Join(dir, "unfinished"))
+			require.Equal(t, before, startupTree(t, dir))
+			startAndClose(t, dir, nil, cfg)
+		})
+	}
+}
+
 // Fail a physical close after actually releasing its file handles.
 type failGenesisClose struct {
 	kvdb.IterableDBProducer
@@ -316,22 +355,134 @@ func TestGenesisCannotListDirectory(t *testing.T) {
 	}
 }
 
+func TestGenesisCustomDatabaseRoute(t *testing.T) {
+	for _, backend := range []string{"leveldb", "pebble"} {
+		t.Run(backend+"/separate store", func(t *testing.T) {
+			root := t.TempDir()
+			dir := filepath.Join(root, "chaindata")
+			require.NoError(t, os.Mkdir(dir, 0700))
+			other := filepath.Join(root, "other")
+			cache := func(string) (int, int) { return 8 << 20, 64 }
+			p := leveldb.NewProducer(other, cache)
+			if backend == "pebble" {
+				p = pebble.NewProducer(other, cache)
+			}
+			db, err := p.OpenDB("main")
+			require.NoError(t, err)
+			require.NoError(t, db.Put([]byte("original"), []byte("unrelated store")))
+			require.NoError(t, db.Close())
+			before := startupTree(t, root)
+			original := startupTree(t, other)
+			t.Cleanup(func() {
+				require.True(t, maps.Equal(original, startupTree(t, other)), "the independent database changed")
+				require.True(t, maps.Equal(before, startupTree(t, root)), "the startup or independent store changed")
+			})
+			out := refusedStart(t, dir, backend, "custom")
+			require.Contains(t, out, "invalid database name")
+			require.Contains(t, out, "gossip")
+		})
+		t.Run(backend+"/local name", func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "chaindata")
+			cfg := startupConfig(backend)
+			for req, route := range cfg.DBs.Routing.Table {
+				if route.Name == "main" {
+					route.Name = "custom-main"
+					cfg.DBs.Routing.Table[req] = route
+				}
+			}
+			g := startupGenesis(t)
+			startAndClose(t, dir, &g, cfg)
+			require.DirExists(t, filepath.Join(dir, backend+"-fsh", "custom-main"))
+			startAndClose(t, dir, nil, cfg)
+		})
+	}
+}
+
+func TestGenesisRejectsUnresolvableRouting(t *testing.T) {
+	for _, kind := range []string{"missing default", "unknown backend", "invalid template"} {
+		t.Run(kind, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "chaindata")
+			routing := Ldb1RoutingConfig()
+			switch kind {
+			case "missing default":
+				delete(routing.Table, "")
+			case "unknown backend":
+				routing.Table["gossip"] = multidb.Route{Type: "unknown", Name: "main"}
+			case "invalid template":
+				routing.Table["custom-%d"] = multidb.Route{Type: "leveldb-fsh", Name: "custom-%s"}
+			}
+			_, err := CheckChainData(dir, routing)
+			require.Error(t, err)
+			require.NoDirExists(t, dir)
+		})
+	}
+}
+
+func TestGenesisChecksResolvedDatabaseNames(t *testing.T) {
+	for _, backend := range []string{"leveldb", "pebble"} {
+		t.Run(backend, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "chaindata")
+			cfg := startupConfig(backend)
+			route := cfg.DBs.Routing.Table["gossip"]
+			route.Name = "%s"
+			cfg.DBs.Routing.Table["custom-%s"] = route
+			require.NoError(t, os.Mkdir(dir, 0700))
+			before := startupTree(t, dir)
+			raw, _ := SupportedDBs(dir, cfg.DBs.GenesisCache)
+			router, err := multidb.NewProducer(map[multidb.TypeName]kvdb.FullDBProducer{
+				route.Type: &DummyScopedProducer{raw[route.Type]},
+			}, cfg.DBs.Routing.Table, TablesKey)
+			require.NoError(t, err)
+			_, err = router.OpenDB("custom-nested/store")
+			require.ErrorContains(t, err, "invalid database name")
+			require.Equal(t, before, startupTree(t, dir))
+		})
+	}
+}
+
+func TestGenesisLinkedBackendInspection(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("requires Unix directory permissions")
+	}
+	for _, backend := range []string{"leveldb", "pebble"} {
+		t.Run(backend, func(t *testing.T) {
+			root := t.TempDir()
+			dir := filepath.Join(root, "chaindata")
+			blocked := filepath.Join(root, "blocked")
+			require.NoError(t, os.Mkdir(dir, 0700))
+			require.NoError(t, os.Mkdir(blocked, 0700))
+			link := filepath.Join(dir, backend+"-fsh")
+			require.NoError(t, os.Symlink(blocked, link))
+			before := startupTree(t, root)
+			t.Cleanup(func() {
+				require.True(t, maps.Equal(before, startupTree(t, root)), "startup wrote despite an unreadable linked backend")
+			})
+			t.Cleanup(func() { _ = os.Chmod(blocked, 0700) })
+			require.NoError(t, os.Chmod(blocked, 0300))
+			out := refusedStart(t, dir, backend, "with-genesis")
+			require.NoError(t, os.Chmod(blocked, 0700))
+			require.Contains(t, out, "cannot inspect chain data")
+			require.Contains(t, out, link)
+		})
+	}
+}
+
 func TestGenesisLegacyDirectoryInspection(t *testing.T) {
 	dir := t.TempDir()
 	gossip := filepath.Join(dir, "gossip")
 	state, err := inspectChainData(dir)
 	require.NoError(t, err)
-	require.Equal(t, chainDataState{empty: true}, state)
+	require.Equal(t, ChainDataState{Empty: true}, state)
 
 	require.NoError(t, os.Mkdir(gossip, 0700))
 	state, err = inspectChainData(dir)
 	require.NoError(t, err)
-	require.Equal(t, chainDataState{}, state)
+	require.Equal(t, ChainDataState{}, state)
 
 	require.NoError(t, os.WriteFile(filepath.Join(gossip, "CURRENT"), []byte("keep"), 0600))
 	state, err = inspectChainData(dir)
 	require.NoError(t, err)
-	require.Equal(t, chainDataState{legacy: true}, state)
+	require.Equal(t, ChainDataState{legacy: true}, state)
 }
 
 func TestGenesisDelayedStartChecksBeforeWritingMarker(t *testing.T) {

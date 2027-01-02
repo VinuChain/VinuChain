@@ -31,7 +31,7 @@ func healDirty(ctx *cli.Context) error {
 		utils.Fatalf("Add --experimental flag")
 	}
 	cfg := makeAllConfigs(ctx)
-	if err := integration.CheckGenesisMarker(path.Join(cfg.Node.DataDir, "chaindata")); err != nil {
+	if _, err := integration.CheckChainData(path.Join(cfg.Node.DataDir, "chaindata"), cfg.DBs.Routing); err != nil {
 		return err
 	}
 

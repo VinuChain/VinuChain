@@ -52,6 +52,9 @@ type Configs struct {
 	LachesisStore abft.StoreConfig
 	VectorClock   vecmt.IndexConfig
 	DBs           DBsConfig
+
+	// A superseded preset may identify a restart but must never initialize a store.
+	GenesisInitError error
 }
 
 func panics(name string) func(error) {
@@ -160,7 +163,7 @@ func migrate(dbs kvdb.FlushableDBProducer, cfg Configs) error {
 }
 
 func CheckStateInitialized(chaindataDir string, cfg DBsConfig) error {
-	if err := CheckGenesisMarker(chaindataDir); err != nil {
+	if _, err := CheckChainData(chaindataDir, cfg.Routing); err != nil {
 		return err
 	}
 	runtimeProducers, runtimeScopedProducers := SupportedDBs(chaindataDir, cfg.RuntimeCache)
@@ -284,19 +287,14 @@ func makeEngine(chaindataDir string, g *genesis.Genesis, genesisProc bool, cfg C
 func MakeEngine(chaindataDir string, g *genesis.Genesis, cfg Configs) (*abft.Lachesis, *vecmt.Index, *gossip.Store, *abft.Store, gossip.BlockProc, func() error) {
 	// Check before legacy migration can move a restored database.
 	chaindataDir = filepath.Clean(chaindataDir)
-	if err := CheckGenesisMarker(chaindataDir); err != nil {
-		utils.Fatalf("Failed to make engine: %v", err)
-	}
-	state, err := inspectChainData(chaindataDir)
+	state, err := CheckChainData(chaindataDir, cfg.DBs.Routing)
 	if err != nil {
-		utils.Fatalf("Failed to make engine: cannot inspect chain data: %v", err)
-	}
-	// A concurrent first start may have created the marker while we listed
-	// the directory. Its partial databases are not existing chain state.
-	if err := CheckGenesisMarker(chaindataDir); err != nil {
 		utils.Fatalf("Failed to make engine: %v", err)
 	}
-	firstLaunch := state.empty
+	firstLaunch := state.Empty
+	if firstLaunch && cfg.GenesisInitError != nil {
+		utils.Fatalf("%v", cfg.GenesisInitError)
+	}
 	// Legacy DBs migrate
 	if cfg.DBs.MigrationMode != "reformat" && cfg.DBs.MigrationMode != "rebuild" && cfg.DBs.MigrationMode != "" {
 		utils.Fatalf("MigrationMode must be 'reformat' or 'rebuild'")
