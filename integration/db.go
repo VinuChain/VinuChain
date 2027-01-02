@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"fmt"
 	"io"
 	"os"
 	"path"
@@ -128,15 +129,41 @@ func isEmpty(dir string) bool {
 	return err == io.EOF
 }
 
-func dropAllDBs(chaindataDir string) {
-	_ = os.RemoveAll(chaindataDir)
+// Keep the root, its aliases and the held lock intact. Check the complete
+// directory before deleting any database, and remove the retry marker last.
+func dropAllDBs(chaindataDir string) error {
+	entries, err := os.ReadDir(chaindataDir)
+	if err != nil {
+		return err
+	}
+	var dirs []string
+	for _, entry := range entries {
+		name := path.Join(chaindataDir, entry.Name())
+		switch {
+		case isDBDirectory(entry):
+			dirs = append(dirs, name)
+		case entry.Type().IsRegular() && (entry.Name() == chaindataLock || entry.Name() == "unfinished"):
+		default:
+			return fmt.Errorf("unexpected entry %s during genesis cleanup. Preserve the directory and check its contents", name)
+		}
+	}
+	for _, dir := range dirs {
+		if err := os.RemoveAll(dir); err != nil {
+			return err
+		}
+	}
+	if err := os.Remove(path.Join(chaindataDir, "unfinished")); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
 }
 
-func dropAllDBsIfInterrupted(chaindataDir string) {
+func dropAllDBsIfInterrupted(chaindataDir string) error {
 	if isInterrupted(chaindataDir) {
 		log.Info("Restarting genesis processing")
-		dropAllDBs(chaindataDir)
+		return dropAllDBs(chaindataDir)
 	}
+	return nil
 }
 
 type GossipStoreAdapter struct {

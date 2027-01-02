@@ -74,6 +74,7 @@ func newTransformTest(t *testing.T, layout string, prepare func(dataDir string))
 		}
 	}
 	require.NoError(t, test.nodeAccepts(integration.Pbl1RoutingConfig()))
+	require.NoError(t, integration.CheckTransform(test.chaindata))
 	test.original = test.folders()
 	return test
 }
@@ -554,7 +555,7 @@ func TestTransformDBsOtherFilesystem(t *testing.T) {
 			t.Skip("needs /dev/shm:", err)
 		}
 		t.Cleanup(func() { _ = os.RemoveAll(dir) })
-		// Keep the physical directory and its sibling lock inside the fixture.
+		// Keep the physical directory and its lock inside the fixture.
 		target := filepath.Join(dir, "target")
 		require.NoError(t, os.Mkdir(target, 0700))
 		require.NoError(t, os.MkdirAll(filepath.Dir(name), 0700))

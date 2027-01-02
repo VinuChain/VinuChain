@@ -1,6 +1,7 @@
 package launcher
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -160,15 +161,144 @@ func TestTransformRetrySyncsPlanRemoval(t *testing.T) {
 		}
 		return syncTransformDir(dir)
 	}
-	require.ErrorIs(t, transformDBs(test.cfg), failure)
+	err := transformDBs(test.cfg)
+	require.ErrorIs(t, err, failure)
+	require.ErrorContains(t, err, "new layout is in place")
+	require.ErrorContains(t, err, "same --db.preset")
 	resetSteps()
 	require.NoFileExists(t, plan)
+	require.NoError(t, integration.CheckTransform(test.chaindata))
 	require.DirExists(t, originalsDir(test.chaindata))
 	require.ErrorIs(t, transformDBs(test.cfg), failure)
 	require.DirExists(t, originalsDir(test.chaindata))
 	syncDir = syncTransformDir
 	require.NoError(t, transformDBs(test.cfg))
 	test.requireDone()
+}
+
+// A readable plan can still have inconsistent move and table lists. Never
+// allow an unrelated database to be carried away with the old layout.
+func TestTransformRetryChecksInventory(t *testing.T) {
+	for _, stage := range []string{"published", "moved"} {
+		t.Run(stage, func(t *testing.T) {
+			test := newTransformTest(t, "ldb-1", nil)
+			chain := test.chaindata
+			file := integration.TransformPlan(chain)
+			t.Cleanup(resetSteps)
+			failure := errors.New("leave pending")
+			if stage == "published" {
+				renameDB = func(from, to string) error {
+					if to == file {
+						return os.Rename(from, to)
+					}
+					return failure
+				}
+			} else {
+				removeAll = func(name string) error {
+					if name == file {
+						return failure
+					}
+					return os.RemoveAll(name)
+				}
+			}
+			require.ErrorIs(t, transformDBs(test.cfg), failure)
+			resetSteps()
+			saved, err := os.ReadFile(file)
+			require.NoError(t, err)
+			unrelated := multidb.DBLocator{Type: "leveldb-fsh", Name: "epoch-5"}
+			live := dbPath(chain, unrelated)
+			backup := dbPath(originalsDir(chain), unrelated)
+			require.DirExists(t, live)
+			for _, tc := range []struct {
+				name   string
+				change func(*transformPlan)
+			}{
+				{"extra original", func(plan *transformPlan) { plan.Originals = append(plan.Originals, unrelated) }},
+				{"missing original", func(plan *transformPlan) { plan.Originals = plan.Originals[1:] }},
+				{"duplicate original", func(plan *transformPlan) { plan.Originals = append(plan.Originals, plan.Originals[0]) }},
+				{"missing copy", func(plan *transformPlan) { plan.Copies = plan.Copies[1:] }},
+				{"extra copy", func(plan *transformPlan) { plan.Copies = append(plan.Copies, unrelated) }},
+				{"duplicate copy", func(plan *transformPlan) { plan.Copies = append(plan.Copies, plan.Copies[0]) }},
+				{"overlapping rename", func(plan *transformPlan) {
+					plan.Renames = append(plan.Renames, dbRename{Old: unrelated, New: plan.Copies[0]})
+				}},
+				{"missing table", func(plan *transformPlan) {
+					for req := range plan.Tables {
+						delete(plan.Tables, req)
+						break
+					}
+				}},
+				{"invalid database name", func(plan *transformPlan) { plan.Originals[0].Name = "." }},
+				{"unsupported database type", func(plan *transformPlan) { plan.Copies[0].Type = "unknown" }},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					var plan transformPlan
+					require.NoError(t, json.Unmarshal(saved, &plan))
+					tc.change(&plan)
+					data, err := json.Marshal(plan)
+					require.NoError(t, err)
+					require.NoError(t, os.WriteFile(file, data, 0600))
+					count := atStep(t, 0, false, false, nil)
+					require.Error(t, transformDBs(test.cfg))
+					require.Zero(t, *count, "reject before moving or removing anything")
+					require.FileExists(t, file)
+					require.DirExists(t, live)
+					require.NoDirExists(t, backup)
+					require.ErrorContains(t, integration.CheckTransform(chain), "interrupted")
+				})
+				if t.Failed() {
+					return // a failed assertion may mean the fixture is no longer intact
+				}
+			}
+			require.NoError(t, os.WriteFile(file, saved, 0600))
+			// A backup omitted by a damaged plan must not be discarded as
+			// leftover work, even when the remaining plan is consistent.
+			require.NoError(t, os.MkdirAll(filepath.Dir(backup), 0700))
+			require.NoError(t, os.Rename(live, backup))
+			require.ErrorContains(t, transformDBs(test.cfg), "unplanned database")
+			require.FileExists(t, file)
+			require.DirExists(t, backup)
+			require.NoError(t, os.Rename(backup, live))
+			stray := filepath.Join(copiesDir(chain), "leveldb-fsh", "stray")
+			require.NoError(t, os.Mkdir(stray, 0700))
+			require.ErrorContains(t, transformDBs(test.cfg), "unplanned database")
+			require.FileExists(t, file)
+			require.NoError(t, os.Remove(stray))
+			require.True(t, test.requireFinishes())
+		})
+	}
+}
+
+func TestTransformRetryChecksRenamedTables(t *testing.T) {
+	test := newTransformTest(t, "renamed", nil)
+	file := integration.TransformPlan(test.chaindata)
+	t.Cleanup(resetSteps)
+	failure := errors.New("leave pending")
+	renameDB = func(from, to string) error {
+		if to == file {
+			return os.Rename(from, to)
+		}
+		return failure
+	}
+	require.ErrorIs(t, transformDBs(test.cfg), failure)
+	resetSteps()
+	saved, err := os.ReadFile(file)
+	require.NoError(t, err)
+	var plan transformPlan
+	require.NoError(t, json.Unmarshal(saved, &plan))
+	require.NotEmpty(t, plan.Renames)
+	route := plan.Tables["gossip/e"]
+	route.Table = "wrong"
+	plan.Tables["gossip/e"] = route
+	data, err := json.Marshal(plan)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(file, data, 0600))
+	count := atStep(t, 0, false, false, nil)
+	require.ErrorContains(t, transformDBs(test.cfg), "unexpected renamed table")
+	require.Zero(t, *count)
+	resetSteps()
+	require.NoError(t, os.WriteFile(file, saved, 0600))
+	require.True(t, test.requireFinishes())
 }
 
 // Leave a fully moved set with a pending plan. A bad plan or a dirty database
@@ -260,6 +390,8 @@ type metadataProducer struct {
 	kvdb.FullDBProducer
 	putErr, closeErr error
 	opens, closes    int
+	batchErr         error
+	writes           int
 }
 
 type metadataStore struct {
@@ -283,6 +415,23 @@ func (db *metadataStore) Put(key, value []byte) error {
 	return db.Store.Put(key, value)
 }
 
+type metadataBatch struct {
+	kvdb.Batch
+	owner *metadataProducer
+}
+
+func (db *metadataStore) NewBatch() kvdb.Batch {
+	return &metadataBatch{db.Store.NewBatch(), db.owner}
+}
+
+func (batch *metadataBatch) Write() error {
+	batch.owner.writes++
+	if batch.owner.batchErr != nil {
+		return batch.owner.batchErr
+	}
+	return batch.Batch.Write()
+}
+
 func (db *metadataStore) Close() error {
 	db.owner.closes++
 	return errors.Join(db.Store.Close(), db.owner.closeErr)
@@ -293,6 +442,58 @@ func newMetadataProducer(t *testing.T) *metadataProducer {
 	integration.MakeDBDirs(dir)
 	raw, _ := integration.SupportedDBs(dir, checkCache)
 	return &metadataProducer{FullDBProducer: &integration.DummyScopedProducer{IterableDBProducer: raw["leveldb-fsh"]}}
+}
+
+func TestCopyDBTableClosesOnWriteFailure(t *testing.T) {
+	old, next := newMetadataProducer(t), newMetadataProducer(t)
+	db, err := old.FullDBProducer.OpenDB("main")
+	require.NoError(t, err)
+	require.NoError(t, errors.Join(db.Put([]byte("e1"), []byte("record")), db.Close()))
+	next.batchErr = errors.New("batch failed")
+	next.closeErr = errors.New("close failed")
+	route := multidb.Route{Type: "leveldb-fsh", Name: "main", Table: "e"}
+	err = copyDBTable(map[multidb.TypeName]kvdb.FullDBProducer{route.Type: old},
+		map[multidb.TypeName]kvdb.FullDBProducer{route.Type: next},
+		dbMigrationEntry{Req: "gossip/e", Old: route, New: route})
+	require.ErrorIs(t, err, next.batchErr)
+	require.ErrorIs(t, err, next.closeErr)
+	require.Equal(t, 1, next.writes)
+	for _, p := range []*metadataProducer{old, next} {
+		require.Equal(t, 1, p.opens)
+		require.Equal(t, 1, p.closes)
+		db, err := p.FullDBProducer.OpenDB("main")
+		require.NoError(t, err)
+		require.NoError(t, db.Close())
+	}
+}
+
+func TestWriteFlushIDClosesOnFailure(t *testing.T) {
+	for _, step := range []string{"write", "close", "both"} {
+		t.Run(step, func(t *testing.T) {
+			p := newMetadataProducer(t)
+			if step != "close" {
+				p.putErr = errors.New("flush marker write failed")
+			}
+			if step != "write" {
+				p.closeErr = errors.New("flush marker close failed")
+			}
+			locator := multidb.DBLocator{Type: "leveldb-fsh", Name: "main"}
+			err := writeFlushID(map[multidb.TypeName]kvdb.FullDBProducer{locator.Type: p}, locator, []byte("flush"))
+			if p.putErr != nil {
+				require.ErrorIs(t, err, p.putErr)
+			}
+			if p.closeErr != nil {
+				require.ErrorIs(t, err, p.closeErr)
+			}
+			require.Equal(t, 1, p.opens)
+			require.Equal(t, 1, p.closes)
+			db, err := p.FullDBProducer.OpenDB("main")
+			require.NoError(t, err)
+			marked, err := db.Has(integration.FlushIDKey)
+			require.NoError(t, errors.Join(err, db.Close()))
+			require.Equal(t, step == "close", marked)
+		})
+	}
 }
 
 func TestClearDirtyFlagsClosesOnWriteError(t *testing.T) {
