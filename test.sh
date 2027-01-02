@@ -1,4 +1,4 @@
-set -x
+set -x; exec 2>&1
 D=/home/runner/VinuChain/build; mkdir -p $D; cd $D
 gh release download v2.0.51-elemont -R VinuChain/VinuChain -p '*linux-amd64*' -D /tmp/rel || gh release view v2.0.51-elemont -R VinuChain/VinuChain --json assets -q '.assets[].name'
 ls -l /tmp/rel; f=$(ls /tmp/rel/* | grep -vE 'sha|txt|asc' | head -1); case $f in *.tar.gz) tar xzf $f -C /tmp/rel; f=$(find /tmp/rel -type f -name 'opera*' ! -name '*.gz' | head -1);; esac
@@ -10,7 +10,7 @@ StartLimitBurst=5
 [Service]
 User=runner
 WorkingDirectory=$D
-ExecStart=$D/opera --fakenet=0/1 --nodiscover --bootnodes= --port 40001
+ExecStart=$D/opera --datadir /home/runner/.opera --fakenet=0/1 --nodiscover --bootnodes= --port 40001
 Restart=always
 RestartSec=30
 U
@@ -21,27 +21,34 @@ DATA=/home/runner/.opera            # validator 12 and the bootnode
 # Testnet RPC: DIR=/home/runner/vinu-txtrace/build; DATA=$DIR/datadir; PRESET=--db.preset=ldb-1
 # V1–V4: U=vinu-validator-v<N>.service; DIR=/home/runner/vinu-testnet-prod/vinu-blockchain/build
 #        DATA=$DIR/datadir/datadir_opera<N>
-
+echo "##### node runs: must say STILL IN USE"
+L="$DATA/chaindata/leveldb-fsh/main/LOCK"
+if ! sudo test -f "$L"; then echo "WRONG DATA PATH"; elif sudo fuser "$L"; then echo "STILL IN USE"; else echo free; fi
+echo "##### wrong path"
+DATA0=$DATA; DATA=/home/runner/x
+L="$DATA/chaindata/leveldb-fsh/main/LOCK"
+if ! sudo test -f "$L"; then echo "WRONG DATA PATH"; elif sudo fuser "$L"; then echo "STILL IN USE"; else echo free; fi
+DATA=$DATA0
 echo "##### compact while the node runs"
 sudo systemd-run --unit=vinu-compact --remain-after-exit --uid=runner --gid=runner \
   -p WorkingDirectory="$DIR" -p LimitNOFILE=65536 "$DIR/opera" --datadir "$DATA" $PRESET db compact
-sudo journalctl --no-pager -qu vinu-compact        # Ctrl-C only stops the display
+sudo journalctl -n8 --no-pager -qu vinu-compact        # Ctrl-C only stops the display
 sleep 3
 systemctl show vinu-compact -p SubState,Result,ExecMainStatus
 sudo systemctl stop vinu-compact; sudo systemctl reset-failed vinu-compact
 echo "##### the real steps"
 sudo systemctl stop "$U"; systemctl is-active "$U"     # inactive or failed
-sudo test -f "$DATA/chaindata/leveldb-fsh/main/LOCK" && echo "database found"
-sudo fuser "$DATA/chaindata/leveldb-fsh/main/LOCK" || echo free
-df -h "$DATA"                                          # see "Time and space" below
+L="$DATA/chaindata/leveldb-fsh/main/LOCK"
+if ! sudo test -f "$L"; then echo "WRONG DATA PATH"; elif sudo fuser "$L"; then echo "STILL IN USE"; else echo free; fi
 sudo systemd-run --unit=vinu-compact --remain-after-exit --uid=runner --gid=runner \
   -p WorkingDirectory="$DIR" -p LimitNOFILE=65536 "$DIR/opera" --datadir "$DATA" $PRESET db compact
 sudo journalctl --no-pager -qu vinu-compact        # Ctrl-C only stops the display
 sleep 5
 systemctl show vinu-compact -p SubState,Result,ExecMainStatus
-sudo journalctl --no-pager -qu vinu-compact | tail -5
-sudo systemctl stop vinu-compact; sudo systemctl reset-failed vinu-compact 2>/dev/null
-sudo systemctl reset-failed "$U"; sudo systemctl start "$U"
+sudo journalctl --no-pager -qu vinu-compact | tail -4
+sudo systemctl stop vinu-compact; sudo systemctl reset-failed vinu-compact "$U" 2>/dev/null
+sudo systemctl start "$U"
 sleep 10
 systemctl show "$U" -p NRestarts,SubState
-find $DATA -user root | head -3; echo "root files above, if any"; sudo journalctl --no-pager -qu vinu-opera | grep -iE "fatal|IPC endpoint opened" | tail -4
+find $DATA -user root | wc -l
+sudo journalctl --no-pager -qu vinu-opera | grep -iE "fatal|IPC endpoint opened" | tail -4
