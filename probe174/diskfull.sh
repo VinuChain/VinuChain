@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # usage: diskfull.sh <opera that builds the state> <preset> <work dir> <fake key> <opera under test>
 set -uo pipefail
+set -m # background nodes must not start with SIGINT ignored (#181)
 bin=$1 preset=$2 work=$3 key=$4
 d=$work/data
 mkdir -p "$d"
@@ -87,7 +88,9 @@ for slack in 16 128 1024 8192; do
     sudo mount -o remount,size=$((used + slack))k "$c"
     run "$c" "$name" "$mode"
     sudo mount -o remount,size=256m "$c"
-    check "$c" "$name"
+    # Check on the normal disk: the node shuts itself down under 8192 MiB free.
+    cp -a "$c" "$c-check"
     sudo umount "$c"
+    check "$c-check" "$name"
   done
 done
