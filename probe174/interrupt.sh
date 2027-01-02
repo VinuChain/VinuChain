@@ -17,11 +17,20 @@ start() {
   done
   return 1
 }
+sigs() { awk '/^Sig(Ign|Cgt)/{printf "%s%s ", $1, $2}' /proc/$node/status; }
 stop() {
+  local at="process $(tr '\0' ' ' </proc/$node/cmdline | cut -d' ' -f1 | xargs basename), $(sigs)"
   kill -INT "$node"
   for _ in $(seq 120); do kill -0 "$node" 2>/dev/null || break; sleep 1; done
   if kill -0 "$node" 2>/dev/null; then
     echo "PROBE $preset HANG: node still running 120s after SIGINT"
+    echo "PROBE $preset HANG at the signal: $at; now: $(sigs)"
+    local log; log=$(ls -t "$work"/*.log | head -1)
+    echo "PROBE $preset HANG 'Got interrupt' lines: $(grep -c 'Got interrupt' "$log")"
+    grep -v '^goroutine\|^\s' "$log" | grep -E '^(INFO|WARN|ERROR)' | cut -c1-200 | tail -12 | sed 's/^/PROBE log /'
+    kill -INT "$node"; for _ in $(seq 60); do kill -0 "$node" 2>/dev/null || break; sleep 1; done
+    echo "PROBE $preset HANG after a second SIGINT: $(kill -0 "$node" 2>/dev/null && echo still running || echo stopped), 'Got interrupt' lines: $(grep -c 'Got interrupt' "$log")"
+    kill -0 "$node" 2>/dev/null || { node=; exit 1; }
     kill -QUIT "$node"; sleep 5
     for f in "$work"/*.log; do grep -q '^goroutine ' "$f" && { echo "== $f"; grep -A14 '^goroutine ' "$f" | head -400; }; done
     kill -9 "$node" 2>/dev/null; node=; exit 1
