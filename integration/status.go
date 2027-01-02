@@ -5,8 +5,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 
 	"github.com/Fantom-foundation/lachesis-base/kvdb/multidb"
+	"github.com/ethereum/go-ethereum/log"
 )
 
 func genesisRecovery(dir string) string {
@@ -45,9 +48,36 @@ func FirstLaunchPending(chaindataDir string) bool {
 // ChainDataState is valid only after a successful inspection.
 type ChainDataState struct {
 	Empty bool
-	// PathRoutes is true if a route names a store by a path.
-	PathRoutes bool
+	// PathRoutes lists the routes that name a store by a path.
+	PathRoutes []string
 	legacy     bool
+}
+
+// WarnPathRoutes says which stores the checks on chaindata don't cover. A
+// command can add what else it doesn't do for them.
+func (s ChainDataState) WarnPathRoutes(also ...string) {
+	if len(s.PathRoutes) == 0 {
+		return
+	}
+	msg := "Database routes on a path aren't checked. If one of these stores is on another disk, " +
+		"make sure that it is mounted, because the node otherwise creates empty stores there"
+	log.Warn(strings.Join(append([]string{msg}, also...), ". "), "routes", strings.Join(s.PathRoutes, ", "))
+}
+
+// checkPathGossipStore refuses a start whose gossip store is on a path and
+// isn't there. Opening it would create an empty store and then fail.
+func checkPathGossipStore(dir string, routing RoutingConfig) error {
+	route := routing.Table["gossip"]
+	if !isPathDBName(route.Name) || strings.Contains(route.Name, "%") {
+		return nil
+	}
+	store := filepath.Join(dir, string(route.Type), route.Name)
+	entries, err := os.ReadDir(store)
+	if os.IsNotExist(err) || (err == nil && len(entries) == 0) {
+		return fmt.Errorf("genesis not applied: the gossip store at %s is missing or empty. If it is on another disk, "+
+			"make sure that it is mounted. Nothing was changed", store)
+	}
+	return nil // opening the store reports any other error
 }
 
 // CheckChainData checks the selected directory and routes before opening
@@ -76,8 +106,9 @@ func CheckChainData(dir string, routing RoutingConfig) (ChainDataState, error) {
 				"directory names, as %s holds no chain data. Nothing was changed. If this node already has data, "+
 				"check --datadir and that its disks are mounted", route.Name, req, dir)
 		}
-		state.PathRoutes = true
+		state.PathRoutes = append(state.PathRoutes, fmt.Sprintf("%s (%s) -> %s", req, route.Type, filepath.Join(dir, string(route.Type), route.Name)))
 	}
+	sort.Strings(state.PathRoutes)
 	// Compile the same routing templates used to open stores, without
 	// opening any. All runtime expansions are checked by localDBProducer.
 	if _, err := multidb.NewProducer(nil, routing.Table, TablesKey); err != nil {
@@ -146,9 +177,9 @@ func CheckListableChainData(dir string, routing RoutingConfig) error {
 	if err != nil {
 		return err
 	}
-	if state.PathRoutes {
-		return errors.New("invalid database name: this command needs a single directory name for every route, " +
-			"as it can't list a store on a path. Nothing was changed")
+	if len(state.PathRoutes) != 0 {
+		return errors.New("invalid database name: this command doesn't support a route on a path, " +
+			"as it reads only the stores that the backends list. Nothing was changed")
 	}
 	return nil
 }

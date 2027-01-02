@@ -295,8 +295,12 @@ func MakeEngine(chaindataDir string, g *genesis.Genesis, cfg Configs) (*abft.Lac
 	if firstLaunch && cfg.GenesisInitError != nil {
 		utils.Fatalf("%v", cfg.GenesisInitError)
 	}
-	if state.PathRoutes {
-		log.Warn("A database route names a path. Stores on a path aren't included in the startup checks", "chaindata", chaindataDir)
+	state.WarnPathRoutes()
+	// Legacy migration creates the routed stores itself.
+	if !firstLaunch && !state.legacy {
+		if err := checkPathGossipStore(chaindataDir, cfg.DBs.Routing); err != nil {
+			utils.Fatalf("Failed to make engine: %v", err)
+		}
 	}
 	// Legacy DBs migrate
 	if cfg.DBs.MigrationMode != "reformat" && cfg.DBs.MigrationMode != "rebuild" && cfg.DBs.MigrationMode != "" {

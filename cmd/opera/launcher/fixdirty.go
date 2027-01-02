@@ -31,9 +31,11 @@ func healDirty(ctx *cli.Context) error {
 		utils.Fatalf("Add --experimental flag")
 	}
 	cfg := makeAllConfigs(ctx)
-	if err := integration.CheckListableChainData(path.Join(cfg.Node.DataDir, "chaindata"), cfg.DBs.Routing); err != nil {
+	state, err := integration.CheckChainData(path.Join(cfg.Node.DataDir, "chaindata"), cfg.DBs.Routing)
+	if err != nil {
 		return err
 	}
+	state.WarnPathRoutes("They aren't repaired either")
 
 	log.Info("Opening databases")
 	dbTypes := makeUncheckedDBsProducers(cfg)

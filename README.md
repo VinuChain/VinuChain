@@ -80,10 +80,17 @@ links for inspection. If a directory cannot be read, check its path, mount
 and permissions before retrying.
 
 Earlier releases also accepted a path as a database name. A data directory that
-already holds chain data keeps working with such a route. Its stores aren't
-included in the startup checks, so make sure their disks are mounted before you
-start the node. A first start refuses a path, and so do `db transform`,
-`db heal --experimental` and `export genesis`.
+already holds chain data keeps working with such a route, and the node warns at
+start with each one. The stores on a path aren't checked: a missing or dirty one
+isn't detected, as in earlier releases. If one is on another disk, make sure it
+is mounted before you start the node or run `db heal --experimental` or
+`export genesis`, because empty stores are otherwise created there. The node
+refuses to start if the `gossip` store on a path is missing or empty.
+`db heal --experimental` doesn't check or repair stores on a path.
+
+A first start refuses a path. `db transform` refuses a configuration with a path,
+as it reads only the stores inside `chaindata`. For the same reason, don't use
+it to move data off a path: it doesn't see that store.
 
 If you find an `unfinished` marker, stop the nodes and back up both directories,
 including keystores and validator keys. Startup and database maintenance refuse

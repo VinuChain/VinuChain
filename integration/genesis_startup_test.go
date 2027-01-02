@@ -482,11 +482,21 @@ func TestGenesisPathRouteOnExistingData(t *testing.T) {
 
 			state, err := CheckChainData(dir, cfg.DBs.Routing)
 			require.NoError(t, err)
-			require.True(t, state.PathRoutes)
+			require.Len(t, state.PathRoutes, 1)
+			require.Contains(t, state.PathRoutes[0], outside)
 			require.ErrorContains(t, CheckListableChainData(dir, cfg.DBs.Routing), "invalid database name")
 			startAndClose(t, dir, nil, cfg)
 			startAndClose(t, dir, nil, cfg)
 			require.NoDirExists(t, local)
+
+			// As with a disk that isn't mounted.
+			require.NoError(t, os.Rename(outside, outside+".away"))
+			require.ErrorContains(t, checkPathGossipStore(dir, cfg.DBs.Routing), "make sure that it is mounted")
+			require.NoError(t, os.Mkdir(outside, 0700))
+			require.ErrorContains(t, checkPathGossipStore(dir, cfg.DBs.Routing), "make sure that it is mounted")
+			require.NoError(t, os.Remove(outside))
+			require.NoError(t, os.Rename(outside+".away", outside))
+			require.NoError(t, checkPathGossipStore(dir, cfg.DBs.Routing))
 
 			empty := filepath.Join(t.TempDir(), "chaindata")
 			_, err = CheckChainData(empty, cfg.DBs.Routing)

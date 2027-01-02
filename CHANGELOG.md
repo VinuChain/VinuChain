@@ -7,8 +7,8 @@
 
 ### Unreleased
 
-- `db transform`, `db heal --experimental` and `export genesis` refuse a directory marked with `chaindata/unfinished`. They also refuse a custom database route that names a path.
-- A custom database route that names a path still works on a data directory that already holds chain data. The node logs a warning, as the stores on a path aren't included in the startup checks. A first start needs single directory names.
+- `db transform`, `db heal --experimental` and `export genesis` refuse a directory marked with `chaindata/unfinished`. `db transform` also refuses a custom database route that names a path, as it reads only the stores inside `chaindata`. Don't use it to move data off a path either: it doesn't see that store.
+- A custom database route that names a path still works on a data directory that already holds chain data. The node warns about each such route at start: these stores aren't checked, and a missing or dirty one isn't detected, as before. If one is on another disk, make sure it is mounted, because the node otherwise creates empty stores there. A first start needs single directory names.
 - Startup stops before migration if it finds `chaindata/unfinished` and preserves the data after a failed first start (#174). Check that no other node is running. Back up the whole data directory, including the keystore and validator keys. Do not remove the marker or start an older version there. Retry genesis or restore a snapshot with `--datadir` pointing to a new, empty directory. This does not transfer keys.
 - On Linux, if `.vinuchain` contains a marker and partial or restored databases, a start without flags now stops there even when `.opera` exists. Preserve both directories. To continue using a verified legacy node, specify `--datadir "$HOME/.opera"`. A marker alone still leaves `.opera` as the default.
 
