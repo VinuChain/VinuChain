@@ -175,8 +175,9 @@ func transformDBs(cfg *config) (err error) {
 		return err
 	}
 	integration.MakeDBDirs(copiesDir(chaindataDir))
+	preparing := true
 	defer func() {
-		if integration.CheckTransformFinished(chaindataDir) == nil {
+		if preparing && integration.CheckTransformFinished(chaindataDir) == nil {
 			err = errors.Join(err, removeTransformDir(chaindataDir))
 		}
 	}()
@@ -208,11 +209,9 @@ func transformDBs(cfg *config) (err error) {
 	if err := writePlan(chaindataDir, plan); err != nil {
 		return err
 	}
-	if err := finishTransform(chaindataDir); err != nil {
-		return err
-	}
-	log.Info("DB transformation is complete")
-	return nil
+	// Once the plan is published, fresh runs and retries share one cleanup.
+	preparing = false
+	return finishTransform(chaindataDir)
 }
 
 type dbMigrationEntry struct {
@@ -289,7 +288,10 @@ func writeMetadata(dbTypes map[multidb.TypeName]kvdb.FullDBProducer, byReq map[s
 			return err
 		}
 		err = multidb.WriteTablesList(db, integration.TablesKey, tables)
-		if err := errors.Join(err, db.Close(), writeFlushID(dbTypes, locator, flushID)); err != nil {
+		if err := errors.Join(err, db.Close()); err != nil {
+			return err
+		}
+		if err := writeFlushID(dbTypes, locator, flushID); err != nil {
 			return err
 		}
 	}

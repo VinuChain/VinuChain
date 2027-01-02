@@ -614,8 +614,11 @@ func TestTransformDBsOtherFilesystem(t *testing.T) {
 			t.Skip("needs /dev/shm:", err)
 		}
 		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		// Keep the physical directory and its sibling lock inside the fixture.
+		target := filepath.Join(dir, "target")
+		require.NoError(t, os.Mkdir(target, 0700))
 		require.NoError(t, os.MkdirAll(filepath.Dir(name), 0700))
-		require.NoError(t, os.Symlink(dir, name))
+		require.NoError(t, os.Symlink(target, name))
 	}
 	t.Run("chaindata", func(t *testing.T) {
 		test := newTransformTest(t, "ldb-1", func(dataDir string) { link(t, filepath.Join(dataDir, "chaindata")) })

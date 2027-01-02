@@ -1,6 +1,7 @@
 package launcher
 
 import (
+	"errors"
 	"fmt"
 	"path"
 	"time"
@@ -85,7 +86,7 @@ func healDirty(ctx *cli.Context) error {
 	for typ, producer := range dbTypes {
 		err := clearDirtyFlags(id, producer)
 		if err != nil {
-			return fmt.Errorf("failed to write clean FlushID for type %s: %v", typ, err)
+			return fmt.Errorf("failed to write clean FlushID for type %s: %w", typ, err)
 		}
 	}
 
@@ -177,12 +178,16 @@ func clearDirtyFlags(id []byte, rawProducer kvdb.IterableDBProducer) error {
 			return err
 		}
 
-		err = db.Put(integration.FlushIDKey, append([]byte{flushable.CleanPrefix}, id...))
-		if err != nil {
-			return fmt.Errorf("failed to write CleanPrefix for %s: %v", name, err)
+		writeErr := db.Put(integration.FlushIDKey, append([]byte{flushable.CleanPrefix}, id...))
+		closeErr := db.Close()
+		if writeErr != nil {
+			writeErr = fmt.Errorf("failed to write CleanPrefix for %s: %w", name, writeErr)
 		}
-		if err := db.Close(); err != nil {
-			return fmt.Errorf("failed to close %s: %w", name, err)
+		if closeErr != nil {
+			closeErr = fmt.Errorf("failed to close %s: %w", name, closeErr)
+		}
+		if err := errors.Join(writeErr, closeErr); err != nil {
+			return err
 		}
 		log.Info("Database set clean", "name", name)
 	}

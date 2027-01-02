@@ -26,12 +26,27 @@ func TransformPlan(chaindataDir string) string {
 }
 
 // LockChaindata excludes other database users until the caller releases it.
-// It is next to chaindata because an empty chaindata means a first start.
+// Keep the lock beside the physical directory. An empty chaindata means a
+// first start, and restarting genesis processing can remove that directory.
 func LockChaindata(chaindataDir string) (unlock func(), err error) {
 	if chaindataDir == "inmemory" || chaindataDir == "" {
 		return func() {}, nil
 	}
-	name := filepath.Join(filepath.Dir(chaindataDir), "chaindata.lock")
+	dir, err := filepath.Abs(chaindataDir)
+	if err != nil {
+		return nil, err
+	}
+	// A new node may not have a directory yet. An existing link, including
+	// one with a missing target, must never fall back to a different lock.
+	if _, err := os.Lstat(dir); err == nil {
+		dir, err = filepath.EvalSymlinks(dir)
+		if err != nil {
+			return nil, err
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	name := dir + ".lock"
 	if err := os.MkdirAll(filepath.Dir(name), 0700); err != nil {
 		return nil, err
 	}
