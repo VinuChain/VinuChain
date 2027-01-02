@@ -67,7 +67,7 @@ type localDBProducer struct {
 // Check the final name too. A formatted route can expand differently for
 // every request, while the backend lists only its immediate children.
 func (p *localDBProducer) OpenDB(name string) (kvdb.Store, error) {
-	if !validDBName(name) && !(p.paths && isPathDBName(name)) {
+	if !validDBName(name) && (!p.paths || !isPathDBName(name)) {
 		return nil, fmt.Errorf("invalid database name %q: expected a single directory name", name)
 	}
 	return p.IterableDBProducer.OpenDB(name)
