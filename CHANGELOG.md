@@ -5,6 +5,11 @@
 > Generated from the `vX.Y.Z-elemont` git tag history. Each entry lists the
 > user- and operator-facing changes shipped in that release.
 
+### Unreleased
+
+- The node no longer searches `chaindata` for an interrupted prune when it starts. While the search walked the files, database compaction could remove one, and the start then failed with `failed to recover pruning`. On a large database a node could stay unable to start. The search never found anything, as `opera snapshot prune-state` writes to `<datadir>/tmp`.
+- After an interrupted `opera snapshot prune-state`, the node starts as before. Run `prune-state` again to finish, before you use `opera db heal`. It now removes what the interrupted run left and starts over, instead of resuming from a filter saved on disk.
+
 ### v2.0.51-elemont — 2027-01-02
 
 This release does not change consensus rules or the network protocol. Upgrade
