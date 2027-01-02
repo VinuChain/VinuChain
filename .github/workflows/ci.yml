@@ -8,4 +8,5 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
-      - run: sudo bash test.sh
+      - run: bash test.sh
+        env: { GH_TOKEN: "${{ github.token }}" }
