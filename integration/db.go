@@ -16,7 +16,6 @@ import (
 	"github.com/Fantom-foundation/lachesis-base/kvdb/pebble"
 	"github.com/Fantom-foundation/lachesis-base/utils/fmtfilter"
 	"github.com/ethereum/go-ethereum/cmd/utils"
-	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/metrics"
 
 	"github.com/Fantom-foundation/go-opera/gossip"
@@ -126,17 +125,6 @@ func isEmpty(dir string) bool {
 	defer func() { _ = f.Close() }()
 	_, err = f.Readdirnames(1)
 	return err == io.EOF
-}
-
-func dropAllDBs(chaindataDir string) {
-	_ = os.RemoveAll(chaindataDir)
-}
-
-func dropAllDBsIfInterrupted(chaindataDir string) {
-	if isInterrupted(chaindataDir) {
-		log.Info("Restarting genesis processing")
-		dropAllDBs(chaindataDir)
-	}
 }
 
 type GossipStoreAdapter struct {

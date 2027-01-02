@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"path/filepath"
 
 	"github.com/Fantom-foundation/lachesis-base/abft"
 	"github.com/Fantom-foundation/lachesis-base/hash"
@@ -135,8 +136,8 @@ func migrate(dbs kvdb.FlushableDBProducer, cfg Configs) error {
 }
 
 func CheckStateInitialized(chaindataDir string, cfg DBsConfig) error {
-	if isInterrupted(chaindataDir) {
-		return errors.New("genesis processing isn't finished")
+	if err := checkGenesisMarker(chaindataDir); err != nil {
+		return err
 	}
 	runtimeProducers, runtimeScopedProducers := SupportedDBs(chaindataDir, cfg.RuntimeCache)
 	dbs, err := MakeMultiProducer(runtimeProducers, runtimeScopedProducers, cfg.Routing)
@@ -159,12 +160,15 @@ func compactDB(typ multidb.TypeName, name string, producer kvdb.DBProducer) erro
 func makeEngine(chaindataDir string, g *genesis.Genesis, genesisProc bool, cfg Configs) (*abft.Lachesis, *vecmt.Index, *gossip.Store, *abft.Store, gossip.BlockProc, func() error, error) {
 	// Genesis processing
 	if genesisProc {
-		setGenesisProcessing(chaindataDir)
-		// use increased DB cache for genesis processing
-		genesisProducers, _ := SupportedDBs(chaindataDir, cfg.DBs.GenesisCache)
 		if g == nil {
 			return nil, nil, nil, nil, gossip.BlockProc{}, nil, fmt.Errorf("missing --genesis flag for an empty datadir")
 		}
+		marker, err := setGenesisProcessing(chaindataDir)
+		if err != nil {
+			return nil, nil, nil, nil, gossip.BlockProc{}, nil, fmt.Errorf("cannot create genesis marker: %w", err)
+		}
+		// use increased DB cache for genesis processing
+		genesisProducers, _ := SupportedDBs(chaindataDir, cfg.DBs.GenesisCache)
 		dbs, err := MakeDirectMultiProducer(genesisProducers, cfg.DBs.Routing)
 		if err != nil {
 			return nil, nil, nil, nil, gossip.BlockProc{}, nil, fmt.Errorf("failed to make DB multi-producer: %v", err)
@@ -174,8 +178,12 @@ func makeEngine(chaindataDir string, g *genesis.Genesis, genesisProc bool, cfg C
 			_ = dbs.Close()
 			return nil, nil, nil, nil, gossip.BlockProc{}, nil, fmt.Errorf("failed to apply genesis state: %v", err)
 		}
-		_ = dbs.Close()
-		setGenesisComplete(chaindataDir)
+		if err := dbs.Close(); err != nil {
+			return nil, nil, nil, nil, gossip.BlockProc{}, nil, fmt.Errorf("cannot close genesis databases: %w", err)
+		}
+		if err := setGenesisComplete(chaindataDir, marker); err != nil {
+			return nil, nil, nil, nil, gossip.BlockProc{}, nil, fmt.Errorf("cannot remove genesis marker: %w", err)
+		}
 	}
 	// Compact DBs after first launch
 	if genesisProc {
@@ -266,6 +274,11 @@ func makeEngine(chaindataDir string, g *genesis.Genesis, genesisProc bool, cfg C
 
 // MakeEngine makes consensus engine from config.
 func MakeEngine(chaindataDir string, g *genesis.Genesis, cfg Configs) (*abft.Lachesis, *vecmt.Index, *gossip.Store, *abft.Store, gossip.BlockProc, func() error) {
+	// Check before legacy migration can move a restored database.
+	chaindataDir = filepath.Clean(chaindataDir)
+	if err := checkGenesisMarker(chaindataDir); err != nil {
+		utils.Fatalf("Failed to make engine: %v", err)
+	}
 	// Legacy DBs migrate
 	if cfg.DBs.MigrationMode != "reformat" && cfg.DBs.MigrationMode != "rebuild" && cfg.DBs.MigrationMode != "" {
 		utils.Fatalf("MigrationMode must be 'reformat' or 'rebuild'")
@@ -284,14 +297,13 @@ func MakeEngine(chaindataDir string, g *genesis.Genesis, cfg Configs) (*abft.Lac
 		}
 	}
 
-	dropAllDBsIfInterrupted(chaindataDir)
 	firstLaunch := FirstLaunchPending(chaindataDir)
 	MakeDBDirs(chaindataDir)
 
 	engine, vecClock, gdb, cdb, blockProc, closeDBs, err := makeEngine(chaindataDir, g, firstLaunch, cfg)
 	if err != nil {
-		if firstLaunch {
-			dropAllDBs(chaindataDir)
+		if firstLaunch && g != nil {
+			utils.Fatalf("First start failed: %v. %s", err, genesisRecovery(chaindataDir))
 		}
 		utils.Fatalf("Failed to make engine: %v", err)
 	}

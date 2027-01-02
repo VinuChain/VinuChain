@@ -131,16 +131,22 @@ func TestResolveDataDirLinux(t *testing.T) {
 			want: wantNew, wantNote: "carry chain state",
 		},
 		{
-			// Regression: MakeEngine drops an interrupted chaindata and then
-			// requires --genesis, so the marker is not state anyone can start
-			// from. Preferring it would turn a flagless start that would have
-			// opened the populated .opera into a missing-genesis fatal.
+			// A marker alone is not chain state. An explicit start in the
+			// marked directory would stop and ask for a new datadir.
 			name: "interrupted genesis in the new directory does not strand legacy",
 			setup: func(t *testing.T, home string) {
 				mkChainState(t, filepath.Join(home, wantLegacy))
 				mkInterrupted(t, filepath.Join(home, wantNew))
 			},
 			want: wantLegacy, wantNote: "Using legacy data directory",
+		},
+		{
+			name: "restored state beside a marker cannot silently fall back to legacy",
+			setup: func(t *testing.T, home string) {
+				mkChainState(t, filepath.Join(home, wantLegacy))
+				mkChainState(t, mkInterrupted(t, filepath.Join(home, wantNew)))
+			},
+			want: wantNew, wantNote: "carry chain state",
 		},
 		{
 			name: "database-directory skeleton does not strand legacy",
@@ -252,7 +258,7 @@ func TestIsUnusedDataDir(t *testing.T) {
 		t.Error("an empty directory holds no chain state")
 	}
 	if dir := mkInterrupted(t, t.TempDir()); !isUnusedDataDir(dir) {
-		t.Error("an interrupted genesis is dropped by MakeEngine, so it is not openable state")
+		t.Error("a marker alone holds no chain state")
 	}
 	if dir := mkDBSkeleton(t, t.TempDir()); !isUnusedDataDir(dir) {
 		t.Error("an interrupted database-directory skeleton holds no chain state")
@@ -263,8 +269,7 @@ func TestIsUnusedDataDir(t *testing.T) {
 }
 
 // TestIsUnusedDataDirDoesNotGuessOnUnreadable pins that inability to inspect is
-// not read as absence. integration.FirstLaunchPending reports an unreadable
-// directory as empty; concluding "unused" from that would silently hand a node
+// not read as absence. Concluding "unused" would silently hand a node
 // its older .opera state instead of failing on the datadir it was meant to open.
 func TestIsUnusedDataDirDoesNotGuessOnUnreadable(t *testing.T) {
 	if os.Geteuid() == 0 {

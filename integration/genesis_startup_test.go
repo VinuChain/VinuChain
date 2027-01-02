@@ -1,0 +1,348 @@
+package integration
+
+import (
+	"context"
+	"crypto/sha256"
+	"flag"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"testing"
+	"time"
+
+	"github.com/Fantom-foundation/lachesis-base/abft"
+	"github.com/Fantom-foundation/lachesis-base/kvdb/leveldb"
+	"github.com/Fantom-foundation/lachesis-base/kvdb/pebble"
+	"github.com/Fantom-foundation/lachesis-base/utils/cachescale"
+	"github.com/stretchr/testify/require"
+
+	"github.com/Fantom-foundation/go-opera/gossip"
+	"github.com/Fantom-foundation/go-opera/integration/makefakegenesis"
+	"github.com/Fantom-foundation/go-opera/opera/genesis"
+	"github.com/Fantom-foundation/go-opera/utils"
+	"github.com/Fantom-foundation/go-opera/vecmt"
+)
+
+func startupConfig(layout string) Configs {
+	preset := Ldb1DBsConfig
+	switch layout {
+	case "pebble":
+		preset = Pbl1DBsConfig
+	case "legacy-leveldb":
+		preset = LdbLegacyDBsConfig
+	case "legacy-pebble":
+		preset = PblLegacyDBsConfig
+	}
+	dbs := preset(func(n uint64) uint64 { return min(n, 8<<20) }, 256)
+	dbs.MigrationMode = "reformat"
+	return Configs{
+		Opera:         gossip.DefaultConfig(cachescale.Identity),
+		OperaStore:    gossip.DefaultStoreConfig(cachescale.Identity),
+		Lachesis:      abft.DefaultConfig(),
+		LachesisStore: abft.DefaultStoreConfig(cachescale.Identity),
+		VectorClock:   vecmt.DefaultConfig(cachescale.Identity),
+		DBs:           dbs,
+	}
+}
+
+func startupGenesis(t *testing.T) genesis.Genesis {
+	t.Helper()
+	store := makefakegenesis.FakeGenesisStore(1, utils.ToVC(1), utils.ToVC(1))
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	return store.Genesis()
+}
+
+func startAndClose(t *testing.T, dir string, g *genesis.Genesis, cfg Configs) {
+	t.Helper()
+	_, _, gdb, cdb, _, closeDBs := MakeEngine(dir, g, cfg)
+	require.NotNil(t, gdb.GetGenesisID())
+	gdb.Close()
+	require.NoError(t, cdb.Close())
+	require.NoError(t, closeDBs())
+}
+
+type startupItems func(func([]byte, []byte) bool)
+
+func (items startupItems) ForEach(fn func([]byte, []byte) bool) { items(fn) }
+
+// MakeEngine exits on error. Run just that start in a subprocess, with the
+// test's temporary data directory as its working directory.
+func TestGenesisStartChild(t *testing.T) {
+	if flag.NArg() != 3 || flag.Arg(0) != "genesis-start-child" {
+		return
+	}
+	root, err := os.Getwd()
+	require.NoError(t, err)
+	dir := filepath.Join(root, "chaindata")
+	var g *genesis.Genesis
+	switch flag.Arg(2) {
+	case "with-genesis":
+		valid := startupGenesis(t)
+		g = &valid
+	case "invalid":
+		invalid := startupGenesis(t)
+		invalid.NetworkName += "-wrong"
+		g = &invalid
+	case "cannot-unlink":
+		valid := startupGenesis(t)
+		items := valid.RawEvmItems
+		valid.RawEvmItems = startupItems(func(fn func([]byte, []byte) bool) {
+			items.ForEach(fn)
+			// Genesis has created its databases. Block unlinking the marker
+			// without interfering with writes inside the database directories.
+			if runtime.GOOS == "windows" {
+				f, err := os.Open(filepath.Join(dir, "unfinished"))
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, f.Close()) })
+			} else {
+				require.NoError(t, os.Chmod(dir, 0500))
+			}
+		})
+		g = &valid
+	}
+	startAndClose(t, dir, g, startupConfig(flag.Arg(1)))
+}
+
+func refusedStart(t *testing.T, dir, layout, mode string) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestGenesisStartChild$", "--", "genesis-start-child", layout, mode)
+	cmd.Dir = filepath.Dir(dir)
+	out, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	require.ErrorAs(t, err, &exit, "%s", out)
+	require.Equal(t, 1, exit.ExitCode(), "%s", out)
+	return string(out)
+}
+
+// Compare names, directories and every file's contents, including DB metadata.
+func startupTree(t *testing.T, root string) map[string][sha256.Size]byte {
+	t.Helper()
+	tree := make(map[string][sha256.Size]byte)
+	require.NoError(t, fs.WalkDir(os.DirFS(root), ".", func(name string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			tree[name+"/"] = [sha256.Size]byte{}
+			return nil
+		}
+		if entry.Type()&os.ModeSymlink != 0 {
+			dst, err := os.Readlink(filepath.Join(root, name))
+			tree[name+"@"] = sha256.Sum256([]byte(dst))
+			return err
+		}
+		data, err := os.ReadFile(filepath.Join(root, name))
+		if err == nil {
+			tree[name] = sha256.Sum256(data)
+		}
+		return err
+	}))
+	return tree
+}
+
+func checkInterruptedStart(t *testing.T, dir, layout string) {
+	t.Helper()
+	before := startupTree(t, dir)
+	out := refusedStart(t, dir, layout, "restart")
+	require.DirExists(t, dir, "startup removed the data directory (%d entries): %s", len(before), out)
+	require.Equal(t, before, startupTree(t, dir))
+	require.Contains(t, out, "unfinished")
+	require.Contains(t, out, dir)
+	require.Contains(t, out, "new, empty datadir")
+	require.False(t, FirstLaunchPending(dir))
+}
+
+func TestGenesisStartPreservesRestoredSnapshot(t *testing.T) {
+	for _, layout := range []string{"leveldb", "pebble"} {
+		t.Run(layout, func(t *testing.T) {
+			cfg := startupConfig(layout)
+			g := startupGenesis(t)
+			snapshot := filepath.Join(t.TempDir(), "chaindata")
+			startAndClose(t, snapshot, &g, cfg)
+			startAndClose(t, snapshot, nil, cfg)
+
+			dir := filepath.Join(t.TempDir(), "chaindata")
+			MakeDBDirs(dir)
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "unfinished"), nil, 0600))
+			require.NoError(t, os.CopyFS(dir, os.DirFS(snapshot)))
+			checkInterruptedStart(t, dir, layout)
+		})
+	}
+}
+
+func TestGenesisStartMarkerAlone(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "chaindata")
+	require.NoError(t, os.Mkdir(dir, 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "unfinished"), nil, 0600))
+	before := startupTree(t, dir)
+	for _, mode := range []string{"restart", "with-genesis"} {
+		out := refusedStart(t, dir, "leveldb", mode)
+		require.Contains(t, out, filepath.Join(dir, "unfinished"))
+		require.Contains(t, out, "Preserve "+dir+" and its contents")
+		require.Contains(t, out, "use --datadir with a new, empty datadir")
+		require.Equal(t, before, startupTree(t, dir))
+	}
+}
+
+func TestGenesisMarkerOwnership(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "unfinished")
+	created, err := setGenesisProcessing(dir)
+	require.NoError(t, err)
+	_, err = setGenesisProcessing(dir)
+	require.ErrorIs(t, err, os.ErrExist)
+	require.NoError(t, os.Rename(marker, marker+".original"))
+	require.NoError(t, os.WriteFile(marker, nil, 0600))
+	require.ErrorContains(t, setGenesisComplete(dir, created), "changed")
+	require.FileExists(t, marker)
+	require.FileExists(t, marker+".original")
+}
+
+func TestGenesisMarkerInspectionFailure(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("requires Unix directory permissions")
+	}
+	dir := filepath.Join(t.TempDir(), "chaindata")
+	require.NoError(t, os.Mkdir(dir, 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "unfinished"), nil, 0600))
+	before := startupTree(t, dir)
+	t.Cleanup(func() { _ = os.Chmod(dir, 0700) })
+	require.NoError(t, os.Chmod(dir, 0))
+	require.False(t, FirstLaunchPending(dir))
+	require.ErrorIs(t, CheckStateInitialized(dir, startupConfig("leveldb").DBs), os.ErrPermission)
+	out := refusedStart(t, dir, "leveldb", "restart")
+	require.Contains(t, out, "cannot inspect genesis marker")
+	require.Contains(t, out, "new, empty datadir")
+	require.NoError(t, os.Chmod(dir, 0700))
+	require.Equal(t, before, startupTree(t, dir))
+}
+
+func TestGenesisStartRejectsUncertainMarker(t *testing.T) {
+	for _, kind := range []string{"directory", "nonempty", "link", "dangling"} {
+		t.Run(kind, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "chaindata")
+			MakeDBDirs(dir)
+			marker := filepath.Join(dir, "unfinished")
+			switch kind {
+			case "directory":
+				require.NoError(t, os.Mkdir(marker, 0700))
+			case "nonempty":
+				require.NoError(t, os.WriteFile(marker, []byte("keep"), 0600))
+			case "link", "dangling":
+				target := filepath.Join(t.TempDir(), "target")
+				if kind == "link" {
+					require.NoError(t, os.WriteFile(target, []byte("outside"), 0600))
+				}
+				if err := os.Symlink(target, marker); err != nil {
+					if runtime.GOOS == "windows" {
+						t.Skipf("cannot create test symlink: %v", err)
+					}
+					t.Fatal(err)
+				}
+			}
+			checkInterruptedStart(t, dir, "leveldb")
+			require.ErrorContains(t, CheckStateInitialized(dir, startupConfig("leveldb").DBs), "unfinished")
+		})
+	}
+}
+
+func TestGenesisStartEmptySkeleton(t *testing.T) {
+	for _, skeleton := range []bool{false, true} {
+		dir := filepath.Join(t.TempDir(), "chaindata")
+		require.NoError(t, os.Mkdir(dir, 0700))
+		if skeleton {
+			MakeDBDirs(dir)
+		}
+		require.True(t, FirstLaunchPending(dir))
+		g := startupGenesis(t)
+		startAndClose(t, dir, &g, startupConfig("leveldb"))
+		require.NoFileExists(t, filepath.Join(dir, "unfinished"))
+		require.False(t, FirstLaunchPending(dir))
+	}
+}
+
+func TestGenesisStartProtectsLegacyGossip(t *testing.T) {
+	for _, backend := range []string{"leveldb", "pebble"} {
+		t.Run(backend, func(t *testing.T) {
+			layout := "legacy-" + backend
+			cfg := startupConfig(layout)
+			dir := filepath.Join(t.TempDir(), "chaindata")
+			cache := func(string) (int, int) { return 8 << 20, 64 }
+			producer := leveldb.NewProducer(dir, cache)
+			if backend == "pebble" {
+				producer = pebble.NewProducer(dir, cache)
+			}
+			db, err := producer.OpenDB("gossip")
+			require.NoError(t, err)
+			require.NoError(t, db.Put([]byte("original"), []byte("legacy data")))
+			require.NoError(t, db.Close())
+
+			// The same bytes must also survive a legitimate reformat without
+			// a marker. Work on a separate copy, never clear the marker.
+			clean := filepath.Join(t.TempDir(), "chaindata")
+			require.NoError(t, os.CopyFS(clean, os.DirFS(dir)))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "unfinished"), nil, 0600))
+			checkInterruptedStart(t, dir, layout)
+
+			original := startupTree(t, filepath.Join(clean, "gossip"))
+			MakeDBDirs(clean)
+			require.NoError(t, migrateLegacyDBs(clean, nil, "reformat", cfg.DBs.Routing))
+			require.NoDirExists(t, filepath.Join(clean, "gossip"))
+			require.Equal(t, original, startupTree(t, filepath.Join(clean, backend+"-fsh", "main")))
+		})
+	}
+}
+
+func TestGenesisStartFailureKeepsSkeleton(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "chaindata")
+	MakeDBDirs(dir)
+	before := startupTree(t, dir)
+	out := refusedStart(t, dir, "leveldb", "missing")
+	require.Contains(t, out, "missing --genesis")
+	require.DirExists(t, dir, "missing genesis removed the existing skeleton")
+	require.Equal(t, before, startupTree(t, dir))
+}
+
+func TestGenesisStartPreservesFailedGenesis(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "chaindata")
+	MakeDBDirs(dir)
+	out := refusedStart(t, dir, "leveldb", "invalid")
+	require.Contains(t, out, "network ID/name mismatch")
+	require.FileExists(t, filepath.Join(dir, "unfinished"), "%s", out)
+	require.Contains(t, out, dir)
+	require.Contains(t, out, "new, empty datadir")
+	checkInterruptedStart(t, dir, "leveldb")
+}
+
+func TestGenesisStartFailedMarkerRemoval(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory permissions")
+	}
+	for _, layout := range []string{"leveldb", "pebble"} {
+		t.Run(layout, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "chaindata")
+			t.Cleanup(func() { _ = os.Chmod(dir, 0700) })
+			out := refusedStart(t, dir, layout, "cannot-unlink")
+			require.NoError(t, os.Chmod(dir, 0700), "%s", out)
+			t.Logf("after failed removal, %d entries remain: %s", len(startupTree(t, dir)), out)
+			require.FileExists(t, filepath.Join(dir, "unfinished"), "%s", out)
+			checkInterruptedStart(t, dir, layout)
+			require.Contains(t, out, "remove")
+			require.Contains(t, out, "unfinished")
+			require.Contains(t, out, "new, empty datadir")
+
+			// Prove genesis finished by opening a separate copy of the DBs.
+			clean := filepath.Join(t.TempDir(), "chaindata")
+			cfg := startupConfig(layout)
+			dbs, _ := SupportedDBs(dir, cfg.DBs.RuntimeCache)
+			for name := range dbs {
+				require.NoError(t, os.CopyFS(filepath.Join(clean, string(name)), os.DirFS(filepath.Join(dir, string(name)))))
+			}
+			startAndClose(t, clean, nil, cfg)
+		})
+	}
+}

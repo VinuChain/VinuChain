@@ -107,8 +107,8 @@ func resolveDataDir(home, goos, winAppData string) (dir string, note string) {
 		// holds openable chain state. Mere existence of .vinuchain is not
 		// enough: read-only subcommands (account/console/attach) create it as a
 		// side effect, a flagless start that dies on a missing --genesis leaves
-		// it behind, and an interrupted genesis leaves only a marker that gets
-		// dropped on the next run. Treating any of those as a completed
+		// it behind, and an interrupted genesis can leave just an empty
+		// marker. Treating any of those as a completed
 		// migration would strand a populated .opera and resync from genesis.
 		//
 		// Consequence, deliberately: the migration no longer completes on its
@@ -127,13 +127,11 @@ func resolveDataDir(home, goos, winAppData string) (dir string, note string) {
 
 // isUnusedDataDir reports whether dir is positively known to hold no chain
 // state a node could open — an empty directory, the go-opera/+keystore/ shell
-// that read-only subcommands leave behind, or the remains of an interrupted
-// genesis that MakeEngine drops and re-initialises.
+// that read-only subcommands leave behind, or empty database directories
+// with at most a bare genesis marker.
 //
 // Inability to inspect answers false, deliberately.
-// integration.FirstLaunchPending treats an unreadable directory as empty, which
-// is correct for "should I apply a genesis here" but wrong for this decision: a
-// .vinuchain whose chaindata cannot be read must keep priority so the node
+// A .vinuchain whose chaindata cannot be read must keep priority so the node
 // fails loudly on it, rather than silently opening older state from .opera.
 //
 // Only the top-level chaindata is consulted. --fakenet state lives in fakenet-N

@@ -5,6 +5,10 @@
 > Generated from the `vX.Y.Z-elemont` git tag history. Each entry lists the
 > user- and operator-facing changes shipped in that release.
 
+### Unreleased
+
+- Startup stops before migration if it finds `chaindata/unfinished`. A failed first start preserves the directory. Back it up and retry in a new, empty data directory (#174).
+
 ### v2.0.51-elemont — 2027-01-02
 
 This release does not change consensus rules or the network protocol. Upgrade
