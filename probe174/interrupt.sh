@@ -40,6 +40,10 @@ echo "PROBE $preset built: block $(rpc block), balance sum $before"
 [[ $before =~ ^[0-9] && $before != 0 ]] || fail "no state"
 stop || fail "stop after build"
 traverse before || fail "head state before prune"
+if [[ -n ${TMPLINK:-} ]]; then
+  mkdir -p "$d/chaindata/prune-tmp"; rm -rf "$d/tmp"; ln -s chaindata/prune-tmp "$d/tmp"
+  echo "PROBE $preset tmp is a link into chaindata"
+fi
 
 PRUNE_PROBE_BATCH=200 "$bin" --datadir "$d" --db.preset "$preset" snapshot prune-state --bloomfilter.size 256 >"$work/killed.log" 2>&1 &
 p=$!
@@ -53,6 +57,16 @@ kill -9 $p
 wait $p
 echo "PROBE $preset killed after $(grep -c 'PROBE deleted batch' "$work/killed.log") delete batches; tmp holds: $(ls -A "$d/tmp" 2>/dev/null | tr '\n' ' ')"
 cp -a "$d" "$work/after-kill"
+[[ -n ${NEWBIN:-} ]] && bin=$NEWBIN && echo "PROBE $preset the new binary takes over"
+
+# Keeping the genesis state after an interrupted prune that was deleting it.
+keep() {
+  "$bin" --datadir "$1" --db.preset "$preset" snapshot prune-state --bloomfilter.size 256 --prune.genesis=false >"$work/$2.log" 2>&1
+  echo "PROBE $preset $2: prune-state --prune.genesis=false exit $? deleted=$(grep -c 'Pruned state data' "$work/$2.log") $(grep -E 'Excluding genesis|State pruning successful|Failed to prune|Fatal' "$work/$2.log" | cut -c1-330 | tr '\n' ' ')"
+}
+cp -a "$work/after-kill" "$work/keep"
+keep "$work/keep" keep-after-kill
+( d=$work/keep; traverse keep-after-kill-state )
 
 # Without a node start in between, as an operator can also do it.
 cp -a "$work/after-kill" "$work/direct"
@@ -82,6 +96,9 @@ prune >"$work/rerun.log" 2>&1
 echo "PROBE $preset prune-state again: exit $? $(grep -E 'Pruned state data|State pruning successful|Fatal|ERROR|rror' "$work/rerun.log" | cut -c1-200 | tr '\n' ' ')"
 echo "PROBE $preset tmp after rerun: $(ls -A "$d/tmp" 2>/dev/null | tr '\n' ' ')"
 traverse after-rerun || true
+cp -a "$d" "$work/keep-done"
+keep "$work/keep-done" keep-after-full-prune
+( d=$work/keep-done; traverse keep-after-full-prune-state )
 if start restart2; then
   after=$(state)
   echo "PROBE $preset start after rerun: ok, balance sum $([[ $after == "$before" ]] && echo unchanged || echo "CHANGED $after")"

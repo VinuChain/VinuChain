@@ -14,7 +14,9 @@ jobs:
         preset: [ldb-1, pbl-1]
         include:
           - { label: v2.0.51, ref: 3c2a530057298a43b17d473fe438b138ee52e50d }
-          - { label: fix, ref: 653ed4432c6e9d333b4ca2a9d7389ec0219dde25 }
+          - { label: fix, ref: 27d62bead369b12402e298264903d68bd0bbfa1e }
+          - { label: v2.0.51-tmplink, preset: ldb-1, ref: 3c2a530057298a43b17d473fe438b138ee52e50d, tmplink: "1" }
+          - { label: upgrade-tmplink, preset: ldb-1, ref: 3c2a530057298a43b17d473fe438b138ee52e50d, newref: 27d62bead369b12402e298264903d68bd0bbfa1e, tmplink: "1" }
     steps:
       - uses: actions/checkout@v6
         with:
@@ -36,7 +38,15 @@ jobs:
           go build -o "$RUNNER_TEMP/opera" ./cmd/opera
           cp ../probe/probe174/key_test.go.txt integration/makefakegenesis/zz_key_test.go
           echo "FAKE_KEY=$(go test -count=1 -v -run '^TestProbeKey$' ./integration/makefakegenesis | sed -n 's/^KEY //p')" >> "$GITHUB_ENV"
+      - name: Build the binary that takes over after the kill
+        if: matrix.newref
+        run: |
+          git -C probe worktree add --detach "$GITHUB_WORKSPACE/new" ${{ matrix.newref }}
+          cd new && go build -o "$RUNNER_TEMP/opera-new" ./cmd/opera
+          echo "NEWBIN=$RUNNER_TEMP/opera-new" >> "$GITHUB_ENV"
       - name: Kill prune-state while it deletes
+        env:
+          TMPLINK: ${{ matrix.tmplink }}
         run: bash probe/probe174/interrupt.sh "$RUNNER_TEMP/opera" ${{ matrix.preset }} "$RUNNER_TEMP/work" "$FAKE_KEY"
 
   stuck:
@@ -58,7 +68,7 @@ jobs:
           fetch-depth: 0
       - run: |
           git -C probe worktree add --detach "$GITHUB_WORKSPACE/old" 3c2a530057298a43b17d473fe438b138ee52e50d
-          git -C probe worktree add --detach "$GITHUB_WORKSPACE/fix" 653ed4432c6e9d333b4ca2a9d7389ec0219dde25
+          git -C probe worktree add --detach "$GITHUB_WORKSPACE/fix" 27d62bead369b12402e298264903d68bd0bbfa1e
           for t in old fix; do cp probe/probe174/ldb1_probe_test.go.txt $t/integration/zz_ldb1_probe_test.go; done
       - uses: actions/setup-go@v6
         with:
