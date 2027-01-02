@@ -11,7 +11,10 @@ echo "== before"; check
 echo "== install"
 (   # its own shell, so that an error does not close yours
 set -eu
-if [ -e /etc/needrestart/conf.d/vinu.conf ]; then echo "already installed, nothing changed"; exit 0; fi
+if [ -e /etc/needrestart/conf.d/vinu.conf ]; then
+  echo "already installed, nothing changed. If this differs from the repo's file, undo it first:"
+  sha256sum /etc/needrestart/conf.d/vinu.conf; exit 0
+fi
 base64 -w0 vinu.conf | base64 -d > /tmp/vinu.conf
 perl -c /tmp/vinu.conf          # must say "syntax OK"
 install -o root -g root -m 0644 /tmp/vinu.conf /etc/needrestart/conf.d/vinu.conf
@@ -23,7 +26,10 @@ echo "== after"; check
 echo "== again"
 (   # its own shell, so that an error does not close yours
 set -eu
-if [ -e /etc/needrestart/conf.d/vinu.conf ]; then echo "already installed, nothing changed"; exit 0; fi
+if [ -e /etc/needrestart/conf.d/vinu.conf ]; then
+  echo "already installed, nothing changed. If this differs from the repo's file, undo it first:"
+  sha256sum /etc/needrestart/conf.d/vinu.conf; exit 0
+fi
 base64 -w0 vinu.conf | base64 -d > /tmp/vinu.conf
 perl -c /tmp/vinu.conf          # must say "syntax OK"
 install -o root -g root -m 0644 /tmp/vinu.conf /etc/needrestart/conf.d/vinu.conf
