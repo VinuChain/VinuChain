@@ -4,18 +4,17 @@ permissions:
   contents: read
 jobs:
   interrupt:
-    name: interrupted prune-state, ${{ matrix.label }} ${{ matrix.preset }} ${{ matrix.attempt }}
+    name: interrupted prune-state, ${{ matrix.label }} ${{ matrix.preset }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        label: [v2.0.51, pr]
-        preset: [ldb-1]
-        attempt: [1, 2, 3, 4, 5]
+        label: [v2.0.51, fix]
+        preset: [ldb-1, pbl-1]
         include:
           - { label: v2.0.51, ref: 3c2a530057298a43b17d473fe438b138ee52e50d }
-          - { label: pr, ref: 36a659d5d78b4095493aa4701314598f4dc79773 }
+          - { label: fix, ref: 653ed4432c6e9d333b4ca2a9d7389ec0219dde25 }
     steps:
       - uses: actions/checkout@v6
         with:
@@ -40,3 +39,44 @@ jobs:
       - name: Kill prune-state while it deletes
         run: bash probe/probe174/interrupt.sh "$RUNNER_TEMP/opera" ${{ matrix.preset }} "$RUNNER_TEMP/work" "$FAKE_KEY"
 
+  stuck:
+    name: folder stuck on v2.0.51 (attempt ${{ matrix.attempt }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        attempt: [1, 2, 3]
+    env:
+      LDB1_STORE: large
+      LDB1_BASE_KEYS: "1200000"
+      LDB1_STUCK_AFTER: "3"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: probe
+          fetch-depth: 0
+      - run: |
+          git -C probe worktree add --detach "$GITHUB_WORKSPACE/old" 3c2a530057298a43b17d473fe438b138ee52e50d
+          git -C probe worktree add --detach "$GITHUB_WORKSPACE/fix" 653ed4432c6e9d333b4ca2a9d7389ec0219dde25
+          for t in old fix; do cp probe/probe174/ldb1_probe_test.go.txt $t/integration/zz_ldb1_probe_test.go; done
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: fix/go.mod
+          cache: false
+      - name: Restart on v2.0.51 until the folder is stuck
+        working-directory: old
+        run: |
+          ulimit -n 65535 || true
+          mkdir -p "$RUNNER_TEMP/keep"
+          LDB1_KEEP_DIR="$RUNNER_TEMP/keep" LDB1_ITERATIONS=300 go test -count=1 -v -timeout 55m -run '^TestLDB1Probe$' ./integration > "$RUNNER_TEMP/old.log" 2>&1 || { tail -c 20000 "$RUNNER_TEMP/old.log"; exit 1; }
+          grep -E '^(PROBE|--- |FAIL|ok|PASS)' "$RUNNER_TEMP/old.log" | cut -c1-400
+          if [[ -f $RUNNER_TEMP/keep/stuck-iteration ]]; then echo STUCK=1 >> "$GITHUB_ENV"; else echo "::warning::not reproduced: no folder got stuck"; fi
+      - name: Open a copy with v2.0.51 and a copy with the fix
+        if: env.STUCK == '1'
+        run: |
+          ulimit -n 65535 || true
+          export LDB1_STUCK_ITERATION=$(cat "$RUNNER_TEMP/keep/stuck-iteration")
+          cp -a "$RUNNER_TEMP/keep" "$RUNNER_TEMP/for-old"
+          (cd fix && LDB1_STUCK="$RUNNER_TEMP/keep" go test -count=1 -v -timeout 20m -run '^TestLDB1Stuck$' ./integration | grep -E '^(PROBE|--- |FAIL|ok|PASS)|rror' | cut -c1-400)
+          (cd old && LDB1_STUCK="$RUNNER_TEMP/for-old" LDB1_EXPECT=report go test -count=1 -v -timeout 20m -run '^TestLDB1Stuck$' ./integration | grep -E '^(PROBE|--- |FAIL|ok|PASS)' | cut -c1-400)

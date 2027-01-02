@@ -189,7 +189,11 @@ func (p *ldb1Probe) step(step, dir string) {
 			}
 		}
 	}
-	for attempt := 1; attempt <= 20; attempt++ {
+	limit := 20
+	if n, _ := strconv.Atoi(os.Getenv("LDB1_STUCK_AFTER")); n > 0 && step == "restart" {
+		limit = n - 1 // the failure above counts too
+	}
+	for attempt := 1; attempt <= limit; attempt++ {
 		out, err = p.run("restart", dir)
 		if err == nil {
 			if p.printed <= 8 {
@@ -205,7 +209,7 @@ func (p *ldb1Probe) step(step, dir string) {
 	p.lost[step]++
 	if keep := os.Getenv("LDB1_KEEP_DIR"); keep != "" {
 		require.NoError(p.t, os.WriteFile(filepath.Join(keep, "stuck-iteration"), []byte(strconv.Itoa(p.iteration)), 0600))
-		fmt.Printf("PROBE STUCK iteration %d: no start succeeded in 20 attempts\n", p.iteration)
+		fmt.Printf("PROBE STUCK iteration %d: %d starts in a row failed\n", p.iteration, limit+1)
 		p.t.SkipNow()
 	}
 	p.t.Fatalf("iteration %d: no start succeeded in 20 attempts", p.iteration)

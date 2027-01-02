@@ -54,6 +54,22 @@ wait $p
 echo "PROBE $preset killed after $(grep -c 'PROBE deleted batch' "$work/killed.log") delete batches; tmp holds: $(ls -A "$d/tmp" 2>/dev/null | tr '\n' ' ')"
 cp -a "$d" "$work/after-kill"
 
+# Without a node start in between, as an operator can also do it.
+cp -a "$work/after-kill" "$work/direct"
+(
+  d=$work/direct
+  flags=(--fakenet 1/1 --datadir "$d" --db.preset "$preset" --nodiscover --maxpeers 0 --port 0 --nat none)
+  timeout 300 "$bin" --datadir "$d" --db.preset "$preset" snapshot prune-state --bloomfilter.size 256 >"$work/direct.log" 2>&1
+  echo "PROBE $preset prune-state again with no start between: exit $? $(grep -E 'State pruning successful|Failed to prune|Fatal' "$work/direct.log" | cut -c1-200 | tr '\n' ' ')"
+  traverse direct
+  if start direct-start; then
+    echo "PROBE $preset start after that: ok, balance sum $([[ $(state) == "$before" ]] && echo unchanged || echo CHANGED)"
+    stop
+  else
+    echo "PROBE $preset start after that: FAILED"
+  fi
+)
+
 if start restart1; then
   after=$(state)
   echo "PROBE $preset start after kill: ok, balance sum $([[ $after == "$before" ]] && echo unchanged || echo "CHANGED $after")"
