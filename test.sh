@@ -1,39 +1,40 @@
-set -x; exec 2>&1
-D=/home/runner/VinuChain/build; mkdir -p $D; cd $D
-gh release download v2.0.51-elemont -R VinuChain/VinuChain -p '*linux-amd64*' -D /tmp/rel || gh release view v2.0.51-elemont -R VinuChain/VinuChain --json assets -q '.assets[].name'
-ls -l /tmp/rel; f=$(ls /tmp/rel/* | grep -vE 'sha|txt|asc' | head -1); case $f in *.tar.gz) tar xzf $f -C /tmp/rel; f=$(find /tmp/rel -type f -name 'opera*' ! -name '*.gz' | head -1);; esac
-install -m755 $f $D/opera; ./opera version | tail -8
-sudo tee /etc/systemd/system/vinu-opera.service >/dev/null <<U
+exec 2>&1; R=$PWD; cd /
+gh release download v2.0.51-elemont -R VinuChain/VinuChain -p '*linux-amd64*' -D /tmp/rel
+f=$(ls /tmp/rel/* | grep -vE 'sha|txt|asc' | head -1); case $f in *.tar.gz) tar xzf $f -C /tmp/rel; f=$(find /tmp/rel -type f -name 'opera*' ! -name '*.gz' | head -1);; esac
+id ubuntu 2>/dev/null || sudo useradd -m -s /bin/bash ubuntu; sudo chmod 755 /home/ubuntu
+unit() { # unit, folder, data, extra
+  sudo -u ubuntu mkdir -p "$2"; sudo install -o ubuntu -m755 $f "$2/opera"
+  sudo tee /etc/systemd/system/$1 >/dev/null <<U
 [Unit]
 StartLimitIntervalSec=600
 StartLimitBurst=5
 [Service]
-User=runner
-WorkingDirectory=$D
-ExecStart=$D/opera --datadir /home/runner/.opera --fakenet=0/1 --nodiscover --bootnodes= --port 40001
+User=ubuntu
+WorkingDirectory=$2
+ExecStart=$2/opera --datadir $3 $4 --fakenet=0/1 --nodiscover --bootnodes= --port 40001
 Restart=always
 RestartSec=30
 U
-sudo systemctl daemon-reload; sudo systemctl start vinu-opera; sleep 12; systemctl is-active vinu-opera
-U=vinu-opera.service; DIR=/home/runner/VinuChain/build; PRESET=
-DATA=/home/runner/.opera            # validator 12 and the bootnode
-# DATA=$DIR/datadir                 # validator 36 and the mainnet RPC
-# Testnet RPC: DIR=/home/runner/vinu-txtrace/build; DATA=$DIR/datadir; PRESET=--db.preset=ldb-1
-# V1–V4: U=vinu-validator-v<N>.service; DIR=/home/runner/vinu-testnet-prod/vinu-blockchain/build
-#        DATA=$DIR/datadir/datadir_opera<N>
-echo "##### a unit that gave up: failed"
-sudo systemctl stop $U; sudo mv $DATA $DATA.x; sudo touch $DATA; for i in 1 2 3 4 5 6; do sudo systemctl start $U; sleep 0.7; sudo systemctl stop $U; done; sudo systemctl start $U; systemctl is-active $U; sudo rm $DATA; sudo mv $DATA.x $DATA
-echo "##### the real steps"
-sudo systemctl stop "$U"; sudo systemctl reset-failed "$U"
-systemctl is-active "$U"     # must be inactive
-L="$DATA/chaindata/leveldb-fsh/main/LOCK"
-if ! sudo test -f "$L"; then echo "WRONG DATA PATH"; elif sudo fuser "$L"; then echo "STILL IN USE"; else echo free; fi
-sudo systemd-run --unit=vinu-compact --remain-after-exit --uid=runner --gid=runner \
-  -p WorkingDirectory="$DIR" -p LimitNOFILE=65536 "$DIR/opera" --datadir "$DATA" $PRESET db compact
-sudo journalctl -n3 --no-pager -qu vinu-compact        # Ctrl-C only stops the display
-sleep 5
-systemctl show vinu-compact -p SubState,Result,ExecMainStatus
-sudo systemctl stop vinu-compact; sudo systemctl reset-failed vinu-compact 2>/dev/null
-sudo systemctl start "$U"
-sleep 10
-systemctl show "$U" -p NRestarts,SubState
+  sudo systemctl daemon-reload; sudo systemctl start $1; sleep 8; echo "$1 $(systemctl is-active $1)"; }
+step1() { sed "s/^NODE=.*/NODE=$1/" $R/b1.sh > /tmp/b1.sh; . /tmp/b1.sh; }
+waitrun() { for i in $(seq 60); do . $R/b4.sh > /tmp/o; grep -q SubState=running /tmp/o || break; sleep 1; done; cat /tmp/o | tr '\n' ' '; echo; }
+clear_() { sudo systemctl stop vinu-compact; sudo systemctl reset-failed vinu-compact; }
+B=/home/ubuntu/VinuChain/build; T=/home/ubuntu/vinu-testnet-prod/vinu-blockchain/build; X=/home/ubuntu/vinu-txtrace/build
+full() { # node, host
+  echo "######## $1"; sudo hostname $2; NEED0=1; step1 $1
+  echo "-- step 2"; . $R/b2.sh; echo "-- step 3"; . $R/b3.sh; echo "-- step 4"; waitrun
+  echo "-- step 5"; . $R/b5.sh; sleep 9; systemctl show "$U" -p NRestarts,SubState | tr '\n' ' '; echo "root files: $(sudo find $DATA -user root | wc -l)"; sudo systemctl stop $U; }
+df -BG / | tail -1
+unit vinu-opera.service $B /home/ubuntu/.opera; full val12 ns516213
+full bootnode ns309803
+echo "######## wrong names"; step1 val13; step1 val36; step1 val1; sudo hostname ip-10-0-135-30; step1 val36; sudo hostname ip-10-0-150-6; step1 val1
+unit vinu-opera.service $B ./datadir; full val36 ip-10-0-135-30; full mainnet-rpc ip-10-0-142-137
+unit vinu-opera.service $X $X/datadir --db.preset=ldb-1; full testnet-rpc ip-10-0-130-51
+unit vinu-validator-v1.service $T ./datadir/datadir_opera1; full val1 ip-10-0-150-6
+echo "######## node still runs"; sudo hostname ip-10-0-150-6; step1 val1; sudo systemctl start $U; sleep 8
+sed '/systemctl stop/d' $R/b2.sh > /tmp/b2.sh; . /tmp/b2.sh; . $R/b3.sh; waitrun; . $R/b6.sh; clear_; . $R/b2.sh
+echo "######## the disk guard's kill"; . $R/b3.sh; for i in $(seq 200); do pgrep -u ubuntu -f 'opera .*--datadir' >/dev/null && break; sleep 0.01; done; sudo pkill -SIGTERM -f 'opera .*--datadir'; sleep 1; waitrun; . $R/b6.sh; echo "-- never cleared, run again:"; . $R/b3.sh; clear_; echo "-- no run:"; waitrun; . $R/b3.sh; waitrun; clear_
+echo "######## wrong preset"; PRESET=--db.preset=pbl-1; . $R/b3.sh; waitrun; . $R/b6.sh; clear_
+echo "######## wrong data"; PRESET=; D0=$DATA; DATA=$DATA/none; . $R/b3.sh; waitrun; . $R/b6.sh; clear_; DATA=$D0
+echo "######## too little space, no fuser"; sed 's/NEED=12/NEED=99999/' $R/b1.sh | sed 's/^NODE=.*/NODE=val1/' > /tmp/b1.sh; . /tmp/b1.sh; p=$(command -v fuser); sudo mv $p $p.x; step1 val1; sudo mv $p.x $p; hash -r; step1 val1
+echo "######## a new shell without step 1"; (unset U DIR DATA PRESET L; . $R/b3.sh; waitrun; . $R/b6.sh); clear_
