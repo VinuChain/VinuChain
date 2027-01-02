@@ -57,6 +57,8 @@ check() { # <datadir> <name>
     stop
   else
     echo "PROBE $2: node does NOT start: $(grep -E 'Fatal|CRIT|rror|missing' "$work/$2-start.log" | head -3 | cut -c1-200 | tr '\n' ' ')"
+    grep -v backtrace "$work/$2-start.log" | tail -n 4 | cut -c1-300 | sed "s/^/PROBE $2: log: /"
+    echo "PROBE $2: node alive: ${node:+yes}"; [[ -n $node ]] && kill -9 "$node"
   fi
 }
 run() { # <datadir> <name> <mode flag>
