@@ -1,0 +1,27 @@
+name: scratch r5 opus probe
+on: push
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        tree: [head, v2.0.51]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: probe
+        run: |
+          if [ "${{ matrix.tree }}" != head ]; then
+            cp integration/r5_probe_test.go /tmp/p; git rm -rq integration cmd; git checkout -q v2.0.51-elemont -- integration cmd; cp /tmp/p integration/r5_probe_test.go
+          fi
+          git diff --stat 36a659d5d78b4095493aa4701314598f4dc79773 | tail -3
+          go test -count=1 -run '^TestR5$' -v ./integration
