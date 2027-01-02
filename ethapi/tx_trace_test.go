@@ -202,6 +202,10 @@ type contextBackend struct {
 	read func(context.Context, rpc.BlockNumber) error
 }
 
+func (b contextBackend) CurrentBlock() *evmcore.EvmBlock {
+	return &evmcore.EvmBlock{EvmHeader: evmcore.EvmHeader{Number: big.NewInt(1000)}}
+}
+
 func (b contextBackend) BlockByNumber(ctx context.Context, n rpc.BlockNumber) (*evmcore.EvmBlock, error) {
 	return nil, b.read(ctx, n)
 }
@@ -570,6 +574,10 @@ type overLimitBackend struct {
 	sibling chan struct{}
 }
 
+func (b overLimitBackend) CurrentBlock() *evmcore.EvmBlock {
+	return &evmcore.EvmBlock{EvmHeader: evmcore.EvmHeader{Number: big.NewInt(1000)}}
+}
+
 func (b overLimitBackend) BlockByNumber(ctx context.Context, n rpc.BlockNumber) (*evmcore.EvmBlock, error) {
 	b.read.Add(1)
 	switch n {
@@ -609,6 +617,10 @@ func TestFilterStopsAfterTheLimit(t *testing.T) {
 // fourthBlockFails has an empty third block that takes a while to read, so
 // that all traces arrive before the next read, and fails to read the fourth.
 type fourthBlockFails struct{ *savedTracesBackend }
+
+func (b fourthBlockFails) CurrentBlock() *evmcore.EvmBlock {
+	return &evmcore.EvmBlock{EvmHeader: evmcore.EvmHeader{Number: big.NewInt(4)}}
+}
 
 func (b fourthBlockFails) BlockByNumber(ctx context.Context, n rpc.BlockNumber) (*evmcore.EvmBlock, error) {
 	switch n {

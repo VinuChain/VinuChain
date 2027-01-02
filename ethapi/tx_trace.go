@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"runtime"
 	"runtime/debug"
 	"sort"
@@ -55,13 +56,23 @@ func NewPublicTxTraceAPI(b Backend) *PublicTxTraceAPI {
 	return &PublicTxTraceAPI{b}
 }
 
+func (s *PublicTxTraceAPI) currentTraceBlock() (*evmcore.EvmBlock, error) {
+	head := s.b.CurrentBlock()
+	if head == nil || head.Number == nil || !head.Number.IsUint64() {
+		return nil, errors.New("current block unavailable")
+	}
+	return head, nil
+}
+
 // traceBlock returns the traces of the block's transactions, or only of txHash.
 // It replays the block for those without a saved trace, and saves them.
 func (s *PublicTxTraceAPI) traceBlock(ctx context.Context, block *evmcore.EvmBlock, txHash *common.Hash, traceIndex *[]hexutil.Uint) (*[]txtrace.ActionTrace, error) {
-	if block == nil || block.NumberU64() == 0 {
+	if block == nil || block.Number == nil || block.NumberU64() == 0 {
 		return nil, fmt.Errorf("invalid block for tracing")
 	}
-	if latest := s.b.CurrentBlock(); latest.Number.Cmp(block.Number) < 0 {
+	if latest, err := s.currentTraceBlock(); err != nil {
+		return nil, err
+	} else if latest.Number.Cmp(block.Number) < 0 {
 		return nil, fmt.Errorf("invalid block %v for tracing, current block is %v", block.Number, latest.Number)
 	}
 
@@ -263,30 +274,44 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 		log.Debug("Executing trace_filter call finished", data...)
 	}(time.Now())
 
-	var (
-		fromBlock, toBlock rpc.BlockNumber
-		mainErr            error
-	)
-	if args.FromBlock != nil && args.FromBlock.BlockNumber != nil {
-		fromBlock = *args.FromBlock.BlockNumber
-		if fromBlock == rpc.LatestBlockNumber || fromBlock == rpc.PendingBlockNumber {
-			fromBlock = rpc.BlockNumber(s.b.CurrentBlock().NumberU64())
-		}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	if args.ToBlock != nil && args.ToBlock.BlockNumber != nil {
-		toBlock = *args.ToBlock.BlockNumber
-		if toBlock == rpc.LatestBlockNumber || toBlock == rpc.PendingBlockNumber {
-			toBlock = rpc.BlockNumber(s.b.CurrentBlock().NumberU64())
-		}
-	} else {
-		toBlock = rpc.BlockNumber(s.b.CurrentBlock().NumberU64())
+	// Resolve both endpoints against one snapshot of the available chain.
+	current, err := s.currentTraceBlock()
+	if err != nil {
+		return nil, err
 	}
-
+	head := rpc.BlockNumber(min(current.NumberU64(), uint64(math.MaxInt64)))
+	resolve := func(arg *rpc.BlockNumberOrHash, fallback rpc.BlockNumber) rpc.BlockNumber {
+		if arg == nil || arg.BlockNumber == nil {
+			return fallback
+		}
+		if n := *arg.BlockNumber; n == rpc.LatestBlockNumber || n == rpc.PendingBlockNumber {
+			return head
+		}
+		return *arg.BlockNumber
+	}
+	fromBlock, toBlock := resolve(args.FromBlock, rpc.EarliestBlockNumber), resolve(args.ToBlock, head)
+	if fromBlock < 0 || toBlock < 0 {
+		return nil, errors.New("invalid block number")
+	}
+	// Keep the limit on the requested range, including any future blocks.
 	const maxFilterBlockRange = 1000
 	if toBlock > fromBlock && uint64(toBlock-fromBlock) >= maxFilterBlockRange {
 		return nil, fmt.Errorf("block range too large: %d blocks requested, maximum is %d", uint64(toBlock-fromBlock)+1, maxFilterBlockRange)
 	}
+	toBlock = min(toBlock, head)
+	if fromBlock > toBlock {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return &[]txtrace.ActionTrace{}, nil
+	}
+	// Iterate over at most 1000 offsets.
+	blockCount := toBlock - fromBlock + 1
 
+	var mainErr error
 	var traceAdded, traceCount uint
 	var fromAddresses, toAddresses map[common.Address]struct{}
 	if args.FromAddress != nil {
@@ -318,7 +343,7 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 		stopProducer := make(chan struct{})
 		go func() {
 			defer close(blocks)
-			for i := fromBlock; i <= toBlock; i++ {
+			for offset := range blockCount {
 				// select picks at random when both are ready
 				select {
 				case <-stopProducer:
@@ -326,7 +351,7 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 				default:
 				}
 				select {
-				case blocks <- i:
+				case blocks <- fromBlock + offset:
 				case <-stopProducer:
 					return
 				}
@@ -400,14 +425,14 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 		})
 	} else {
 	blocks:
-		for i := fromBlock; i <= toBlock; i++ {
+		for offset := range blockCount {
 			select {
 			case <-ctx.Done():
 				mainErr = ctx.Err()
 				break blocks
 			default:
 			}
-			block, err := s.b.BlockByNumber(ctx, i)
+			block, err := s.b.BlockByNumber(ctx, fromBlock+offset)
 			if err != nil {
 				mainErr = err
 				break
