@@ -27,7 +27,7 @@ func TestLockChaindataJunction(t *testing.T) {
 			}
 			require.NoError(t, CheckTransform(alias))
 			require.NoError(t, CheckTransform(alias))
-			checkGenesisRestart(t, dir, alias)
+			checkGenesisRestart(t, dir, alias, location == "chaindata")
 		})
 	}
 }

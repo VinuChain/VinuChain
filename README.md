@@ -114,8 +114,10 @@ disagrees with the databases, preserve the entire data directory and ask a maint
 to check it.
 
 The node and database commands share the empty file `chaindata/.opera.lock`. Leave it
-in place, including when using a link to another drive. The snapshot script expects
-real directories so it can archive the data and check for a pending transform.
+in place, including when using a link to another drive. An interrupted first start
+will not clear a linked `chaindata`. Check the target and back it up before restarting
+through its real directory. The snapshot script also expects real directories so
+it can archive the data and check for a pending transform.
 
 If an older version left databases in `tmp`, preserve both `tmp` and `chaindata`. Either may
 contain the only complete copy of a database. Back up both and ask a maintainer for help

@@ -120,10 +120,10 @@ func TestLockChaindataGenesisRestart(t *testing.T) {
 	if err := os.Symlink(dir, alias); err != nil {
 		t.Skip("needs directory links:", err)
 	}
-	checkGenesisRestart(t, dir, alias)
+	checkGenesisRestart(t, dir, alias, true)
 }
 
-func checkGenesisRestart(t *testing.T, dir, alias string) {
+func checkGenesisRestart(t *testing.T, dir, alias string, linkedRoot bool) {
 	t.Helper()
 	MakeDBDirs(dir)
 	old := filepath.Join(dir, "leveldb-fsh", "partial")
@@ -134,7 +134,18 @@ func checkGenesisRestart(t *testing.T, dir, alias string) {
 		unlock, err := LockChaindata(alias)
 		require.NoError(t, err)
 		defer unlock()
-		require.NoError(t, dropAllDBsIfInterrupted(alias))
+		if linkedRoot {
+			// Never delete the contents of a linked root. A restart from
+			// the physical path must still exclude users of both names.
+			require.ErrorContains(t, dropAllDBsIfInterrupted(alias), "linked chaindata")
+			require.DirExists(t, old)
+			require.True(t, isInterrupted(dir))
+			require.ErrorContains(t, CheckTransform(alias), "Another opera process")
+			require.ErrorContains(t, CheckTransform(dir), "Another opera process")
+			require.NoError(t, dropAllDBsIfInterrupted(dir))
+		} else {
+			require.NoError(t, dropAllDBsIfInterrupted(alias))
+		}
 		require.ErrorContains(t, CheckTransform(alias), "Another opera process")
 		require.ErrorContains(t, CheckTransform(dir), "Another opera process")
 		require.NoDirExists(t, old)

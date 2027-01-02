@@ -132,6 +132,13 @@ func isEmpty(dir string) bool {
 // Keep the root, its aliases and the held lock intact. Check the complete
 // directory before deleting any database, and remove the retry marker last.
 func dropAllDBs(chaindataDir string) error {
+	info, err := os.Lstat(chaindataDir)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("refusing to clean up linked chaindata %s. Check the target before retrying from its real directory", chaindataDir)
+	}
 	entries, err := os.ReadDir(chaindataDir)
 	if err != nil {
 		return err
