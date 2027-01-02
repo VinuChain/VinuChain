@@ -334,7 +334,7 @@ if MODE == 'disk':
     for free in (20, 80, 150):
         img, mnt = f'{WORK}/img', f'{WORK}/mnt'
         sh = lambda c: subprocess.run(c, shell=True, check=True)
-        sh(f'rm -f {img}; truncate -s {mib * 2 + 2000}M {img}; mkfs.ext4 -q -m 0 {img}; mkdir -p {mnt}; sudo mount -o loop {img} {mnt}; sudo chown $USER {mnt}')
+        sh(f'rm -f {img}; truncate -s {mib * 2 + 30000}M {img}; mkfs.ext4 -q -m 0 {img}; mkdir -p {mnt}; sudo mount -o loop {img} {mnt}; sudo chown $USER {mnt}')
         d = copy(live, f'{mnt}/d')
         s = os.statvfs(mnt)
         sh(f'fallocate -l {(s.f_bavail * s.f_frsize >> 20) - free}M {mnt}/filler')
