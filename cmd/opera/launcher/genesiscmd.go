@@ -231,11 +231,9 @@ func exportGenesis(ctx *cli.Context) error {
 
 	// The optional exclusion database can be inside the selected datadir.
 	cfg := makeAllConfigs(ctx)
-	state, err := integration.CheckChainData(path.Join(cfg.Node.DataDir, "chaindata"), cfg.DBs.Routing)
-	if err != nil {
+	if _, err := integration.CheckChainData(path.Join(cfg.Node.DataDir, "chaindata"), cfg.DBs.Routing); err != nil {
 		return err
 	}
-	state.WarnUnchecked()
 	var excludeEvmDB kvdb.Store
 	if excludeEvmDBPath := ctx.String(EvmExportExclude.Name); len(excludeEvmDBPath) > 0 {
 		db, err := pebble.New(excludeEvmDBPath, 1024*opt.MiB, utils.MakeDatabaseHandles()/2, nil, nil)

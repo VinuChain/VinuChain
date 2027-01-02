@@ -126,6 +126,7 @@ func compact(ctx *cli.Context) error {
 	cfg := makeAllConfigs(ctx)
 
 	producers := makeCheckedDBsProducers(cfg)
+	log.Info("Compacting the stores inside chaindata. Stores on a path or behind a symbolic link aren't compacted")
 	for typ, p := range producers {
 		for _, name := range p.Names() {
 			if err := compactDB(typ, name, p); err != nil {

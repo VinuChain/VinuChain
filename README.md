@@ -93,7 +93,8 @@ doesn't check or clear their dirty mark. Back them up first.
 A first start needs single directory names. `db transform` refuses a
 configuration with such a route, and a store that is a symbolic link, as it reads
 only the stores inside `chaindata`. For the same reason, don't use it to move
-data off a path: it doesn't see that store.
+data off a path: it doesn't see that store. `db compact` doesn't compact these
+stores either.
 
 `export genesis` and `snapshot prune-state` remove the data directory's `tmp`.
 They refuse to run while it holds databases that an interrupted `db transform`

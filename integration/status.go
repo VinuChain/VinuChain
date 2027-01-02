@@ -71,17 +71,26 @@ func (s ChainDataState) WarnUnchecked(also ...string) {
 // checkPathGossipStore refuses a start whose gossip store is on a path and
 // isn't there. Opening it would create an empty store and then fail.
 func checkPathGossipStore(dir string, routing RoutingConfig) error {
-	route, ok := routing.Table["gossip"]
-	if !ok || !isUnlistedDBName(route.Name) || strings.Contains(route.Name, "%") {
-		return nil
+	router, err := multidb.NewProducer(nil, routing.Table, TablesKey)
+	if err != nil {
+		return err
 	}
-	store := filepath.Join(dir, string(route.Type), route.Name)
-	entries, err := os.ReadDir(store)
-	if os.IsNotExist(err) || (err == nil && len(entries) == 0) {
-		return fmt.Errorf("genesis not applied: the gossip store at %s is missing or empty. If it is on another disk, "+
-			"make sure that it is mounted. Nothing was changed", store)
+	// The gossip store opens its tables by these names, and the genesis ID is
+	// in "gossip/g". Each can be routed on its own, or by the default route.
+	for _, req := range []string{"gossip/_", "gossip/g"} {
+		route := router.RouteOf(req)
+		if !isUnlistedDBName(route.Name) {
+			continue
+		}
+		store := filepath.Join(dir, string(route.Type), route.Name)
+		entries, err := os.ReadDir(store)
+		if os.IsNotExist(err) || (err == nil && len(entries) == 0) {
+			return fmt.Errorf("genesis not applied: the gossip store at %s is missing or empty. If it is on another disk, "+
+				"make sure that it is mounted. Nothing was changed", store)
+		}
+		// Opening the store reports any other error.
 	}
-	return nil // opening the store reports any other error
+	return nil
 }
 
 // CheckChainData checks the selected directory and routes before opening
@@ -110,7 +119,11 @@ func CheckChainData(dir string, routing RoutingConfig) (ChainDataState, error) {
 				"directory names, as %s holds no chain data. Nothing was changed. If this node already has data, "+
 				"check --datadir and that its disks are mounted", route.Name, req, dir)
 		}
-		state.PathRoutes = append(state.PathRoutes, fmt.Sprintf("%s (%s) -> %s", req, route.Type, filepath.Join(dir, string(route.Type), route.Name)))
+		shown := req
+		if shown == "" {
+			shown = "default"
+		}
+		state.PathRoutes = append(state.PathRoutes, fmt.Sprintf("%s (%s) -> %s", shown, route.Type, filepath.Join(dir, string(route.Type), route.Name)))
 	}
 	sort.Strings(state.PathRoutes)
 	// Compile the same routing templates used to open stores, without

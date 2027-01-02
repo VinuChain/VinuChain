@@ -813,6 +813,25 @@ func TestGenesisUnnamedStoreOnExistingData(t *testing.T) {
 	}
 }
 
+// The gossip store can be on a path through the default route, or through the
+// route of one of its tables.
+func TestGenesisMissingGossipByIndirectRoute(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "chaindata")
+	for _, req := range []string{"", "gossip", "gossip/g"} {
+		t.Run("route "+req, func(t *testing.T) {
+			routing := Ldb1RoutingConfig()
+			if req == "" {
+				delete(routing.Table, "gossip")
+				routing.Table[""] = multidb.Route{Type: "leveldb-fsh", Name: "../../outside/"}
+			} else {
+				routing.Table[req] = multidb.Route{Type: "leveldb-fsh", Name: "../../outside"}
+			}
+			require.ErrorContains(t, checkPathGossipStore(dir, routing), "make sure that it is mounted")
+		})
+	}
+	require.NoError(t, checkPathGossipStore(dir, Ldb1RoutingConfig()))
+}
+
 func TestGenesisPathRouteNeedsCoreStores(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "chaindata")
 	require.NoError(t, os.MkdirAll(filepath.Join(dir, "lost+found"), 0700))

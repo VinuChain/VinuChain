@@ -162,12 +162,21 @@ func migrate(dbs kvdb.FlushableDBProducer, cfg Configs) error {
 	return nil
 }
 
+// CheckStateInitialized is for commands: it also names the stores that the
+// checks don't cover.
 func CheckStateInitialized(chaindataDir string, cfg DBsConfig) error {
 	state, err := CheckChainData(chaindataDir, cfg.Routing)
 	if err != nil {
 		return err
 	}
 	state.WarnUnchecked()
+	return checkStateInitialized(chaindataDir, cfg)
+}
+
+func checkStateInitialized(chaindataDir string, cfg DBsConfig) error {
+	if _, err := CheckChainData(chaindataDir, cfg.Routing); err != nil {
+		return err
+	}
 	runtimeProducers, runtimeScopedProducers := SupportedDBs(chaindataDir, cfg.RuntimeCache)
 	dbs, err := MakeMultiProducer(runtimeProducers, runtimeScopedProducers, cfg.Routing)
 	if err != nil {
@@ -211,7 +220,7 @@ func makeEngine(chaindataDir string, g *genesis.Genesis, genesisProc bool, cfg C
 	}
 	// Check DBs are synced
 	{
-		err := CheckStateInitialized(chaindataDir, cfg.DBs)
+		err := checkStateInitialized(chaindataDir, cfg.DBs)
 		if err != nil {
 			return nil, nil, nil, nil, gossip.BlockProc{}, nil, err
 		}
