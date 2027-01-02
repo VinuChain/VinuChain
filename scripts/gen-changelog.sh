@@ -69,7 +69,7 @@ CHANGELOG="$CHANGELOG" BLOCK="$block" python3 - <<'PY'
 import os, re
 p = os.environ["CHANGELOG"]; block = os.environ["BLOCK"]
 s = open(p, encoding="utf-8").read()
-m = re.search(r'^### ', s, flags=re.M)
+m = re.search(r'^### (?!Unreleased)', s, flags=re.M)
 assert m, "no existing '### ' heading to anchor insertion"
 i = m.start()
 open(p, "w", encoding="utf-8").write(s[:i] + block + s[i:])

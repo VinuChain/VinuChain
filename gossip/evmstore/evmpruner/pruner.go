@@ -25,6 +25,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sync"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -59,9 +60,17 @@ const (
 )
 
 // ErrGenesisIncomplete is returned if the genesis state should be kept, but a
-// part of it is missing, for example after an interrupted prune.
-var ErrGenesisIncomplete = errors.New("can't keep the genesis state, because a part of it is missing. " +
-	"Nothing was deleted. Run prune-state again without --prune.genesis=false")
+// part of it can't be found.
+var ErrGenesisIncomplete = errors.New("can't keep the genesis state, because a part of it is missing or can't be read. " +
+	"Nothing was deleted. Running prune-state without --prune.genesis=false keeps only the head state and " +
+	"permanently deletes what is left of the genesis state. To keep it, restore a backup of the datadir")
+
+// ErrKeysNotRecorded is returned if a key of a state to keep couldn't be saved.
+var ErrKeysNotRecorded = errors.New("couldn't record every key of the state to keep, so nothing was deleted. " +
+	"Free disk space or fix the cause, then run prune-state again with the same options")
+
+// leveldbFile matches the files that LevelDB keeps in a database folder.
+var leveldbFile = regexp.MustCompile(`^(CURRENT(\.bak|\.[0-9]+)?|LOCK|LOG(\.old)?|MANIFEST-[0-9]+|[0-9]+\.(ldb|log|sst|tmp))$`)
 
 // oldBloomFile matches the files in which earlier releases saved the bloom filter.
 var oldBloomFile = regexp.MustCompile(`^statebloom\.(0x)?[0-9a-fA-F]{64}\.bf\.gz(\.tmp)?$`)
@@ -99,23 +108,79 @@ func NewProbabilisticSet(bloomSize uint64) (StateBloom, error) {
 	return newStateBloomWithSize(bloomSize)
 }
 
-// RemoveUnfinished removes what an interrupted prune left in the folder. The next
-// one starts from the beginning. That is safe, because a prune only deletes what
-// the head state doesn't need, so it can build its set of keys again.
+// RemoveUnfinished removes the files that prune-state made in the folder: the
+// keys of an exact set and the bloom filter files of earlier releases. Other
+// commands use the folder too, so everything else stays. After an interrupted
+// prune the next one builds its set of keys again, which is safe, because a
+// prune only deletes what the head state doesn't need.
 func RemoveUnfinished(dir string) error {
 	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
 	for _, entry := range entries {
-		if name := entry.Name(); name == ExactSetName || oldBloomFile.MatchString(name) {
-			log.Info("Removing the keys of an interrupted prune", "name", name)
-			if err := os.RemoveAll(filepath.Join(dir, name)); err != nil {
-				return err
-			}
+		name := entry.Name()
+		switch {
+		case name == ExactSetName && entry.IsDir():
+			err = removeExactSet(filepath.Join(dir, name))
+		case oldBloomFile.MatchString(name) && entry.Type().IsRegular():
+			log.Info("Removing the keys of a prune", "name", name)
+			err = os.Remove(filepath.Join(dir, name))
+		}
+		if err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// removeExactSet removes the folder of an exact set, unless it holds something
+// that LevelDB didn't make.
+func removeExactSet(dir string) error {
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, file := range files {
+		if !file.Type().IsRegular() || !leveldbFile.MatchString(file.Name()) {
+			return fmt.Errorf("%s holds %q, which prune-state didn't make. Move it away", dir, file.Name())
+		}
+	}
+	log.Info("Removing the keys of a prune", "name", filepath.Base(dir))
+	for _, file := range files {
+		if err := os.Remove(filepath.Join(dir, file.Name())); err != nil {
+			return err
+		}
+	}
+	return os.Remove(dir)
+}
+
+// keySet remembers the first key that couldn't be saved. The code that walks a
+// state ignores such errors.
+type keySet struct {
+	StateBloom
+	mu  sync.Mutex
+	err error
+}
+
+func (s *keySet) Put(key, value []byte) error {
+	if err := s.StateBloom.Put(key, value); err != nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.err == nil {
+			s.err = err
+		}
+	}
+	return nil
+}
+
+func (s *keySet) writeError() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.err
 }
 
 // NewPruner creates the pruner instance.
@@ -149,6 +214,7 @@ func prune(snaptree *snapshot.Tree, root common.Hash, maindb ethdb.Database, sta
 		batch  = maindb.NewBatch()
 		iter   = maindb.NewIterator(nil, nil)
 	)
+	defer func() { iter.Release() }()
 	for iter.Next() {
 		key := iter.Key()
 
@@ -173,7 +239,9 @@ func prune(snaptree *snapshot.Tree, root common.Hash, maindb ethdb.Database, sta
 			}
 			count += 1
 			size += common.StorageSize(len(key) + len(iter.Value()))
-			_ = batch.Delete(key)
+			if err := batch.Delete(key); err != nil {
+				return err
+			}
 
 			var eta time.Duration // Realistically will never remain uninited
 			if done := binary.BigEndian.Uint64(key[:8]); done > 0 {
@@ -201,13 +269,16 @@ func prune(snaptree *snapshot.Tree, root common.Hash, maindb ethdb.Database, sta
 			}
 		}
 	}
+	// An iterator that fails just ends, so the prune would look complete.
+	if err := iter.Error(); err != nil {
+		return fmt.Errorf("failed to read the database: %w", err)
+	}
 	if batch.ValueSize() > 0 {
 		if err := batch.Write(); err != nil {
 			return err
 		}
 		batch.Reset()
 	}
-	iter.Release()
 	log.Info("Pruned state data", "nodes", count, "size", size, "elapsed", common.PrettyDuration(time.Since(pstart)))
 
 	// Secondly, flushing the snapshot journal into the disk. All diff
@@ -244,17 +315,12 @@ func prune(snaptree *snapshot.Tree, root common.Hash, maindb ethdb.Database, sta
 
 // Prune deletes all historical state nodes except the nodes belong to the
 // specified state version. If user doesn't specify the state version, use
-// the bottom-most snapshot diff layer as the target.
+// the bottom-most snapshot diff layer as the target. This node keeps no diff
+// layers, so that is the head state.
 func (p *Pruner) Prune(root common.Hash) error {
-	// If the target state root is not specified, use the HEAD-127 as the
-	// target. The reason for picking it is:
-	// - in most of the normal cases, the related state is available
-	// - the probability of this layer being reorg is very low
+	// If the target state root is not specified, use the bottom-most layer.
 	var layers []snapshot.Snapshot
 	if root == (common.Hash{}) {
-		// Retrieve all snapshot layers from the current HEAD.
-		// In theory there are 128 difflayers + 1 disk layer present,
-		// so 128 diff layers are expected to be returned.
 		layers = p.snaptree.Snapshots(p.root, snapshotsCount, false)
 		if len(layers) <= 0 {
 			// Reject if the accumulated diff layers are less than 128. It
@@ -275,18 +341,30 @@ func (p *Pruner) Prune(root common.Hash) error {
 		}
 		middleRoots[layer.Root()] = struct{}{}
 	}
-	// Traverse the target state, re-construct the whole state trie and
-	// commit to the given bloom filter.
+	// Without the target state on disk, the older states must stay.
+	if root != types.EmptyRootHash {
+		if has, err := p.db.Has(root.Bytes()); err != nil {
+			return err
+		} else if !has {
+			return fmt.Errorf("state %x is not in the database, nothing was deleted", root)
+		}
+	}
 	start := time.Now()
-	if err := snapshot.GenerateTrie(p.snaptree, root, p.db, p.stateBloom); err != nil {
+	keys := &keySet{StateBloom: p.stateBloom}
+	// Traverse the genesis first, because it is quick to find that a part of it
+	// is missing, and put all genesis state entries into the set.
+	if err := extractGenesis(p.db, p.genesisRoot, keys); err != nil {
+		return fmt.Errorf("%w (%w)", ErrGenesisIncomplete, err)
+	}
+	// Traverse the target state, re-construct the whole state trie and
+	// commit to the set.
+	if err := snapshot.GenerateTrie(p.snaptree, root, p.db, keys); err != nil {
 		return err
 	}
-	// Traverse the genesis, put all genesis state entries into the
-	// bloom filter too.
-	if err := extractGenesis(p.db, p.genesisRoot, p.stateBloom); err != nil {
-		return fmt.Errorf("%w (%v)", ErrGenesisIncomplete, err)
+	if err := keys.writeError(); err != nil {
+		return fmt.Errorf("%w (%w)", ErrKeysNotRecorded, err)
 	}
-	return prune(p.snaptree, root, p.db, p.stateBloom, middleRoots, start)
+	return prune(p.snaptree, root, p.db, keys, middleRoots, start)
 }
 
 // extractGenesis loads the genesis state and commits all the state entries

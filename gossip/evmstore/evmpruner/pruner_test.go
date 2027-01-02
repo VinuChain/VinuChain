@@ -5,7 +5,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
-	"strings"
+	"sync"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -197,27 +197,164 @@ func stateKeys(t *testing.T, db ethdb.Database, root common.Hash) map[common.Has
 func TestRemoveUnfinished(t *testing.T) {
 	dir := t.TempDir()
 	hash := common.Hash{0xab}.Hex()
-	for name, removed := range map[string]bool{
-		"statebloom." + hash + ".bf.gz":                           true,
-		"statebloom." + hash + ".bf.gz.tmp":                       true,
-		"statebloom." + strings.TrimPrefix(hash, "0x") + ".bf.gz": true,
-		ExactSetName:                        true,
-		"statebloom.bf.gz":                  false,
-		"statebloom." + hash + "00.bf.gz":   false,
-		"statebloom." + hash + ".bf.gz.old": false,
-		"other":                             false,
-	} {
-		file := filepath.Join(dir, name, "file")
-		require.NoError(t, os.Mkdir(filepath.Dir(file), 0700))
+	write := func(name string) string {
+		file := filepath.Join(dir, name)
+		require.NoError(t, os.MkdirAll(filepath.Dir(file), 0700))
 		require.NoError(t, os.WriteFile(file, nil, 0600))
-		require.NoError(t, RemoveUnfinished(dir))
-		if removed {
-			require.NoDirExists(t, filepath.Dir(file))
-		} else {
-			require.FileExists(t, file)
-		}
+		return file
 	}
-	require.Error(t, RemoveUnfinished(filepath.Join(dir, "missing")))
+	removed := []string{
+		write("statebloom." + hash + ".bf.gz"),
+		write("statebloom." + hash + ".bf.gz.tmp"),
+	}
+	kept := []string{
+		write("statebloom.bf.gz"),
+		write("statebloom." + hash + "00.bf.gz"),
+		write("statebloom." + hash + ".bf.gz.old"),
+		write("leveldb-fsh/gossip/CURRENT"),
+		write("genesis-brs-tmp-0"),
+		write("statebloom." + common.Hash{0xcd}.Hex() + ".bf.gz/file"),
+	}
+	set, closer, err := NewLevelDBSet(filepath.Join(dir, ExactSetName))
+	require.NoError(t, err)
+	require.NoError(t, set.Put(common.Hash{1}.Bytes(), nil))
+	require.NoError(t, closer.Close())
+
+	require.NoError(t, RemoveUnfinished(dir))
+	require.NoDirExists(t, filepath.Join(dir, ExactSetName))
+	for _, file := range removed {
+		require.NoFileExists(t, file)
+	}
+	for _, file := range kept {
+		require.FileExists(t, file)
+	}
+
+	// A folder of that name with other files in it stays.
+	other := write(ExactSetName + "/notes")
+	require.Error(t, RemoveUnfinished(dir))
+	require.FileExists(t, other)
+
+	require.NoError(t, RemoveUnfinished(filepath.Join(dir, "missing")))
+}
+
+var errBroken = errors.New("broken")
+
+// brokenSet can't save keys after some, or can't be read.
+type brokenSet struct {
+	StateBloom
+	puts    int
+	noReads bool
+	mu      sync.Mutex
+}
+
+func (s *brokenSet) Put(key, value []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.puts == 0 {
+		return errBroken
+	}
+	s.puts--
+	return s.StateBloom.Put(key, value)
+}
+
+func (s *brokenSet) Contain(key []byte) (bool, error) {
+	if s.noReads {
+		return false, errBroken
+	}
+	return s.StateBloom.Contain(key)
+}
+
+// brokenIterDB ends an iteration early with an error.
+type brokenIterDB struct{ ethdb.Database }
+
+type brokenIterator struct {
+	ethdb.Iterator
+	left int
+}
+
+func (db brokenIterDB) NewIterator(prefix, start []byte) ethdb.Iterator {
+	return &brokenIterator{db.Database.NewIterator(prefix, start), 10}
+}
+
+func (it *brokenIterator) Next() bool {
+	it.left--
+	return it.left >= 0 && it.Iterator.Next()
+}
+
+func (it *brokenIterator) Error() error {
+	if it.left < 0 {
+		return errBroken
+	}
+	return it.Iterator.Error()
+}
+
+// A prune that can't record or look up the keys to keep, or can't read the
+// whole database, fails.
+func TestPruneFailures(t *testing.T) {
+	db := rawdb.NewMemoryDatabase()
+	sdb := state.NewDatabase(db)
+	commit := func(root common.Hash, value int64) common.Hash {
+		st, err := state.New(root, sdb, nil)
+		require.NoError(t, err)
+		for i := int64(1); i <= 100; i++ {
+			st.SetBalance(common.BigToAddress(big.NewInt(i)), big.NewInt(value))
+		}
+		st.SetCode(common.Address{1}, []byte{byte(value)})
+		root, err = st.Commit(false)
+		require.NoError(t, err)
+		require.NoError(t, sdb.TrieDB().Commit(root, false, nil))
+		return root
+	}
+	root := commit(commit(common.Hash{}, 1), 2)
+	keys := stateKeys(t, db, root)
+	snaps, err := snapshot.New(db, sdb.TrieDB(), 16, root, false, true, false)
+	require.NoError(t, err)
+	_, err = snaps.Journal(root)
+	require.NoError(t, err)
+	count := func() (n int) {
+		it := db.NewIterator(nil, nil)
+		defer it.Release()
+		for it.Next() {
+			n++
+		}
+		return n
+	}
+	before := count()
+	pruner := func(set func(StateBloom) StateBloom) *Pruner {
+		bloom, err := NewProbabilisticSet(256)
+		require.NoError(t, err)
+		p, err := NewPruner(db, common.Hash{}, root, set(bloom))
+		require.NoError(t, err)
+		return p
+	}
+	unchanged := func() {
+		require.Equal(t, before, count(), "nothing deleted")
+		require.Equal(t, keys, stateKeys(t, db, root), "the head state")
+	}
+
+	for _, puts := range []int{0, 1, len(keys) - 1} {
+		err := pruner(func(s StateBloom) StateBloom { return &brokenSet{StateBloom: s, puts: puts} }).Prune(common.Hash{})
+		require.ErrorIs(t, err, ErrKeysNotRecorded)
+		require.ErrorIs(t, err, errBroken)
+		unchanged()
+	}
+	err = pruner(func(s StateBloom) StateBloom { return &brokenSet{StateBloom: s, puts: -1, noReads: true} }).Prune(common.Hash{})
+	require.ErrorIs(t, err, errBroken)
+	unchanged()
+
+	p := pruner(func(s StateBloom) StateBloom { return s })
+	p.db = brokenIterDB{db}
+	require.ErrorIs(t, p.Prune(common.Hash{}), errBroken)
+	require.Equal(t, keys, stateKeys(t, db, root), "the head state")
+
+	// Without the head state on disk the older ones stay.
+	node, err := db.Get(root.Bytes())
+	require.NoError(t, err)
+	require.NoError(t, db.Delete(root.Bytes()))
+	left := count()
+	require.Error(t, pruner(func(s StateBloom) StateBloom { return s }).Prune(common.Hash{}))
+	require.Equal(t, left, count())
+	require.NoError(t, db.Put(root.Bytes(), node))
 }
 
 // TestPrunerSnapshotsCount verifies that snapshotsCount is 128, matching
