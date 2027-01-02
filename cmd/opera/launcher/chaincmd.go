@@ -74,7 +74,9 @@ The import command imports EVM storage (trie nodes, code, preimages) from files.
 				Description: `
     opera import txtraces
 
-Supply exactly one file. Imported traces replace those with matching transaction hashes.
+Supply exactly one nonempty filename. Keep the file unchanged during import.
+Imported traces replace entries with matching transaction hashes, including
+earlier entries in the file. Each encoded record may be at most 600 MiB.
 Read, decode and write errors stop the import. During record processing, the
 error includes the count already written. A plain file cut exactly between
 traces can look complete. Compare the import and export counts, or use .gz
@@ -153,9 +155,12 @@ Requires a first argument of the DB directory to write to.
     opera export txtraces traces.gz 100 200
 
 Choose a new regular file or an existing named pipe or device. A .gz suffix
-enables gzip compression. Without bounds, export all stored traces. Block
-bounds are inclusive. A missing or later end defaults to the latest block.
-Partial ranges skip missing blocks and report the number skipped.
+enables gzip compression. Without bounds, export all stored traces, including
+unrelated imports. With bounds, export only traces for transactions in the
+specified blocks. Block zero has no transactions. Bounds are inclusive.
+A missing or later end defaults to the latest block. Ranges skip missing
+blocks and report the number skipped. A trace record over the 600 MiB import
+limit stops the export.
 
 Do not write to the same destination concurrently. When the filesystem
 reports hard links as unsupported, another writer can create a file between

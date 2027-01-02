@@ -49,14 +49,23 @@ func TestBlockNumberOverflowIsDetected(t *testing.T) {
 	}
 }
 
-// tracesDB is the database of the saved traces. Its calls fail with err.
-// deletesLeft, when deleteErr is also set, lets that many Delete calls
-// succeed before deleteErr starts firing.
+// tracesDB injects failures after the specified number of successful writes
+// or deletes, or on the next read, presence check or iteration.
 type tracesDB struct {
 	kvdb.Store
-	getErr, hasErr, deleteErr, iterErr error
-	onGet                              func()
-	deletesLeft                        int
+	getErr, hasErr, putErr, deleteErr, iterErr error
+	onGet                                      func()
+	putsLeft, deletesLeft                      int
+}
+
+func (db *tracesDB) Put(key, value []byte) error {
+	if db.putErr != nil {
+		if db.putsLeft == 0 {
+			return db.putErr
+		}
+		db.putsLeft--
+	}
+	return db.Store.Put(key, value)
 }
 
 func (db *tracesDB) Get(key []byte) ([]byte, error) {
@@ -191,6 +200,131 @@ func newEmptyTracesStore() *gossip.Store {
 	return gossip.NewStore(producer, cfg)
 }
 
+func TestImportTraceWriteFailure(t *testing.T) {
+	store, db, _ := newTracesStore(t)
+	defer store.Close()
+	first, second := tracePayload(7, 1), tracePayload(8, 2)
+	fn := writeTraceFile(t, t.TempDir(), "traces.gz", true, first, second)
+	db.putErr, db.putsLeft = errors.New("trace write failed"), 1
+	err := importTraceFile(fn, store, maxImportStreamSize)
+	require.ErrorIs(t, err, db.putErr)
+	require.ErrorContains(t, err, "after importing 1 trace(s)")
+	require.ErrorContains(t, err, second.Key.Hex())
+	raw, ok, err := store.TxTraceStore().LookupTx(first.Key)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, first.Traces, raw)
+	_, ok, err = store.TxTraceStore().LookupTx(second.Key)
+	require.NoError(t, err)
+	require.False(t, ok)
+}
+
+func TestImportTraceInputs(t *testing.T) {
+	store := newEmptyTracesStore()
+	defer store.Close()
+	dir := t.TempDir()
+	require.ErrorIs(t, importTraceFile(filepath.Join(dir, "absent"), store, maxImportStreamSize), os.ErrNotExist)
+	require.Error(t, importTraceFile(dir, store, maxImportStreamSize))
+	for _, name := range []string{"empty", "empty.gz"} {
+		fn := writeTraceFile(t, dir, name, strings.HasSuffix(name, ".gz"))
+		require.NoError(t, importTraceFile(fn, store, maxImportStreamSize))
+		require.Equal(t, 0, savedTraces(t, store))
+		require.NoError(t, os.WriteFile(fn, []byte{0xff}, 0600))
+		require.Error(t, importTraceFile(fn, store, maxImportStreamSize))
+	}
+	first, last := tracePayload(1, 2), tracePayload(1, 4)
+	fn := writeTraceFile(t, dir, "duplicate", false, first, last)
+	require.NoError(t, importTraceFile(fn, store, maxImportStreamSize))
+	require.Equal(t, 1, savedTraces(t, store))
+	raw, err := store.TxTraceStore().GetTx(first.Key)
+	require.NoError(t, err)
+	require.Equal(t, last.Traces, raw)
+}
+
+type interruptAtEOF chan os.Signal
+
+func (interrupt interruptAtEOF) Read([]byte) (int, error) {
+	interrupt <- os.Interrupt
+	return 0, io.EOF
+}
+
+func TestTraceImportInterruption(t *testing.T) {
+	store := newEmptyTracesStore()
+	defer store.Close()
+	record := tracePayload(5, 2)
+	data, err := rlp.EncodeToBytes(record)
+	require.NoError(t, err)
+	stop := make(interruptAtEOF, 1)
+	stop <- os.Interrupt
+	err = importTraceRecords(bytes.NewReader(data), store, maxImportStreamSize, stop)
+	require.ErrorContains(t, err, "interrupted after importing 0 trace(s)")
+	require.Zero(t, savedTraces(t, store))
+	// A signal can arrive while the final read is waiting for EOF.
+	err = importTraceRecords(io.MultiReader(bytes.NewReader(data), stop), store, maxImportStreamSize, stop)
+	require.ErrorContains(t, err, "interrupted after importing 1 trace(s)")
+	raw, err := store.TxTraceStore().GetTx(record.Key)
+	require.NoError(t, err)
+	require.Equal(t, record.Traces, raw)
+}
+
+func TestTraceGzipIncompleteOnReadFailure(t *testing.T) {
+	var w bytes.Buffer
+	failure := errors.New("read failed after one trace")
+	err := exportTraceGz(&w, func(output io.Writer) error {
+		require.NoError(t, rlp.Encode(output, tracePayload(2, 3)))
+		return failure
+	})
+	require.ErrorIs(t, err, failure)
+	reader, err := gzip.NewReader(&w)
+	require.NoError(t, err)
+	defer func() { _ = reader.Close() }()
+	_, err = io.ReadAll(reader)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+}
+
+func TestTraceRecordLimit(t *testing.T) {
+	// Include both one-byte RLP forms, the list header transition, and the
+	// short/long string boundary. Compare with the real encoder.
+	for _, size := range []int{0, 1, 21, 22, 55, 56, 255, 256, 65536} {
+		for _, b := range []byte{1, 0x80} {
+			record := tracePayload(b, size)
+			want, err := rlp.EncodeToBytes(record)
+			require.NoError(t, err)
+			limit := uint64(len(want))
+			var w bytes.Buffer
+			require.ErrorContains(t, writeTraceRecord(&w, record, limit-1), "import limit")
+			require.Empty(t, w.Bytes())
+			require.NoError(t, writeTraceRecord(&w, record, limit))
+			require.Equal(t, want, w.Bytes())
+		}
+	}
+}
+
+func TestTraceCommandsRequireState(t *testing.T) {
+	store := newEmptyTracesStore()
+	defer store.Close()
+	dir := t.TempDir()
+	for _, bounds := range []*traceRange{nil, {0, 0}} {
+		err := exportTraceToFile(filepath.Join(dir, "output"), store, bounds)
+		require.ErrorContains(t, err, "latest block state is missing")
+	}
+	require.Empty(t, fileNames(t, dir))
+	require.ErrorContains(t, deleteTraces(store, 0, 0), "latest block state is missing")
+}
+
+func TestTraceImportRejectsMalformedKey(t *testing.T) {
+	store := newEmptyTracesStore()
+	defer store.Close()
+	for _, size := range []int{0, common.HashLength - 1, common.HashLength + 1} {
+		data, err := rlp.EncodeToBytes([][]byte{make([]byte, size), {7}})
+		require.NoError(t, err)
+		fn := filepath.Join(t.TempDir(), "traces")
+		require.NoError(t, os.WriteFile(fn, data, 0600))
+		require.ErrorContains(t, importTraceFile(fn, store, maxImportStreamSize), "after importing 0 trace(s)")
+		require.Zero(t, savedTraces(t, store))
+	}
+}
+
 // TestImportTraceFileRecordsTogetherExceedLimit proves the per-record limit
 // lets two records import successfully even though their combined size is
 // over the limit, as long as neither record alone is. The limit is
@@ -292,22 +426,24 @@ func TestDeleteTxTracesNeedsRange(t *testing.T) {
 
 func TestExportTxTracesArgs(t *testing.T) {
 	for _, args := range [][]string{{}, {""}, {"", "1"}, {"", "1", "2"}, {"file", "1", "2", "3"}, {"file", "x"}, {"file", "1", "x"}, {"file", "200", "100"}, {"file", "18446744073709551616"}} {
-		_, _, _, err := parseExportArgs(args)
+		_, _, err := parseExportArgs(args)
 		require.Error(t, err, args)
 	}
 	for _, c := range []struct {
-		args     []string
-		from, to idx.Block
+		args   []string
+		bounds *traceRange
 	}{
-		{[]string{"file"}, 0, math.MaxUint64},
-		{[]string{"file", "5"}, 5, math.MaxUint64},
-		{[]string{"file", "4294967296"}, 1 << 32, math.MaxUint64},
-		{[]string{"file", "5", "7"}, 5, 7},
+		{[]string{"file"}, nil},
+		{[]string{"file", "0"}, &traceRange{0, math.MaxUint64}},
+		{[]string{"file", "0", "0"}, &traceRange{0, 0}},
+		{[]string{"file", "5"}, &traceRange{5, math.MaxUint64}},
+		{[]string{"file", "4294967296"}, &traceRange{1 << 32, math.MaxUint64}},
+		{[]string{"file", "5", "7"}, &traceRange{5, 7}},
 	} {
-		fn, from, to, err := parseExportArgs(c.args)
+		fn, bounds, err := parseExportArgs(c.args)
 		require.NoError(t, err, c.args)
 		require.Equal(t, "file", fn)
-		require.Equal(t, []idx.Block{c.from, c.to}, []idx.Block{from, to}, c.args)
+		require.Equal(t, c.bounds, bounds, c.args)
 	}
 }
 
@@ -320,19 +456,75 @@ func TestTraceGenesisRange(t *testing.T) {
 	dir := t.TempDir()
 	// A trace store populated by import can contain traces even at height 0.
 	all := filepath.Join(dir, "all")
-	_, from, to, err := parseExportArgs([]string{all})
+	_, bounds, err := parseExportArgs([]string{all})
 	require.NoError(t, err)
-	require.NoError(t, exportTraceToFile(all, store, from, to))
+	require.NoError(t, exportTraceToFile(all, store, bounds))
 	require.ElementsMatch(t, hashes, exportedTraces(t, all))
+	genesis := filepath.Join(dir, "genesis")
+	require.NoError(t, exportTraceToFile(genesis, store, &traceRange{0, 0}))
+	require.Empty(t, exportedTraces(t, genesis))
+	require.NoError(t, deleteTraces(store, 0, 0))
 	for _, bounds := range [][]string{{"1"}, {"1", "1"}} {
 		fn := filepath.Join(dir, "past-tip")
-		_, from, to, err := parseExportArgs(append([]string{fn}, bounds...))
+		_, selected, err := parseExportArgs(append([]string{fn}, bounds...))
 		require.NoError(t, err)
-		require.ErrorContains(t, exportTraceToFile(fn, store, from, to), "after the latest block 0")
+		require.ErrorContains(t, exportTraceToFile(fn, store, selected), "after the latest block 0")
 		require.NoFileExists(t, fn)
 	}
 	require.ErrorContains(t, deleteTraces(store, 1, 1), "after the latest block 0")
 	require.Equal(t, 3, savedTraces(t, store))
+}
+
+func TestTraceRangeExcludesUnreferencedEntries(t *testing.T) {
+	store, _, hashes := newTracesStore(t)
+	defer store.Close()
+	require.NoError(t, store.TxTraceStore().RemoveTxTrace(hashes[1]))
+	unrelated := tracePayload(7, 3)
+	require.NoError(t, store.TxTraceStore().SetTxTrace(unrelated.Key, unrelated.Traces))
+	for _, bounds := range [][2]idx.Block{{1, 2}, {1, 3}, {0, math.MaxUint64}} {
+		fn := filepath.Join(t.TempDir(), "range.gz")
+		require.NoError(t, exportTraceToFile(fn, store, &traceRange{bounds[0], bounds[1]}))
+		want := []common.Hash{hashes[0]}
+		if bounds[1] >= 3 {
+			want = append(want, hashes[2])
+		}
+		require.Equal(t, want, exportedTraces(t, fn))
+	}
+	require.NoError(t, deleteTraces(store, 0, math.MaxUint64))
+	data, ok, err := store.TxTraceStore().LookupTx(unrelated.Key)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, unrelated.Traces, data)
+	require.Equal(t, 1, savedTraces(t, store))
+}
+
+func TestTraceTransactionKeyMismatch(t *testing.T) {
+	store, _, hashes := newTracesStore(t)
+	defer store.Close()
+	store.EvmStore().SetTx(hashes[1], store.EvmStore().GetTx(hashes[2]))
+	t.Run("export", func(t *testing.T) {
+		dir := t.TempDir()
+		err := exportTraceToFile(filepath.Join(dir, "range"), store, &traceRange{1, 2})
+		require.ErrorContains(t, err, "block 2")
+		require.ErrorContains(t, err, hashes[1].Hex())
+		require.ErrorContains(t, err, hashes[2].Hex())
+		require.Empty(t, fileNames(t, dir))
+	})
+	t.Run("delete", func(t *testing.T) {
+		err := deleteTraces(store, 1, 2)
+		require.ErrorContains(t, err, "stopped at block 2")
+		require.ErrorContains(t, err, "after 1 traces were deleted")
+		require.ErrorContains(t, err, hashes[1].Hex())
+		require.ErrorContains(t, err, hashes[2].Hex())
+		for i, id := range hashes {
+			raw, present, err := store.TxTraceStore().LookupTx(id)
+			require.NoError(t, err)
+			require.Equal(t, i != 0, present)
+			if present {
+				require.Equal(t, []byte{byte(i + 1)}, raw)
+			}
+		}
+	})
 }
 
 func TestTraceRangeAboveUint32(t *testing.T) {
@@ -344,25 +536,26 @@ func TestTraceRangeAboveUint32(t *testing.T) {
 	store.SetBlockEpochState(state, epoch)
 	// A missing final block must also stop the scan before the counter wraps.
 	missing := filepath.Join(t.TempDir(), "missing")
-	require.NoError(t, exportTraceToFile(missing, store, tip, tip))
+	require.NoError(t, exportTraceToFile(missing, store, &traceRange{tip, tip}))
 	require.Empty(t, exportedTraces(t, missing))
 	require.NoError(t, deleteTraces(store, tip, tip))
 	require.Equal(t, 3, savedTraces(t, store))
 	store.SetBlock(tip, &inter.Block{Txs: []common.Hash{hashes[1]}})
-	_, from, to, err := parseExportArgs([]string{"all"})
+	_, bounds, err := parseExportArgs([]string{"all"})
 	require.NoError(t, err)
-	last, err := limitRange(store, from, to)
+	require.Nil(t, bounds)
+	last, err := limitRange(store, 0, math.MaxUint64)
 	require.NoError(t, err)
 	require.Equal(t, tip, last)
 	dir := t.TempDir()
 	all := filepath.Join(dir, "all")
-	require.NoError(t, exportTraceToFile(all, store, from, to))
+	require.NoError(t, exportTraceToFile(all, store, bounds))
 	require.ElementsMatch(t, hashes, exportedTraces(t, all))
 
-	_, from, to, err = parseExportArgs([]string{"last", "18446744073709551615"})
+	_, bounds, err = parseExportArgs([]string{"last", "18446744073709551615"})
 	require.NoError(t, err)
 	file := filepath.Join(dir, "last")
-	require.NoError(t, exportTraceToFile(file, store, from, to))
+	require.NoError(t, exportTraceToFile(file, store, bounds))
 	require.Equal(t, []common.Hash{hashes[1]}, exportedTraces(t, file))
 	require.NoError(t, deleteTraces(store, tip, tip))
 	require.Equal(t, 2, savedTraces(t, store))
@@ -484,7 +677,7 @@ func TestExportTraceCountsMissingBlocks(t *testing.T) {
 	}))
 
 	fn := filepath.Join(t.TempDir(), "traces")
-	require.NoError(t, exportTraceToFile(fn, store, 1, 2))
+	require.NoError(t, exportTraceToFile(fn, store, &traceRange{1, 2}))
 	require.Equal(t, 1, missing)
 	require.Equal(t, want, exportedTraces(t, fn))
 }
@@ -503,7 +696,7 @@ func TestExportTraceToPipe(t *testing.T) {
 	mkfifoForTest(t, fn)
 
 	exportErr := make(chan error, 1)
-	go func() { exportErr <- exportTraceToFile(fn, store, 1, 3) }()
+	go func() { exportErr <- exportTraceToFile(fn, store, &traceRange{1, 3}) }()
 
 	type readResult struct {
 		data []byte
@@ -542,9 +735,7 @@ func TestExportTraceToPipe(t *testing.T) {
 		require.NotEmpty(t, trace.Traces)
 		got = append(got, trace.Key)
 	}
-	// from block 1 to the latest one takes the "export everything" path,
-	// which doesn't read in block order.
-	require.ElementsMatch(t, hashes, got)
+	require.Equal(t, hashes, got)
 }
 
 func TestTraceStreamRejectsRegularFile(t *testing.T) {
@@ -582,7 +773,7 @@ func TestTraceEmptyValueRoundTrip(t *testing.T) {
 	}
 	assertEmpty()
 	backup := filepath.Join(dir, "backup")
-	require.NoError(t, exportTraceToFile(backup, store, 2, 2))
+	require.NoError(t, exportTraceToFile(backup, store, &traceRange{2, 2}))
 	want, err := os.ReadFile(input)
 	require.NoError(t, err)
 	got, err := os.ReadFile(backup)
@@ -601,7 +792,7 @@ func TestTracePresenceCheckErrors(t *testing.T) {
 	require.NoError(t, store.TxTraceStore().RemoveTxTrace(hashes[1]))
 	db.hasErr = errors.New("presence check failed")
 	dir := t.TempDir()
-	err := exportTraceToFile(filepath.Join(dir, "output"), store, 1, 2)
+	err := exportTraceToFile(filepath.Join(dir, "output"), store, &traceRange{1, 2})
 	require.ErrorIs(t, err, db.hasErr)
 	require.ErrorContains(t, err, "block 2")
 	require.Empty(t, fileNames(t, dir))
@@ -625,7 +816,7 @@ func TestTraceEmptyValueOnDisk(t *testing.T) {
 	backup := filepath.Join(files, "backup")
 	restored := filepath.Join(files, "restored")
 	open(func(s *gossip.Store) error { return importTraceFile(input, s, maxImportStreamSize) })
-	open(func(s *gossip.Store) error { return exportTraceToFile(backup, s, 2, 2) })
+	open(func(s *gossip.Store) error { return exportTraceToFile(backup, s, &traceRange{2, 2}) })
 	want, err := os.ReadFile(input)
 	require.NoError(t, err)
 	got, err := os.ReadFile(backup)
@@ -638,7 +829,7 @@ func TestTraceEmptyValueOnDisk(t *testing.T) {
 		return importTraceFile(backup, s, maxImportStreamSize)
 	})
 	require.Equal(t, 2, remaining)
-	open(func(s *gossip.Store) error { return exportTraceToFile(restored, s, 2, 2) })
+	open(func(s *gossip.Store) error { return exportTraceToFile(restored, s, &traceRange{2, 2}) })
 	got, err = os.ReadFile(restored)
 	require.NoError(t, err)
 	require.Equal(t, want, got)
@@ -693,8 +884,8 @@ func TestExportTraces(t *testing.T) {
 	store, db, hashes := newTracesStore(t)
 	export := func(from, to idx.Block) []common.Hash {
 		fn := filepath.Join(t.TempDir(), "traces")
-		require.NoError(t, exportTraceToFile(fn, store, from, to))
-		require.NoError(t, exportTraceToFile(fn+".gz", store, from, to))
+		require.NoError(t, exportTraceToFile(fn, store, &traceRange{from, to}))
+		require.NoError(t, exportTraceToFile(fn+".gz", store, &traceRange{from, to}))
 		require.Len(t, fileNames(t, filepath.Dir(fn)), 2)
 		res := exportedTraces(t, fn)
 		require.Equal(t, res, exportedTraces(t, fn+".gz"))
@@ -707,23 +898,28 @@ func TestExportTraces(t *testing.T) {
 	require.Equal(t, hashes[:2], export(1, 2))
 
 	// gzip writes its header at once, and the rest when it is closed
-	require.ErrorIs(t, exportTraceGz(&fullWriter{0}, store, 1, 3), errFull)
-	require.ErrorIs(t, exportTraceGz(&fullWriter{1}, store, 1, 3), errFull)
+	writeAll := func(w io.Writer) error { return exportAllTraceTo(w, store) }
+	require.ErrorIs(t, exportTraceGz(&fullWriter{0}, writeAll), errFull)
+	require.ErrorIs(t, exportTraceGz(&fullWriter{1}, writeAll), errFull)
+	require.ErrorIs(t, writeAll(&fullWriter{0}), errFull)
 	require.ErrorIs(t, exportTraceTo(&fullWriter{0}, store, 1, 3), errFull)
 	require.ErrorIs(t, exportTraceTo(&fullWriter{0}, store, 2, 3), errFull)
 	dir := t.TempDir()
 	if _, err := os.Stat("/dev/full"); err == nil {
 		require.NoError(t, os.Symlink("/dev/full", filepath.Join(dir, "full.gz")))
-		require.ErrorContains(t, exportTraceToFile(filepath.Join(dir, "full.gz"), store, 1, 3), "no space left")
+		require.ErrorContains(t, exportTraceToFile(filepath.Join(dir, "full.gz"), store, &traceRange{1, 3}), "no space left")
 	}
 
 	// a failed export leaves no file
 	dir = t.TempDir()
 	db.getErr = errors.New("read failed")
-	db.iterErr = db.getErr
+	db.iterErr = errors.New("iterator failed")
 	for _, name := range []string{"traces", "traces.gz"} {
+		err := exportTraceToFile(filepath.Join(dir, name), store, nil)
+		require.ErrorIs(t, err, db.iterErr)
+		require.ErrorContains(t, err, "is not complete")
 		for from := idx.Block(1); from <= 2; from++ {
-			err := exportTraceToFile(filepath.Join(dir, name), store, from, 3)
+			err := exportTraceToFile(filepath.Join(dir, name), store, &traceRange{from, 3})
 			require.ErrorIs(t, err, db.getErr)
 			require.ErrorContains(t, err, "is not complete")
 		}
@@ -737,7 +933,7 @@ func TestExportTraces(t *testing.T) {
 func TestExportTraceToFileCreateTempFails(t *testing.T) {
 	store, _, _ := newTracesStore(t)
 	fn := filepath.Join(t.TempDir(), "missing-dir", "traces")
-	require.Error(t, exportTraceToFile(fn, store, 1, 3))
+	require.Error(t, exportTraceToFile(fn, store, &traceRange{1, 3}))
 }
 
 type failingTraceFile struct {
@@ -804,26 +1000,26 @@ func TestExportTracesKeepsFiles(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, old, data)
 	}
-	require.ErrorContains(t, exportTraceToFile(fn, store, 1, 3), "exists already")
+	require.ErrorContains(t, exportTraceToFile(fn, store, &traceRange{1, 3}), "exists already")
 	check()
-	require.ErrorContains(t, exportTraceToFile(fn, store, 4, 5), "after the latest block 3")
+	require.ErrorContains(t, exportTraceToFile(fn, store, &traceRange{4, 5}), "after the latest block 3")
 	check()
 	db.getErr, db.iterErr = errors.New("read failed"), errors.New("read failed")
-	require.Error(t, exportTraceToFile(fn, store, 1, 3))
-	require.Error(t, exportTraceToFile(fn, store, 2, 3))
+	require.Error(t, exportTraceToFile(fn, store, &traceRange{1, 3}))
+	require.Error(t, exportTraceToFile(fn, store, &traceRange{2, 3}))
 	check()
 	db.getErr, db.iterErr = nil, nil
 
-	require.ErrorContains(t, exportTraceToFile(dir, store, 1, 3), "exists already")
+	require.ErrorContains(t, exportTraceToFile(dir, store, &traceRange{1, 3}), "exists already")
 	if err := os.Symlink(filepath.Join(dir, "missing"), filepath.Join(dir, "link")); err == nil {
-		require.ErrorContains(t, exportTraceToFile(filepath.Join(dir, "link"), store, 1, 3), "exists already")
+		require.ErrorContains(t, exportTraceToFile(filepath.Join(dir, "link"), store, &traceRange{1, 3}), "exists already")
 		require.NoError(t, os.Remove(filepath.Join(dir, "link")))
 	}
 	require.Equal(t, []string{"traces"}, fileNames(t, dir))
 
 	// a file that appears during the export
 	db.onGet = func() { require.NoError(t, os.WriteFile(fn+"2", old, 0o600)) }
-	require.ErrorContains(t, exportTraceToFile(fn+"2", store, 2, 3), "exists already")
+	require.ErrorContains(t, exportTraceToFile(fn+"2", store, &traceRange{2, 3}), "exists already")
 	data, err := os.ReadFile(fn + "2")
 	require.NoError(t, err)
 	require.Equal(t, old, data)
@@ -867,7 +1063,7 @@ func TestExportTraceLinkFallback(t *testing.T) {
 			linkOrRenameForExport = func(tmp, fn string) (bool, error) {
 				return linkOrRenameWith(tmp, fn, link, rename)
 			}
-			err := exportTraceToFile(file, store, 1, 3)
+			err := exportTraceToFile(file, store, &traceRange{1, 3})
 			require.Equal(t, tc.wantRename, renamed)
 			require.NotEmpty(t, partial)
 			if tc.wantRename && tc.renameErr == nil {
@@ -952,12 +1148,26 @@ func withFailingRemoveAfterLink(t *testing.T, injected error, fn func()) {
 	fn()
 }
 
+func requireTraceHardLinks(t *testing.T, dir string) {
+	t.Helper()
+	src, dst := filepath.Join(dir, "probe"), filepath.Join(dir, "probe-link")
+	require.NoError(t, os.WriteFile(src, nil, 0600))
+	err := os.Link(src, dst)
+	if errors.Is(err, errors.ErrUnsupported) {
+		t.Skipf("hard links unavailable in test directory: %v", err)
+	}
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(dst))
+	require.NoError(t, os.Remove(src))
+}
+
 // TestLinkOrRenameIfAbsentReportsLinkedEvenIfRemoveFails proves that a
 // successful link already gives fn its complete, final content, so a
 // failure to remove the now-harmless tmp afterwards must still be reported
 // as linked, not as the export having failed.
 func TestLinkOrRenameIfAbsentReportsLinkedEvenIfRemoveFails(t *testing.T) {
 	dir := t.TempDir()
+	requireTraceHardLinks(t, dir)
 	fn := filepath.Join(dir, "traces")
 	tmp := filepath.Join(dir, "traces.1.partial")
 	require.NoError(t, os.WriteFile(tmp, []byte("the export"), 0o600))
@@ -986,7 +1196,9 @@ func TestLinkOrRenameIfAbsentReportsLinkedEvenIfRemoveFails(t *testing.T) {
 // stays on disk, and a warning is logged instead of the export failing.
 func TestExportTraceToFileSucceedsWhenRemovingPartialFails(t *testing.T) {
 	store, _, hashes := newTracesStore(t)
+	defer store.Close()
 	dir := t.TempDir()
+	requireTraceHardLinks(t, dir)
 	fn := filepath.Join(dir, "traces")
 
 	var warned bool
@@ -1000,7 +1212,7 @@ func TestExportTraceToFileSucceedsWhenRemovingPartialFails(t *testing.T) {
 	}))
 
 	withFailingRemoveAfterLink(t, errors.New("remove failed"), func() {
-		require.NoError(t, exportTraceToFile(fn, store, 1, 3))
+		require.NoError(t, exportTraceToFile(fn, store, &traceRange{1, 3}))
 	})
 	require.True(t, warned, "the leftover .partial should be logged as a warning, not fail the export")
 	require.ElementsMatch(t, hashes, exportedTraces(t, fn))
@@ -1021,7 +1233,7 @@ func TestExportTraceToFileAlwaysErrorsWhenNotLinked(t *testing.T) {
 	linkOrRenameForExport = func(string, string) (bool, error) { return false, nil }
 	defer func() { linkOrRenameForExport = prev }()
 
-	err := exportTraceToFile(fn, store, 1, 3)
+	err := exportTraceToFile(fn, store, &traceRange{1, 3})
 	require.Error(t, err)
 	require.NoFileExists(t, fn)
 }
@@ -1068,8 +1280,11 @@ func TestCheckThenRenameIfAbsentRenames(t *testing.T) {
 // same test must fail — that is the mutation proof that the race is real.
 func TestLinkOrRenameIfAbsentClosesTheRenameRace(t *testing.T) {
 	const rounds = 200
+	root := t.TempDir()
+	requireTraceHardLinks(t, root)
 	for round := 0; round < rounds; round++ {
-		dir := t.TempDir()
+		dir, err := os.MkdirTemp(root, "round-")
+		require.NoError(t, err)
 		fn := filepath.Join(dir, "traces")
 		tmpA := filepath.Join(dir, "a.partial")
 		tmpB := filepath.Join(dir, "b.partial")
@@ -1168,6 +1383,7 @@ func TestTracesCommands(t *testing.T) {
 	require.ElementsMatch(t, []common.Hash{hashes[0], hashes[2]}, exportedTraces(t, file("rest")))
 	require.ElementsMatch(t, []string{"two.gz", "all", "rest"}, fileNames(t, out))
 	fails("exactly one file", "import", "txtraces")
+	fails("exactly one file", "import", "txtraces", "")
 	fails("exactly one file", "import", "txtraces", file("all"), file("rest"))
 	ok("import", "txtraces", file("all"))
 	ok("export", "txtraces", file("restored"))
@@ -1176,6 +1392,16 @@ func TestTracesCommands(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(file("cut"), data[:len(data)-1], 0600))
 	fails("after importing 2 trace(s)", "import", "txtraces", file("cut"))
+	extra := tracePayload(7, 4)
+	writeTraceFile(t, out, "extra", false, extra)
+	ok("import", "txtraces", file("extra"))
+	ok("export", "txtraces", file("whole.gz"))
+	require.ElementsMatch(t, append(hashes, extra.Key), exportedTraces(t, file("whole.gz")))
+	for _, args := range [][]string{{"0"}, {"0", "3"}, {"1"}} {
+		fn := file("bounded-" + strings.Join(args, "-"))
+		ok(append([]string{"export", "txtraces", fn}, args...)...)
+		require.Equal(t, hashes, exportedTraces(t, fn))
+	}
 }
 
 func TestTraceCommandsReportMissingTransaction(t *testing.T) {

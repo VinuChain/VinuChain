@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"errors"
+	"flag"
 	"io"
 	"math/big"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/urfave/cli.v1"
 
 	"github.com/Fantom-foundation/go-opera/inter"
 )
@@ -172,6 +174,16 @@ func TestImportEventRecordBoundaries(t *testing.T) {
 		require.Equal(t, 1, count)
 		require.Equal(t, event.ID(), last)
 	})
+	t.Run("interrupt during the final read", func(t *testing.T) {
+		stop := make(interruptAtEOF, 1)
+		input := bufio.NewReader(io.MultiReader(bytes.NewReader(encoded), stop))
+		count, _, _, err := importEventRecords(input, limit, stop, 1, func(inter.EventPayloads) (hash.Event, error) {
+			t.Fatal("an interrupted read must not submit the pending batch")
+			return hash.Event{}, nil
+		})
+		require.ErrorContains(t, err, "interrupted after submitting 0 event(s)")
+		require.Zero(t, count)
+	})
 	t.Run("missing gzip trailer", func(t *testing.T) {
 		var compressed bytes.Buffer
 		w := gzip.NewWriter(&compressed)
@@ -242,4 +254,23 @@ func TestImportEventsHelp(t *testing.T) {
 		}
 	}
 	t.Fatal("missing import events")
+}
+
+func TestImportEventFileInputs(t *testing.T) {
+	for _, args := range [][]string{{}, {""}, {"events", ""}} {
+		flags := flag.NewFlagSet("test", flag.ContinueOnError)
+		require.NoError(t, flags.Parse(args))
+		require.ErrorContains(t, importEvents(cli.NewContext(app, flags, nil)), "filename")
+	}
+	header := bytes.Join([][]byte{eventsFileHeader, eventsFileVersion}, nil)
+	require.NoError(t, checkEventsFileHeader(bytes.NewReader(header)))
+	for n := 0; n < len(header); n++ {
+		require.Error(t, checkEventsFileHeader(bytes.NewReader(header[:n])))
+	}
+	wrong := bytes.Clone(header)
+	wrong[0] ^= 1
+	require.ErrorContains(t, checkEventsFileHeader(bytes.NewReader(wrong)), "mismatched file header")
+	wrong = bytes.Clone(header)
+	wrong[len(wrong)-1] ^= 1
+	require.ErrorContains(t, checkEventsFileHeader(bytes.NewReader(wrong)), "wrong version")
 }

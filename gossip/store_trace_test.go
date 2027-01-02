@@ -8,8 +8,11 @@ import (
 	"github.com/Fantom-foundation/lachesis-base/hash"
 	"github.com/Fantom-foundation/lachesis-base/inter/idx"
 	"github.com/Fantom-foundation/lachesis-base/kvdb"
+	"github.com/Fantom-foundation/lachesis-base/kvdb/flushable"
+	"github.com/Fantom-foundation/lachesis-base/kvdb/memorydb"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/stretchr/testify/require"
 
 	"github.com/Fantom-foundation/go-opera/inter"
@@ -20,7 +23,100 @@ type failingTraceTable struct {
 	err error
 }
 
-func (db failingTraceTable) Get([]byte) ([]byte, error) { return nil, db.err }
+func (db failingTraceTable) Get(key []byte) ([]byte, error) {
+	if db.err != nil {
+		return nil, db.err
+	}
+	return db.Store.Get(key)
+}
+
+type traceTxProducer struct {
+	kvdb.FlushableDBProducer
+	txs *failingTraceTable
+}
+
+func (p *traceTxProducer) OpenDB(name string) (kvdb.Store, error) {
+	db, err := p.FlushableDBProducer.OpenDB(name)
+	if err == nil && name == "evm/X" {
+		p.txs = &failingTraceTable{Store: db}
+		return p.txs, nil
+	}
+	return db, err
+}
+
+func TestTraceBlockTransactionReadErrors(t *testing.T) {
+	p := &traceTxProducer{FlushableDBProducer: flushable.NewSyncedPool(memorydb.NewProducer(""), []byte{0})}
+	s := NewStore(p, LiteStoreConfig())
+	defer s.Close()
+	require.NotNil(t, p.txs)
+	id := common.Hash{42}
+	s.SetBlock(1, &inter.Block{Txs: []common.Hash{id}})
+	require.NoError(t, p.txs.Put(id.Bytes(), []byte{0xff}))
+	txs, found, err := s.TraceBlockTransactions(1)
+	require.ErrorContains(t, err, "decode record")
+	require.ErrorContains(t, err, id.Hex())
+	require.True(t, found)
+	require.Empty(t, txs)
+	p.txs.err = errors.New("transaction read failed")
+	txs, found, err = s.TraceBlockTransactions(1)
+	require.ErrorIs(t, err, p.txs.err)
+	require.True(t, found)
+	require.Empty(t, txs)
+}
+
+func TestTraceBlockInconsistentRecords(t *testing.T) {
+	s := NewMemStore()
+	defer s.Close()
+	tx := types.NewTransaction(1, common.Address{}, new(big.Int), 0, new(big.Int), nil)
+	s.EvmStore().SetTx(tx.Hash(), tx)
+	wrong := common.Hash{9}
+	s.EvmStore().SetTx(wrong, tx)
+	check := func(t *testing.T, block *inter.Block, want string) {
+		t.Helper()
+		s.SetBlock(1, block)
+		txs, found, err := s.TraceBlockTransactions(1)
+		require.ErrorContains(t, err, want)
+		require.True(t, found)
+		require.Empty(t, txs)
+	}
+	t.Run("internal", func(t *testing.T) {
+		check(t, &inter.Block{InternalTxs: []common.Hash{wrong}}, "transaction hash")
+	})
+	t.Run("ordinary", func(t *testing.T) {
+		check(t, &inter.Block{Txs: []common.Hash{wrong}}, "transaction hash")
+	})
+	e := new(inter.MutableEventPayload)
+	e.SetVersion(1)
+	e.SetEpoch(1)
+	e.SetTxs(types.Transactions{tx})
+	e.SetPayloadHash(inter.CalcPayloadHash(e))
+	event := e.Build()
+	t.Run("event key", func(t *testing.T) {
+		id := hash.Event{9}
+		data, err := rlp.EncodeToBytes(event)
+		require.NoError(t, err)
+		require.NoError(t, s.table.Events.Put(id.Bytes(), data))
+		check(t, &inter.Block{Events: hash.Events{id}}, "event ID")
+	})
+	t.Run("event payload", func(t *testing.T) {
+		e.SetPayloadHash(hash.Hash{7})
+		bad := e.Build()
+		s.SetEvent(bad)
+		check(t, &inter.Block{Events: hash.Events{bad.ID()}}, "payload hash")
+	})
+	t.Run("corrupt event", func(t *testing.T) {
+		require.NoError(t, s.table.Events.Put(event.ID().Bytes(), []byte{0xff}))
+		check(t, &inter.Block{Events: hash.Events{event.ID()}}, "decode record")
+	})
+	s.SetEvent(event)
+	for name, skipped := range map[string][]uint32{
+		"past last": {2}, "duplicate": {0, 0}, "out of order": {1, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			check(t, &inter.Block{Txs: []common.Hash{tx.Hash()}, Events: hash.Events{event.ID()}, SkippedTxs: skipped}, "skipped transaction")
+		})
+	}
+}
 
 func TestTraceStoreLookupFailures(t *testing.T) {
 	s := NewMemStore()

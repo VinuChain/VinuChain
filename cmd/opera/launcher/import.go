@@ -93,8 +93,13 @@ func importEvmFile(fn string, gdb *gossip.Store) error {
 }
 
 func importEvents(ctx *cli.Context) error {
-	if len(ctx.Args()) < 1 {
-		utils.Fatalf("This command requires an argument.")
+	if len(ctx.Args()) == 0 {
+		return errors.New("import events requires at least one filename")
+	}
+	for _, fn := range ctx.Args() {
+		if fn == "" {
+			return errors.New("import events requires a nonempty filename for each input")
+		}
 	}
 
 	// avoid P2P interaction, API calls and events emitting
@@ -266,6 +271,9 @@ func importEventRecords(buffered *bufio.Reader, recordLimit uint64, interrupt <-
 		ok, decErr := nextRLPRecord(buffered, stream, recordLimit, e)
 		if decErr != nil {
 			return events, txs, last, fmt.Errorf("after submitting %d event(s): %w", events, decErr)
+		}
+		if err := eventImportInterrupt(interrupt, events); err != nil {
+			return events, txs, last, err
 		}
 		if !ok {
 			if ferr := flush(); ferr != nil {

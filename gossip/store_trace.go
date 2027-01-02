@@ -53,6 +53,9 @@ func (s *Store) TraceBlockTransactions(n idx.Block) (txs types.Transactions, fou
 			if tx == nil {
 				return nil, true, fmt.Errorf("transaction %s not found", id)
 			}
+			if actual := tx.Hash(); actual != id {
+				return nil, true, fmt.Errorf("transaction hash %s differs from key %s", actual, id)
+			}
 			txs = append(txs, tx)
 		}
 	}
@@ -64,8 +67,25 @@ func (s *Store) TraceBlockTransactions(n idx.Block) (txs types.Transactions, fou
 		if event == nil {
 			return nil, true, fmt.Errorf("event %s not found", id)
 		}
+		if event.ID() != id {
+			return nil, true, fmt.Errorf("event ID %s differs from key %s", event.ID(), id)
+		}
+		// The event ID commits to the declared payload hash. Check the
+		// decoded payload as well before selecting traces by transaction.
+		if event.PayloadHash() != inter.CalcPayloadHash(event) {
+			return nil, true, fmt.Errorf("event %s has an inconsistent payload hash", id)
+		}
+		if (id == fixTxEvent1 && len(event.Txs()) <= fixTxEventPos1) ||
+			(id == fixTxEvent2 && len(event.Txs()) <= fixTxEventPos2) {
+			return nil, true, fmt.Errorf("event %s lacks the transaction for its historical correction", id)
+		}
 		fixEventTxHashes(event)
 		txs = append(txs, event.Txs()...)
+	}
+	for i, index := range block.SkippedTxs {
+		if uint64(index) >= uint64(len(txs)) || (i > 0 && index <= block.SkippedTxs[i-1]) {
+			return nil, true, fmt.Errorf("invalid skipped transaction index %d at position %d", index, i)
+		}
 	}
 	return inter.FilterSkippedTxs(txs, block.SkippedTxs), true, nil
 }

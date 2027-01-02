@@ -1,6 +1,8 @@
 package txtrace
 
 import (
+	"fmt"
+
 	"github.com/Fantom-foundation/lachesis-base/kvdb"
 	"github.com/ethereum/go-ethereum/common"
 
@@ -68,7 +70,11 @@ func (s *Store) ForEachTxtrace(onEvent func(key common.Hash, traces []byte) bool
 	it := s.mainDB.NewIterator(nil, nil)
 	defer it.Release()
 	for it.Next() {
-		if !onEvent(common.BytesToHash(it.Key()), it.Value()) {
+		key := it.Key()
+		if len(key) != common.HashLength {
+			return fmt.Errorf("invalid trace key length %d, want %d", len(key), common.HashLength)
+		}
+		if !onEvent(common.BytesToHash(key), it.Value()) {
 			return nil
 		}
 	}

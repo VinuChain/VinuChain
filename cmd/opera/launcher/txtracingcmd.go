@@ -40,9 +40,24 @@ type TracePayload struct {
 	Traces []byte
 }
 
+// writeTraceRecord refuses a backup record too large to restore. RLP byte
+// strings and lists have equal header lengths, except that a single byte
+// below 0x80 encodes itself. Check the size before allocating an encoding.
+func writeTraceRecord(w io.Writer, p TracePayload, limit uint64) error {
+	dataSize := rlp.ListSize(uint64(len(p.Traces)))
+	if len(p.Traces) == 1 && p.Traces[0] < 0x80 {
+		dataSize = 1
+	}
+	size := rlp.ListSize(rlp.ListSize(common.HashLength) + dataSize)
+	if size > limit {
+		return fmt.Errorf("trace for tx %s needs %d bytes, exceeding the %d-byte import limit", p.Key, size, limit)
+	}
+	return rlp.Encode(w, p)
+}
+
 // importTxTraces imports transaction traces from a file into the trace store.
 func importTxTraces(ctx *cli.Context) error {
-	if len(ctx.Args()) != 1 {
+	if len(ctx.Args()) != 1 || ctx.Args().First() == "" {
 		return errors.New("import txtraces requires exactly one file")
 	}
 	fn := ctx.Args().First()
@@ -71,21 +86,36 @@ func importTraceFile(fn string, gdb *gossip.Store, recordLimit uint64) error {
 	}
 
 	log.Info("Importing transaction traces from file", "file", fn)
+	return importTraceRecords(reader, gdb, recordLimit, interrupt)
+}
+
+func importTraceRecords(reader io.Reader, gdb *gossip.Store, recordLimit uint64, interrupt <-chan os.Signal) error {
 	start, reported := time.Now(), time.Now()
 
 	counter := 0
-	buffered := bufio.NewReader(reader)
-	stream := rlp.NewStream(nil, 0)
-	for {
+	checkInterrupt := func() error {
 		select {
 		case <-interrupt:
 			return fmt.Errorf("interrupted after importing %d trace(s)", counter)
 		default:
+			return nil
+		}
+	}
+	buffered := bufio.NewReader(reader)
+	stream := rlp.NewStream(nil, 0)
+	for {
+		if err := checkInterrupt(); err != nil {
+			return err
 		}
 		e := new(TracePayload)
 		ok, err := nextRLPRecord(buffered, stream, recordLimit, e)
 		if err != nil {
 			return fmt.Errorf("after importing %d trace(s): %w", counter, err)
+		}
+		// A signal during a blocking read must also stop the last record or
+		// the final EOF from being reported as successful completion.
+		if err := checkInterrupt(); err != nil {
+			return err
 		}
 		if !ok {
 			break
@@ -132,39 +162,41 @@ func deleteTxTraces(ctx *cli.Context) error {
 	return withTraces(ctx, func(gdb *gossip.Store) error { return deleteTraces(gdb, from, to) })
 }
 
-// An unbounded export includes genesis even on a height-zero store. An
-// omitted end imposes no upper bound. limitRange resolves it to the tip.
-func parseExportArgs(args []string) (fn string, from, to idx.Block, err error) {
+type traceRange struct{ from, to idx.Block }
+
+// Only omitted bounds select the entire trace store. Even a range covering
+// every block must exclude imported traces that no block references.
+func parseExportArgs(args []string) (string, *traceRange, error) {
 	if len(args) == 0 || args[0] == "" {
-		return "", 0, 0, errors.New("a destination filename is required")
+		return "", nil, errors.New("a destination filename is required")
 	}
 	switch len(args) {
 	case 1:
-		return args[0], 0, math.MaxUint64, nil
+		return args[0], nil, nil
 	case 2:
-		from, err = parseBlockNumber(args[1])
+		from, err := parseBlockNumber(args[1])
 		if err != nil {
-			return "", 0, 0, fmt.Errorf("invalid from block: %w", err)
+			return "", nil, fmt.Errorf("invalid from block: %w", err)
 		}
-		return args[0], from, math.MaxUint64, nil
+		return args[0], &traceRange{from, math.MaxUint64}, nil
 	case 3:
-		from, to, err = parseBlockRange(args[1:])
+		from, to, err := parseBlockRange(args[1:])
+		if err != nil {
+			return "", nil, err
+		}
+		return args[0], &traceRange{from, to}, nil
 	default:
-		err = errors.New("the arguments must be a file, and optionally the first and the last block")
+		return "", nil, errors.New("the arguments must be a file, and optionally the first and the last block")
 	}
-	if err != nil {
-		return "", 0, 0, err
-	}
-	return args[0], from, to, nil
 }
 
 // exportTxTraces exports transaction traces for the specified block range to a file.
 func exportTxTraces(ctx *cli.Context) error {
-	fn, from, to, err := parseExportArgs(ctx.Args())
+	fn, bounds, err := parseExportArgs(ctx.Args())
 	if err != nil {
 		return err
 	}
-	return withTraces(ctx, func(gdb *gossip.Store) error { return exportTraceToFile(fn, gdb, from, to) })
+	return withTraces(ctx, func(gdb *gossip.Store) error { return exportTraceToFile(fn, gdb, bounds) })
 }
 
 // limitRange returns the last block of the range that exists.
@@ -181,14 +213,21 @@ func limitRange(gdb *gossip.Store, from, to idx.Block) (idx.Block, error) {
 
 // exportTraceToFile publishes regular files only after the export is complete.
 // Existing pipes and devices receive the output directly.
-func exportTraceToFile(fn string, gdb *gossip.Store, from, to idx.Block) (err error) {
-	to, err = limitRange(gdb, from, to)
-	if err != nil {
+func exportTraceToFile(fn string, gdb *gossip.Store, bounds *traceRange) error {
+	write := func(w io.Writer) error { return exportAllTraceTo(w, gdb) }
+	if bounds != nil {
+		to, err := limitRange(gdb, bounds.from, bounds.to)
+		if err != nil {
+			return err
+		}
+		write = func(w io.Writer) error { return exportTraceTo(w, gdb, bounds.from, to) }
+	} else if _, err := gdb.TraceBlockHeight(); err != nil {
+		// An uninitialized data directory must not look like an empty backup.
 		return err
 	}
-	write := func(w io.Writer) error { return exportTraceTo(w, gdb, from, to) }
 	if strings.HasSuffix(fn, ".gz") {
-		write = func(w io.Writer) error { return exportTraceGz(w, gdb, from, to) }
+		encode := write
+		write = func(w io.Writer) error { return exportTraceGz(w, encode) }
 	}
 	log.Info("Exporting transaction traces to file", "file", fn)
 
@@ -314,9 +353,11 @@ var removeAfterLink = os.Remove
 // TestExportTraceToFileAlwaysErrorsWhenNotLinked in txtracingcmd_test.go.
 var linkOrRenameForExport = linkOrRenameIfAbsent
 
-func exportTraceGz(w io.Writer, gdb *gossip.Store, from, to idx.Block) error {
+func exportTraceGz(w io.Writer, encode func(io.Writer) error) error {
 	writer := gzip.NewWriter(w)
-	if err := exportTraceTo(writer, gdb, from, to); err != nil {
+	if err := encode(writer); err != nil {
+		// A pipe can already contain bytes. Do not give partial output a
+		// valid gzip trailer after a read or write failed.
 		return err
 	}
 	return writer.Close()
@@ -411,13 +452,6 @@ func makeGossipStoreTrace(producer kvdb.FlushableDBProducer, cfg *config) (*goss
 }
 
 func exportTraceTo(w io.Writer, gdb *gossip.Store, from, to idx.Block) error {
-	latest, err := gdb.TraceBlockHeight()
-	if err != nil {
-		return err
-	}
-	if from <= 1 && to >= latest {
-		return exportAllTraceTo(w, gdb)
-	}
 	start, reported := time.Now(), time.Now()
 	var counter, missing int
 	for i := from; i <= to; i++ {
@@ -435,7 +469,7 @@ func exportTraceTo(w io.Writer, gdb *gossip.Store, from, to idx.Block) error {
 			}
 			if present {
 				counter++
-				if err := rlp.Encode(w, TracePayload{tx.Hash(), traces}); err != nil {
+				if err := writeTraceRecord(w, TracePayload{tx.Hash(), traces}, maxImportStreamSize); err != nil {
 					return fmt.Errorf("block %d: failed to write trace for tx %s: %w", i, tx.Hash(), err)
 				}
 			}
@@ -459,7 +493,7 @@ func exportAllTraceTo(w io.Writer, gdb *gossip.Store) error {
 
 	readErr := gdb.TxTraceStore().ForEachTxtrace(func(key common.Hash, traces []byte) bool {
 		counter++
-		exportErr = rlp.Encode(w, TracePayload{key, traces})
+		exportErr = writeTraceRecord(w, TracePayload{key, traces}, maxImportStreamSize)
 		if exportErr != nil {
 			return false
 		}
