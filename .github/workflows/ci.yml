@@ -3,42 +3,6 @@ on: push
 permissions:
   contents: read
 jobs:
-  interrupt:
-    name: interrupted prune-state, ${{ matrix.label }} ${{ matrix.preset }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        label: [v2.0.51, fix]
-        preset: [ldb-1, pbl-1]
-        include:
-          - { label: v2.0.51, ref: 3c2a530057298a43b17d473fe438b138ee52e50d }
-          - { label: fix, ref: c727b48 }
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          path: probe
-          fetch-depth: 0
-      - run: git -C probe worktree add --detach "$GITHUB_WORKSPACE/src" "$(git -C probe rev-parse ${{ matrix.ref }})"
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: src/go.mod
-          cache: false
-      - name: Build with the pause after each delete batch
-        working-directory: src
-        run: |
-          cp ../probe/probe174/probe.go.txt gossip/evmstore/evmpruner/zz_probe.go
-          f=gossip/evmstore/evmpruner/pruner.go
-          sed -i 's/batch.ValueSize() >= ethdb.IdealBatchSize {/batch.ValueSize() >= probeBatch() {/' $f
-          sed -i '/batch.Reset()/{n;/^$/{n;s/^\(\t*\)iter.Release()/\1probePause()\n\1iter.Release()/}}' $f
-          grep -c 'probeBatch()\|probePause()' $f | grep -x 2
-          go build -o "$RUNNER_TEMP/opera" ./cmd/opera
-          cp ../probe/probe174/key_test.go.txt integration/makefakegenesis/zz_key_test.go
-          echo "FAKE_KEY=$(go test -count=1 -v -run '^TestProbeKey$' ./integration/makefakegenesis | sed -n 's/^KEY //p')" >> "$GITHUB_ENV"
-      - name: Kill prune-state while it deletes
-        run: bash probe/probe174/interrupt.sh "$RUNNER_TEMP/opera" ${{ matrix.preset }} "$RUNNER_TEMP/work" "$FAKE_KEY"
-
   stuck:
     name: folder stuck on v2.0.51 (attempt ${{ matrix.attempt }})
     runs-on: ubuntu-latest
@@ -50,6 +14,7 @@ jobs:
     env:
       LDB1_STORE: large
       LDB1_BASE_KEYS: "1200000"
+      LDB1_STUCK_AFTER: "3"
     steps:
       - uses: actions/checkout@v6
         with:
