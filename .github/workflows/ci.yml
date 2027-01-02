@@ -79,3 +79,34 @@ jobs:
           cp -a "$RUNNER_TEMP/keep" "$RUNNER_TEMP/for-old"
           (cd fix && LDB1_STUCK="$RUNNER_TEMP/keep" go test -count=1 -v -timeout 20m -run '^TestLDB1Stuck$' ./integration | grep -E '^(PROBE|--- |FAIL|ok|PASS)|rror' | cut -c1-400)
           (cd old && LDB1_STUCK="$RUNNER_TEMP/for-old" LDB1_EXPECT=report go test -count=1 -v -timeout 20m -run '^TestLDB1Stuck$' ./integration | grep -E '^(PROBE|--- |FAIL|ok|PASS)' | cut -c1-400)
+
+  names:
+    name: names made by v2.0.51, started by the candidate
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: probe
+          fetch-depth: 0
+      - run: |
+          git -C probe worktree add --detach "$GITHUB_WORKSPACE/old" 3c2a530057298a43b17d473fe438b138ee52e50d
+          git -C probe fetch origin scratch/node174-r5-checks-20270103
+          git -C probe worktree add --detach "$GITHUB_WORKSPACE/new" FETCH_HEAD
+          git -C new log -1 --format='PROBE candidate %H'
+          for t in old new; do cp probe/probe174/names_probe_test.go.txt $t/integration/zz_names_probe_test.go; done
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: new/go.mod
+          cache: false
+      - name: Create on v2.0.51, restart on the candidate, lose lachesis on both
+        run: |
+          export NAMES_ROOT="$RUNNER_TEMP/names"
+          run() { (cd $1 && NAMES_LABEL=$1 NAMES_DO=$2 go test -count=1 -v -timeout 15m -run '^TestNames$' ./integration | grep -E '^(PROBE|--- |FAIL|ok|PASS)' | cut -c1-400); }
+          run old create
+          cp -a "$NAMES_ROOT" "$RUNNER_TEMP/created"
+          run new restart
+          run new missing-lachesis
+          rm -rf "$NAMES_ROOT"; cp -a "$RUNNER_TEMP/created" "$NAMES_ROOT"
+          run old restart
+          run old missing-lachesis

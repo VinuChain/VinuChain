@@ -1,0 +1,122 @@
+package integration
+
+// Scratch probe: data made by v2.0.51 with database names that aren't a single
+// directory name, then started by the candidate.
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/Fantom-foundation/lachesis-base/abft"
+	"github.com/Fantom-foundation/lachesis-base/kvdb/multidb"
+	"github.com/Fantom-foundation/lachesis-base/utils/cachescale"
+	"github.com/stretchr/testify/require"
+
+	"github.com/Fantom-foundation/go-opera/gossip"
+	"github.com/Fantom-foundation/go-opera/integration/makefakegenesis"
+	"github.com/Fantom-foundation/go-opera/utils"
+	"github.com/Fantom-foundation/go-opera/vecmt"
+)
+
+func namesConfig(backend, c string) Configs {
+	preset := Ldb1DBsConfig
+	if backend == "pebble" {
+		preset = Pbl1DBsConfig
+	}
+	dbs := preset(func(n uint64) uint64 { return min(n, 8<<20) }, 256)
+	dbs.MigrationMode = ""
+	drc := multidb.TypeName(backend + "-drc")
+	switch c {
+	case "gossip-empty":
+		dbs.Routing.Table["gossip"] = multidb.Route{Type: drc, Name: ""}
+	case "gossip-dot":
+		dbs.Routing.Table["gossip"] = multidb.Route{Type: drc, Name: "."}
+	case "gossip-dotdot":
+		dbs.Routing.Table["gossip"] = multidb.Route{Type: drc, Name: ".."}
+	case "evmlogs-empty":
+		dbs.Routing.Table["evm-logs"] = multidb.Route{Type: drc, Name: ""}
+	case "lachesis-path":
+		dbs.Routing.Table["lachesis"] = multidb.Route{Type: multidb.TypeName(backend + "-fsh"), Name: "../../../outside", Table: "C"}
+	}
+	return Configs{
+		Opera:         gossip.DefaultConfig(cachescale.Identity),
+		OperaStore:    gossip.DefaultStoreConfig(cachescale.Identity),
+		Lachesis:      abft.DefaultConfig(),
+		LachesisStore: abft.DefaultStoreConfig(cachescale.Identity),
+		VectorClock:   vecmt.DefaultConfig(cachescale.Identity),
+		DBs:           dbs,
+	}
+}
+
+func TestNamesChild(t *testing.T) {
+	step := os.Getenv("NAMES_STEP")
+	if step == "" {
+		t.Skip("child only")
+	}
+	dir := os.Getenv("NAMES_DIR")
+	cfg := namesConfig(os.Getenv("NAMES_BACKEND"), os.Getenv("NAMES_CASE"))
+	store := makefakegenesis.FakeGenesisStore(1, utils.ToVC(1), utils.ToVC(1))
+	defer func() { _ = store.Close() }()
+	g := store.Genesis()
+	input := &g
+	if step == "restart" {
+		input = nil
+	}
+	_, _, gdb, cdb, _, closeDBs := MakeEngine(dir, input, cfg)
+	require.NotNil(t, gdb.GetGenesisID())
+	require.Equal(t, g.GenesisID, *gdb.GetGenesisID())
+	gdb.Close()
+	require.NoError(t, cdb.Close())
+	require.NoError(t, closeDBs())
+}
+
+func TestNames(t *testing.T) {
+	root, step := os.Getenv("NAMES_ROOT"), os.Getenv("NAMES_DO")
+	if root == "" {
+		t.Skip("set NAMES_ROOT")
+	}
+	for _, backend := range []string{"leveldb", "pebble"} {
+		for _, c := range []string{"gossip-empty", "gossip-dot", "gossip-dotdot", "evmlogs-empty", "lachesis-path"} {
+			dir := filepath.Join(root, backend, c, "dd", "chaindata")
+			run := func(s string) (bool, string) {
+				cmd := exec.Command(os.Args[0], "-test.run=^TestNamesChild$", "-test.v")
+				cmd.Env = append(os.Environ(), "NAMES_STEP="+s, "NAMES_DIR="+dir, "NAMES_BACKEND="+backend, "NAMES_CASE="+c)
+				out, err := cmd.CombinedOutput()
+				reason := ""
+				for _, line := range strings.Split(string(out), "\n") {
+					if strings.Contains(line, "Fatal:") || strings.Contains(line, "Error:") {
+						reason = line
+						break
+					}
+				}
+				return err == nil, reason
+			}
+			say := func(what string, ok bool, reason string) {
+				fmt.Printf("PROBE %s %s %s: %s ok=%t %s\n", os.Getenv("NAMES_LABEL"), backend, c, what, ok, reason)
+			}
+			switch step {
+			case "create":
+				ok, reason := run("create")
+				say("first start", ok, reason)
+			case "restart":
+				for i := 1; i <= 2; i++ {
+					ok, reason := run("restart")
+					say(fmt.Sprintf("restart %d", i), ok, reason)
+				}
+			case "missing-lachesis":
+				if c != "lachesis-path" {
+					continue
+				}
+				outside := filepath.Join(filepath.Dir(filepath.Dir(dir)), "outside")
+				require.NoError(t, os.RemoveAll(outside))
+				ok, reason := run("restart")
+				_, err := os.Stat(outside)
+				say(fmt.Sprintf("start with lachesis missing (store created=%t)", err == nil), ok, reason)
+			}
+		}
+	}
+}
