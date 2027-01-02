@@ -4,7 +4,7 @@ set -uo pipefail
 bin=$1 preset=$2 work=$3 key=$4
 d=$work/data
 mkdir -p "$d"
-flags=(--fakenet 1/1 --datadir "$d" --db.preset "$preset" --nodiscover --maxpeers 0 --port 0 --nat none --http --http.port 18545 --http.api eth,personal --allow-insecure-unlock)
+flags=(--fakenet 1/1 --datadir "$d" --db.preset "$preset" --nodiscover --maxpeers 0 --port 0 --nat none)
 node=
 fail() { echo "PROBE FAIL: $*"; tail -40 "$work"/*.log; [[ -n $node ]] && kill -9 "$node"; exit 1; }
 start() {
@@ -18,7 +18,7 @@ start() {
   return 1
 }
 stop() { kill -INT "$node"; wait "$node"; local s=$?; node=; return $s; }
-rpc() { python3 "$(dirname "$0")/rpc.py" "$@"; }
+rpc() { IPC="$d/opera.ipc" python3 "$(dirname "$0")/rpc.py" "$@"; }
 state() { rpc state; }
 traverse() { "$bin" --datadir "$d" --db.preset "$preset" snapshot traverse-state >"$work/$1.log" 2>&1; local s=$?; echo "PROBE $preset $1: traverse-state exit $s: $(grep -E 'State is complete|Fatal|ERROR|rror' "$work/$1.log" | head -3 | cut -c1-200 | tr '\n' ' ')"; return $s; }
 prune() { "$bin" --datadir "$d" --db.preset "$preset" snapshot prune-state --bloomfilter.size 256; }

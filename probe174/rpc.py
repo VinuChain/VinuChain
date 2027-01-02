@@ -1,9 +1,22 @@
-import json, sys, time, urllib.request
+import json, os, socket, sys, time
 
 def rpc(method, *params):
-    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": list(params)}).encode()
-    req = urllib.request.Request("http://127.0.0.1:18545", body, {"Content-Type": "application/json"})
-    out = json.load(urllib.request.urlopen(req, timeout=60))
+    sock = socket.socket(socket.AF_UNIX)
+    sock.settimeout(60)
+    sock.connect(os.environ["IPC"])
+    sock.sendall(json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": list(params)}).encode())
+    buf = b""
+    while True:
+        part = sock.recv(65536)
+        if not part:
+            sys.exit("rpc %s: closed" % method)
+        buf += part
+        try:
+            out = json.loads(buf)
+            break
+        except ValueError:
+            pass
+    sock.close()
     if "error" in out:
         sys.exit("rpc %s: %s" % (method, out["error"]))
     return out["result"]
