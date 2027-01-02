@@ -1,12 +1,12 @@
-name: scratch search removal probes
+name: scratch full disk probe
 on: push
 permissions:
   contents: read
 jobs:
-  interrupt:
-    name: interrupted prune-state, ${{ matrix.label }} ${{ matrix.preset }}
+  diskfull:
+    name: full disk, ${{ matrix.label }} ${{ matrix.preset }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -14,79 +14,21 @@ jobs:
         preset: [ldb-1, pbl-1]
         include:
           - { label: v2.0.51, ref: 3c2a530057298a43b17d473fe438b138ee52e50d }
-          - { label: fix, ref: 27d62bead369b12402e298264903d68bd0bbfa1e }
-          - { label: v2.0.51-tmplink, preset: ldb-1, ref: 3c2a530057298a43b17d473fe438b138ee52e50d, tmplink: "1" }
-          - { label: upgrade-tmplink, preset: ldb-1, ref: 3c2a530057298a43b17d473fe438b138ee52e50d, newref: 27d62bead369b12402e298264903d68bd0bbfa1e, tmplink: "1" }
+          - { label: fix, ref: c271f40ffeb9fe0b36b3454793cb1d52dafd3e01 }
     steps:
       - uses: actions/checkout@v6
         with:
           path: probe
           fetch-depth: 0
-      - run: git -C probe worktree add --detach "$GITHUB_WORKSPACE/src" "$(git -C probe rev-parse ${{ matrix.ref }})"
+      - run: git -C probe worktree add --detach "$GITHUB_WORKSPACE/src" ${{ matrix.ref }}
       - uses: actions/setup-go@v6
         with:
           go-version-file: src/go.mod
           cache: false
-      - name: Build with the pause after each delete batch
+      - name: Build
         working-directory: src
         run: |
-          cp ../probe/probe174/probe.go.txt gossip/evmstore/evmpruner/zz_probe.go
-          f=gossip/evmstore/evmpruner/pruner.go
-          sed -i 's/batch.ValueSize() >= ethdb.IdealBatchSize {/batch.ValueSize() >= probeBatch() {/' $f
-          sed -i '/batch.Reset()/{n;/^$/{n;s/^\(\t*\)iter.Release()/\1probePause()\n\1iter.Release()/}}' $f
-          grep -c 'probeBatch()\|probePause()' $f | grep -x 2
           go build -o "$RUNNER_TEMP/opera" ./cmd/opera
           cp ../probe/probe174/key_test.go.txt integration/makefakegenesis/zz_key_test.go
           echo "FAKE_KEY=$(go test -count=1 -v -run '^TestProbeKey$' ./integration/makefakegenesis | sed -n 's/^KEY //p')" >> "$GITHUB_ENV"
-      - name: Build the binary that takes over after the kill
-        if: matrix.newref
-        run: |
-          git -C probe worktree add --detach "$GITHUB_WORKSPACE/new" ${{ matrix.newref }}
-          cd new && go build -o "$RUNNER_TEMP/opera-new" ./cmd/opera
-          echo "NEWBIN=$RUNNER_TEMP/opera-new" >> "$GITHUB_ENV"
-      - name: Kill prune-state while it deletes
-        env:
-          TMPLINK: ${{ matrix.tmplink }}
-        run: bash probe/probe174/interrupt.sh "$RUNNER_TEMP/opera" ${{ matrix.preset }} "$RUNNER_TEMP/work" "$FAKE_KEY"
-
-  stuck:
-    name: folder stuck on v2.0.51 (attempt ${{ matrix.attempt }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 75
-    strategy:
-      fail-fast: false
-      matrix:
-        attempt: [1, 2, 3]
-    env:
-      LDB1_STORE: large
-      LDB1_BASE_KEYS: "1200000"
-      LDB1_STUCK_AFTER: "3"
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          path: probe
-          fetch-depth: 0
-      - run: |
-          git -C probe worktree add --detach "$GITHUB_WORKSPACE/old" 3c2a530057298a43b17d473fe438b138ee52e50d
-          git -C probe worktree add --detach "$GITHUB_WORKSPACE/fix" 27d62bead369b12402e298264903d68bd0bbfa1e
-          for t in old fix; do cp probe/probe174/ldb1_probe_test.go.txt $t/integration/zz_ldb1_probe_test.go; done
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: fix/go.mod
-          cache: false
-      - name: Restart on v2.0.51 until the folder is stuck
-        working-directory: old
-        run: |
-          ulimit -n 65535 || true
-          mkdir -p "$RUNNER_TEMP/keep"
-          LDB1_KEEP_DIR="$RUNNER_TEMP/keep" LDB1_ITERATIONS=300 go test -count=1 -v -timeout 55m -run '^TestLDB1Probe$' ./integration > "$RUNNER_TEMP/old.log" 2>&1 || { tail -c 20000 "$RUNNER_TEMP/old.log"; exit 1; }
-          grep -E '^(PROBE|--- |FAIL|ok|PASS)' "$RUNNER_TEMP/old.log" | cut -c1-400
-          if [[ -f $RUNNER_TEMP/keep/stuck-iteration ]]; then echo STUCK=1 >> "$GITHUB_ENV"; else echo "::warning::not reproduced: no folder got stuck"; fi
-      - name: Open a copy with v2.0.51 and a copy with the fix
-        if: env.STUCK == '1'
-        run: |
-          ulimit -n 65535 || true
-          export LDB1_STUCK_ITERATION=$(cat "$RUNNER_TEMP/keep/stuck-iteration")
-          cp -a "$RUNNER_TEMP/keep" "$RUNNER_TEMP/for-old"
-          (cd fix && LDB1_STUCK="$RUNNER_TEMP/keep" go test -count=1 -v -timeout 20m -run '^TestLDB1Stuck$' ./integration | grep -E '^(PROBE|--- |FAIL|ok|PASS)|rror' | cut -c1-400)
-          (cd old && LDB1_STUCK="$RUNNER_TEMP/for-old" LDB1_EXPECT=report go test -count=1 -v -timeout 20m -run '^TestLDB1Stuck$' ./integration | grep -E '^(PROBE|--- |FAIL|ok|PASS)' | cut -c1-400)
+      - run: bash probe/probe174/diskfull.sh "$RUNNER_TEMP/opera" ${{ matrix.preset }} "$RUNNER_TEMP/work" "$FAKE_KEY" "$RUNNER_TEMP/opera"
