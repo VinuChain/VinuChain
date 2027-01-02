@@ -14,9 +14,9 @@ jobs:
         preset: [ldb-1, pbl-1]
         include:
           - { label: v2.0.51, ref: 3c2a530057298a43b17d473fe438b138ee52e50d }
-          - { label: fix, ref: c271f40ffeb9fe0b36b3454793cb1d52dafd3e01 }
+          - { label: fix, ref: 2776dbc2c9eeea3ee93edbea154e9e5963e3e4b0 }
           - { label: v2.0.51-tmplink, preset: ldb-1, ref: 3c2a530057298a43b17d473fe438b138ee52e50d, tmplink: "1" }
-          - { label: upgrade-tmplink, preset: ldb-1, ref: 3c2a530057298a43b17d473fe438b138ee52e50d, newref: c271f40ffeb9fe0b36b3454793cb1d52dafd3e01, tmplink: "1" }
+          - { label: upgrade-tmplink, preset: ldb-1, ref: 3c2a530057298a43b17d473fe438b138ee52e50d, newref: 2776dbc2c9eeea3ee93edbea154e9e5963e3e4b0, tmplink: "1" }
     steps:
       - uses: actions/checkout@v6
         with:
@@ -68,7 +68,7 @@ jobs:
           fetch-depth: 0
       - run: |
           git -C probe worktree add --detach "$GITHUB_WORKSPACE/old" 3c2a530057298a43b17d473fe438b138ee52e50d
-          git -C probe worktree add --detach "$GITHUB_WORKSPACE/fix" c271f40ffeb9fe0b36b3454793cb1d52dafd3e01
+          git -C probe worktree add --detach "$GITHUB_WORKSPACE/fix" 2776dbc2c9eeea3ee93edbea154e9e5963e3e4b0
           for t in old fix; do cp probe/probe174/ldb1_probe_test.go.txt $t/integration/zz_ldb1_probe_test.go; done
       - uses: actions/setup-go@v6
         with:
