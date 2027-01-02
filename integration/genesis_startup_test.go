@@ -455,6 +455,47 @@ func TestGenesisCustomDatabaseRoute(t *testing.T) {
 	}
 }
 
+// A path route was accepted by earlier releases. It stays usable for data that
+// exists, and is refused where genesis could be applied.
+func TestGenesisPathRouteOnExistingData(t *testing.T) {
+	for _, backend := range []string{"leveldb", "pebble"} {
+		t.Run(backend, func(t *testing.T) {
+			root := t.TempDir()
+			dir := filepath.Join(root, "chaindata")
+			cfg := startupConfig(backend)
+			gossipRoute := cfg.DBs.Routing.Table["gossip"]
+			gossipRoute.Type = multidb.TypeName(backend + "-drc")
+			gossipRoute.Name = "apart"
+			cfg.DBs.Routing.Table["gossip"] = gossipRoute
+			g := startupGenesis(t)
+			startAndClose(t, dir, &g, cfg)
+
+			// Move the store out of chaindata and name it by a path.
+			outside := filepath.Join(root, "outside", "store")
+			require.NoError(t, os.Mkdir(filepath.Dir(outside), 0700))
+			local := filepath.Join(dir, string(gossipRoute.Type), gossipRoute.Name)
+			require.NoError(t, os.Rename(local, outside))
+			name, err := filepath.Rel(filepath.Dir(local), outside)
+			require.NoError(t, err)
+			gossipRoute.Name = name
+			cfg.DBs.Routing.Table["gossip"] = gossipRoute
+
+			state, err := CheckChainData(dir, cfg.DBs.Routing)
+			require.NoError(t, err)
+			require.True(t, state.PathRoutes)
+			require.ErrorContains(t, CheckListableChainData(dir, cfg.DBs.Routing), "invalid database name")
+			startAndClose(t, dir, nil, cfg)
+			startAndClose(t, dir, nil, cfg)
+			require.NoDirExists(t, local)
+
+			empty := filepath.Join(t.TempDir(), "chaindata")
+			_, err = CheckChainData(empty, cfg.DBs.Routing)
+			require.ErrorContains(t, err, "a first start needs single directory names")
+			require.NoDirExists(t, empty)
+		})
+	}
+}
+
 func TestGenesisRejectsUnresolvableRouting(t *testing.T) {
 	for _, kind := range []string{"missing default", "unknown backend", "invalid template"} {
 		t.Run(kind, func(t *testing.T) {

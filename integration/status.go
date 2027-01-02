@@ -44,8 +44,10 @@ func FirstLaunchPending(chaindataDir string) bool {
 
 // ChainDataState is valid only after a successful inspection.
 type ChainDataState struct {
-	Empty  bool
-	legacy bool
+	Empty bool
+	// PathRoutes is true if a route names a store by a path.
+	PathRoutes bool
+	legacy     bool
 }
 
 // CheckChainData checks the selected directory and routes before opening
@@ -63,9 +65,18 @@ func CheckChainData(dir string, routing RoutingConfig) (ChainDataState, error) {
 			return ChainDataState{}, fmt.Errorf("unknown database backend %q for %q", route.Type, req)
 		}
 		// The default route derives the database name from the request.
-		if (req != "" || route.Name != "") && !validDBName(route.Name) {
+		if (req == "" && route.Name == "") || validDBName(route.Name) {
+			continue
+		}
+		if !isPathDBName(route.Name) {
 			return ChainDataState{}, fmt.Errorf("invalid database name %q for %q: expected a single directory name", route.Name, req)
 		}
+		if state.Empty {
+			return ChainDataState{}, fmt.Errorf("invalid database name %q for %q: it is a path, and a first start needs single "+
+				"directory names, as %s holds no chain data. Nothing was changed. If this node already has data, "+
+				"check --datadir and that its disks are mounted", route.Name, req, dir)
+		}
+		state.PathRoutes = true
 	}
 	// Compile the same routing templates used to open stores, without
 	// opening any. All runtime expansions are checked by localDBProducer.
@@ -126,6 +137,20 @@ func inspectChainData(chaindataDir string) (ChainDataState, error) {
 		}
 	}
 	return state, nil
+}
+
+// CheckListableChainData is CheckChainData for commands that must see every
+// store. Stores on a path aren't listed.
+func CheckListableChainData(dir string, routing RoutingConfig) error {
+	state, err := CheckChainData(dir, routing)
+	if err != nil {
+		return err
+	}
+	if state.PathRoutes {
+		return errors.New("invalid database name: this command needs a single directory name for every route, " +
+			"as it can't list a store on a path. Nothing was changed")
+	}
+	return nil
 }
 
 func requireEmptyForGenesis(dir string) error {

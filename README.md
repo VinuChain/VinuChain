@@ -79,6 +79,12 @@ backend. Startup checks the configured routes and follows backend directory
 links for inspection. If a directory cannot be read, check its path, mount
 and permissions before retrying.
 
+Earlier releases also accepted a path as a database name. A data directory that
+already holds chain data keeps working with such a route. Its stores aren't
+included in the startup checks, so make sure their disks are mounted before you
+start the node. A first start refuses a path, and so do `db transform`,
+`db heal --experimental` and `export genesis`.
+
 If you find an `unfinished` marker, stop the nodes and back up both directories,
 including keystores and validator keys. Startup and database maintenance refuse
 the marked directory. Leave it intact and never run an older binary on it.

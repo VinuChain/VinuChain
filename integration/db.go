@@ -53,12 +53,21 @@ func validDBName(name string) bool {
 	return filepath.IsLocal(name) && filepath.Base(name) == name && name != "." && !strings.ContainsRune(name, 0)
 }
 
-type localDBProducer struct{ kvdb.IterableDBProducer }
+// Earlier releases accepted a path as a database name. The backends don't list
+// such a store, so it isn't part of the checks on chaindata.
+func isPathDBName(name string) bool {
+	return strings.ContainsAny(name, "/"+string(filepath.Separator)) && !strings.ContainsRune(name, 0)
+}
+
+type localDBProducer struct {
+	kvdb.IterableDBProducer
+	paths bool // chaindata already held data when the producer was made
+}
 
 // Check the final name too. A formatted route can expand differently for
 // every request, while the backend lists only its immediate children.
 func (p *localDBProducer) OpenDB(name string) (kvdb.Store, error) {
-	if !validDBName(name) {
+	if !validDBName(name) && !(p.paths && isPathDBName(name)) {
 		return nil, fmt.Errorf("invalid database name %q: expected a single directory name", name)
 	}
 	return p.IterableDBProducer.OpenDB(name)
@@ -77,13 +86,18 @@ func SupportedDBs(chaindataDir string, cfg DBsCacheConfig) (map[multidb.TypeName
 		utils.Fatalf("Failed to create DB cacher: %v", err)
 	}
 
+	// A path is only for data that exists: a first start must stay inside
+	// the directories that it can inspect.
+	state, err := inspectChainData(chaindataDir)
+	paths := err == nil && !state.Empty
+
 	raw := make(map[multidb.TypeName]kvdb.IterableDBProducer, len(dbBackends))
 	for typ, create := range dbBackends {
 		p := create(path.Join(chaindataDir, string(typ)), cacher)
 		if metrics.Enabled {
 			p = WrapDatabaseWithMetrics(p)
 		}
-		raw[typ] = &localDBProducer{p}
+		raw[typ] = &localDBProducer{IterableDBProducer: p, paths: paths}
 	}
 	return raw, map[multidb.TypeName]kvdb.FullDBProducer{
 		"leveldb-fsh": flushable.NewSyncedPool(raw["leveldb-fsh"], FlushIDKey),
