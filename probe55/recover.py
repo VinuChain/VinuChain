@@ -139,9 +139,10 @@ def make_base(d):
     n.stop()
     peer.stop()
     shutil.rmtree(f'{d}-peer')
-    subprocess.run([TOOL, 'fill', main_db(d), KEYS, TABLE], check=True)
-    n = Node(d)
-    if not n.ok:
+    subprocess.run([TOOL, 'bigfill' if MODE == 'full' else 'fill', main_db(d), KEYS, TABLE], check=True)
+    say('filled', files(d), 'files,', size(d) >> 20, 'MiB')
+    n = starts(d, 300 if MODE == 'full' else 1, 'first start of the base folder')[0]
+    if not n:
         raise SystemExit('the base folder itself does not start')
     c = chain(n.ipc)
     n.stop()
@@ -199,7 +200,7 @@ def compact(d, timed):
             os.remove(f'{main_db(d)}/{f}')
 
     def watch():
-        while not stop.wait(0.5):
+        while not stop.wait(10 if MODE == 'full' else 0.5):
             peak[0] = max(peak[0], size(d))
     w = threading.Thread(target=watch)
     w.start()
@@ -248,6 +249,56 @@ if MODE == 'kill':   # `db compact` is killed part way, then the node starts, th
         n, _ = starts(d, LIMIT, 'after a full one')
         good(d, n, want, 5)
     sys.exit()
+if MODE == 'full':   # mainnet size; the work folder is on btrfs, so copies are free
+    cold = TABLE == 'cold'
+    seed = int(os.environ['SEED']) * 100
+
+    def clone(a, b):
+        shutil.rmtree(b, ignore_errors=True)
+        subprocess.run(['cp', '-a', '--reflink=always', a, b], check=True)
+        return b
+
+    def one(d, limit, label, hold=0):
+        n, f = starts(d, limit, label, cold=cold)
+        if n:
+            a = n.work()
+            time.sleep(hold)
+            b = n.work()
+            say(f"   {label}: {f} failed first. At the end of the start: {a['done']} compactions or moves, removed {a['removed']}, levels {a['levels_last']}",
+                f"| {hold}s later: {b['done']}, removed {b['removed']}, levels {b['levels_last']}" if hold else '')
+            got = chain(n.ipc)
+            n.stop()
+            got['genesisID'] = genesis_id(d)
+            assert got == want, got
+        return f
+
+    def rounds(d, count, label, rnd):
+        out = []
+        for _ in range(count):
+            rnd += 1
+            subprocess.run([TOOL, 'bigload', main_db(d), KEYS, str(rnd + seed)], check=True)
+            out.append(one(d, 60, f'{label}, round {rnd}'))
+        say(f'RESULT {label}: failed starts in each round: {out}')
+        return rnd
+
+    rnd = rounds(live, 12, 'before compacting', 0)
+    subprocess.run([TOOL, 'bigload', main_db(live), KEYS, str(rnd + 1 + seed)], check=True)
+    rnd += 1
+    other = clone(live, f'{WORK}/other')
+    say('RESULT not compacted, starts that failed:', one(other, 60, 'the copy that is not compacted'))
+    shutil.rmtree(other)
+    if not compact(live, True):
+        raise SystemExit('compact failed')
+    done = clone(live, f'{WORK}/done')
+    say('RESULT straight after compacting, failed starts in 15 tries on the same folder:', [one(clone(done, f'{WORK}/try'), 60, f'after compacting, copy {i}') for i in range(15)])
+    say('RESULT after compacting, one folder restarted 10 times:', [one(live, 60, f'after compacting, restart {i}', 60 if i == 0 else 0) for i in range(10)])
+    rnd = rounds(live, 12, 'after compacting', rnd)
+    shutil.rmtree(f'{WORK}/try')
+    r = subprocess.run([TOOL, 'bigcheck', main_db(live), KEYS, str(rnd)], capture_output=True, text=True)
+    say('RESULT data check:', r.stdout.strip() or r.stderr[-500:])
+    sys.exit(r.returncode)
+
+
 def cmd(label, *args, binary=V51, pre=()):
     t = time.time()
     r = subprocess.run([*pre, binary, *args], capture_output=True, text=True)

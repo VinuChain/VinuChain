@@ -10,14 +10,17 @@ permissions:
 
 jobs:
   recover:
-    name: ${{ matrix.mode }}, ${{ matrix.keys }} keys, ${{ matrix.table }} KiB tables
+    name: ${{ matrix.mode }}, ${{ matrix.keys }} keys, ${{ matrix.table }}, seed ${{ matrix.seed }}
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 350
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { mode: size, keys: 7000000, table: 2048 }
+          - { mode: full, keys: 3000000, table: warm, seed: 1 }
+          - { mode: full, keys: 100000000, table: warm, seed: 2 }
+          - { mode: full, keys: 100000000, table: warm, seed: 3 }
+          - { mode: full, keys: 100000000, table: cold, seed: 4 }
     steps:
       - uses: actions/checkout@v6
       - uses: actions/checkout@v6
@@ -39,9 +42,13 @@ jobs:
           git diff HEAD --stat
           go build -o "$RUNNER_TEMP/opera-nosearch" ./cmd/opera
       - name: Test
+        env:
+          SEED: ${{ matrix.seed }}
         run: |
           ulimit -n 65535 || true
-          sudo mkdir -p /mnt/w && sudo chown "$USER" /mnt/w
+          df -h / /mnt
+          sudo truncate -s 170G /w.img && sudo mkfs.btrfs -q /w.img
+          sudo mkdir -p /mnt/w && sudo mount -o loop,compress-force=zstd:1,noatime /w.img /mnt/w && sudo chown "$USER" /mnt/w
           df -h /mnt "$RUNNER_TEMP"; nproc; free -g | head -2
           python3 probe55/recover.py "$RUNNER_TEMP/opera51" "$RUNNER_TEMP/opera-nosearch" "$RUNNER_TEMP/ldbtool" /mnt/w/r ${{ matrix.keys }} ${{ matrix.table }} ${{ matrix.mode }}
-          df -h /mnt | tail -1
+          df -h /mnt/w / | tail -2

@@ -9,6 +9,7 @@ import (
 	"math/rand"
 	"os"
 	"strconv"
+	"time"
 
 	"github.com/Fantom-foundation/go-opera/integration"
 	"github.com/Fantom-foundation/lachesis-base/kvdb/flushable"
@@ -60,6 +61,37 @@ func picks(round, base int) []int {
 	return p
 }
 
+// Full size: sorted keys spread over the whole range. Every 4 KiB block is random, but every 16 KiB repeats,
+// so LevelDB cannot compress the tables and the file system can.
+var pool = func() (p [16][]byte) {
+	for i := range p {
+		p[i] = make([]byte, 1000)
+		rand.New(rand.NewSource(int64(i))).Read(p[i])
+	}
+	return
+}()
+
+func bigKey(pos uint64, kind byte) []byte {
+	return binary.BigEndian.AppendUint64(append([]byte{}, prefix...), pos&^3|uint64(kind))
+}
+
+func bigPut(db *leveldb.DB, b *leveldb.Batch, k []byte, n int, last bool) {
+	b.Put(k, append(append([]byte{}, k...), pool[n%16]...))
+	if b.Len() == 1000 || last {
+		must(db.Write(b, &opt.WriteOptions{Sync: last}))
+		b.Reset()
+	}
+}
+
+func bigLoad(db *leveldb.DB, round int) {
+	rng, b := rand.New(rand.NewSource(int64(round)+1000)), new(leveldb.Batch)
+	for n := 0; n < 12000; n++ {
+		bigPut(db, b, bigKey(rng.Uint64(), 3), n, n == 11999)
+	}
+}
+
+func second(base int) int { return base * 108 / 1000 }
+
 // ldbtool fill <db> <keys> <table KiB> | load <db> <keys> <round> | check <db> <keys> <last round>
 func main() {
 	if os.Args[1] == "dirty" { // as if the node was killed in the middle of a flush
@@ -73,6 +105,52 @@ func main() {
 	}
 	base := num(3)
 	switch os.Args[1] {
+	case "bigfill": // most keys in order, then 10.8% more between them, as in a node that has run for long
+		db := open(&opt.Options{WriteBuffer: 2 * opt.MiB, NoSync: true, DisableSeeksCompaction: true})
+		b := new(leveldb.Batch)
+		step := ^uint64(0) / uint64(base)
+		for i := 0; i < base; i++ {
+			bigPut(db, b, bigKey(uint64(i)*step, 0), i, i == base-1)
+		}
+		fmt.Println("first part done")
+		more := second(base)
+		step = ^uint64(0) / uint64(more)
+		for i := 0; i < more; i++ {
+			bigPut(db, b, bigKey(uint64(i)*step+step/2, 1), i, i == more-1)
+		}
+		for last, same := "", 0; same < 3; { // until LevelDB has nothing left to do
+			time.Sleep(5 * time.Second)
+			st, err := db.GetProperty("leveldb.stats")
+			must(err)
+			if same++; st != last {
+				last, same = st, 0
+			}
+		}
+		st, _ := db.GetProperty("leveldb.stats")
+		fmt.Println(st)
+		must(db.Close())
+	case "bigload":
+		db := open(&opt.Options{WriteBuffer: 2 * opt.MiB, DisableSeeksCompaction: true})
+		bigLoad(db, num(4))
+		must(db.Close())
+	case "bigcheck":
+		db := open(&opt.Options{ReadOnly: true})
+		it := db.NewIterator(util.BytesPrefix(prefix), nil)
+		n, bad := 0, 0
+		for it.Next() {
+			if v := it.Value(); len(v) != len(it.Key())+1000 || !bytes.Equal(v[:len(it.Key())], it.Key()) {
+				bad++
+			}
+			n++
+		}
+		it.Release()
+		must(it.Error())
+		must(db.Close())
+		want := base + second(base) + 12000*num(4)
+		fmt.Printf("records: %d of %d, %d wrong\n", n, want, bad)
+		if n != want || bad != 0 {
+			os.Exit(1)
+		}
 	case "fill":
 		db := open(&opt.Options{CompactionTableSize: num(4) * opt.KiB, WriteBuffer: 64 * opt.MiB})
 		b := new(leveldb.Batch)
