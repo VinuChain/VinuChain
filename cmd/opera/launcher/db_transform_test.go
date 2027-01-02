@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"sync"
 	"testing"
 
 	"github.com/Fantom-foundation/lachesis-base/kvdb"
@@ -79,6 +80,22 @@ func newTransformTest(t *testing.T, layout string, prepare func(dataDir string))
 	return test
 }
 
+// prepareTransform builds one closed, populated node per group of interruptions.
+// Copy each database into a fresh directory so an interrupted move or a write
+// during recovery cannot affect the next attempt.
+func prepareTransform(t *testing.T, layout string) func(*testing.T) *transformTest {
+	seed := newTransformTest(t, layout, nil)
+	return func(t *testing.T) *transformTest {
+		t.Helper()
+		cfg := transformConfig(t.TempDir(), layout)
+		test := &transformTest{T: t, cfg: cfg, chaindata: filepath.Join(cfg.Node.DataDir, "chaindata")}
+		require.NoError(t, os.CopyFS(test.chaindata, os.DirFS(seed.chaindata)))
+		require.NoError(t, test.nodeAccepts(integration.Pbl1RoutingConfig()))
+		test.original = test.folders()
+		return test
+	}
+}
+
 func (t *transformTest) nodeAccepts(routing integration.RoutingConfig) error {
 	return integration.CheckStateInitialized(t.chaindata, integration.DBsConfig{Routing: routing, RuntimeCache: checkCache})
 }
@@ -106,9 +123,14 @@ func (t *transformTest) requireLayout(routing integration.RoutingConfig) {
 	require.NoError(t, t.nodeAccepts(routing))
 	t.withDBs(routing, func(req string, db kvdb.Store) {
 		for i := 0; i < 300; i++ {
-			value, err := db.Get([]byte(fmt.Sprintf("key%d", i)))
-			require.NoError(t, err)
-			require.Equal(t, fmt.Sprintf("%s value %d", req, i), string(value))
+			index := strconv.Itoa(i)
+			value, err := db.Get([]byte("key" + index))
+			if err != nil {
+				t.Fatalf("%s key%d: %v", req, i, err)
+			}
+			if want := req + " value " + index; string(value) != want {
+				t.Fatalf("%s key%d: got %q, want %q", req, i, value, want)
+			}
 		}
 		it := db.NewIterator(nil, nil)
 		defer it.Release()
@@ -116,6 +138,7 @@ func (t *transformTest) requireLayout(routing integration.RoutingConfig) {
 		for it.Next() {
 			records++
 		}
+		require.NoError(t, it.Error(), req)
 		require.Equal(t, 300, records, req)
 	})
 }
@@ -152,11 +175,13 @@ func TestTransformDBs(t *testing.T) {
 	}
 }
 
-// atStep calls stop before or after one of the moves and removals, or for all of
+type transformStep func(do func() error) error
+
+// failAtStep calls stop before or after one of the moves and removals, or for all of
 // them from there on. The operation returns the error of stop.
-func atStep(t testing.TB, n int, after, onward bool, stop func() error) (count *int) {
+func failAtStep(n int, after, onward bool, stop func() error) (step transformStep, count *int) {
 	count = new(int)
-	step := func(do func() error) error {
+	step = func(do func() error) error {
 		*count++
 		if *count != n && (!onward || *count < n) {
 			return do()
@@ -168,6 +193,11 @@ func atStep(t testing.TB, n int, after, onward bool, stop func() error) (count *
 		}
 		return stop()
 	}
+	return step, count
+}
+
+func atStep(t testing.TB, n int, after, onward bool, stop func() error) *int {
+	step, count := failAtStep(n, after, onward, stop)
 	renameDB = func(from, to string) error { return step(func() error { return os.Rename(from, to) }) }
 	removeAll = func(name string) error { return step(func() error { return os.RemoveAll(name) }) }
 	t.Cleanup(resetSteps)
@@ -195,19 +225,50 @@ func (t *transformTest) requireFinishes() (refused bool) {
 	return refused
 }
 
+// Run each interruption against its own data directory. The parent installs
+// the hooks once and restores them after all its parallel subtests have exited.
+// Recovery and all operations outside the registered directory use the real OS.
+func parallelTransforms(t *testing.T, includeRemovals bool) func(*transformTest, transformStep) error {
+	var active sync.Map // absolute chaindata path -> transformStep
+	apply := func(name string, do func() error) error {
+		for dir := filepath.Dir(name); ; dir = filepath.Dir(dir) {
+			if step, ok := active.Load(dir); ok {
+				return step.(transformStep)(do)
+			}
+			if filepath.Dir(dir) == dir {
+				return do()
+			}
+		}
+	}
+	renameDB = func(from, to string) error { return apply(from, func() error { return os.Rename(from, to) }) }
+	if includeRemovals {
+		removeAll = func(name string) error { return apply(name, func() error { return os.RemoveAll(name) }) }
+	}
+	t.Cleanup(resetSteps)
+	return func(test *transformTest, step transformStep) error {
+		dir, err := filepath.Abs(test.chaindata)
+		require.NoError(test, err)
+		active.Store(dir, step)
+		defer active.Delete(dir)
+		return transformDBs(test.cfg)
+	}
+}
+
 // A move or a removal fails, or is reported as failed although it was done.
 func TestTransformDBsFailedStep(t *testing.T) {
 	failure := errors.New("connection lost")
+	transform := parallelTransforms(t, true)
 	for layout := range transformLayouts {
+		newAttempt := prepareTransform(t, layout)
 		for _, after := range []bool{false, true} {
 			for _, onward := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/after=%v/onward=%v", layout, after, onward), func(t *testing.T) {
+					t.Parallel()
 					refused := 0
 					for n := 1; ; n++ {
-						test := newTransformTest(t, layout, nil)
-						count := atStep(t, n, after, onward, func() error { return failure })
-						err := transformDBs(test.cfg)
-						resetSteps()
+						test := newAttempt(t)
+						step, count := failAtStep(n, after, onward, func() error { return failure })
+						err := transform(test, step)
 						if *count < n {
 							require.NoError(t, err)
 							require.Greater(t, n, 4)
@@ -228,24 +289,19 @@ func TestTransformDBsFailedStep(t *testing.T) {
 
 // A successful return from Rename is not enough to retire the originals.
 func TestTransformDBsMissingMove(t *testing.T) {
+	transform := parallelTransforms(t, false)
 	for layout := range transformLayouts {
+		newAttempt := prepareTransform(t, layout)
 		t.Run(layout, func(t *testing.T) {
-			t.Cleanup(resetSteps)
+			t.Parallel()
 			for n := 1; ; n++ {
-				test := newTransformTest(t, layout, nil)
-				moves := 0
-				renameDB = func(from, to string) error {
-					moves++
-					if moves == n {
-						return nil
-					}
-					return os.Rename(from, to)
-				}
-				err := transformDBs(test.cfg)
-				resetSteps()
-				if moves < n {
+				test := newAttempt(t)
+				// Report success without performing the nth rename.
+				step, moves := failAtStep(n, false, false, func() error { return nil })
+				err := transform(test, step)
+				if *moves < n {
 					require.NoError(t, err)
-					require.Greater(t, moves, 1)
+					require.Greater(t, *moves, 1)
 					test.requireDone()
 					return
 				}
@@ -379,15 +435,19 @@ func TestTransformDBsKilled(t *testing.T) {
 		return
 	}
 	for layout := range transformLayouts {
+		newAttempt := prepareTransform(t, layout)
 		for _, after := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/after=%v", layout, after), func(t *testing.T) {
+				// Only the child process changes the filesystem hooks.
+				t.Parallel()
 				refused := 0
 				for n := 1; ; n++ {
-					test := newTransformTest(t, layout, nil)
+					test := newAttempt(t)
 					cmd := osexec.Command(os.Args[0], "-test.run=^TestTransformDBsKilled$")
 					cmd.Env = append(os.Environ(), "TRANSFORM_TEST_DIR="+test.cfg.Node.DataDir, "TRANSFORM_TEST_LAYOUT="+layout,
 						"TRANSFORM_TEST_STEP="+strconv.Itoa(n), "TRANSFORM_TEST_AFTER="+strconv.FormatBool(after))
 					out, err := cmd.CombinedOutput()
+					require.NotContains(t, string(out), "WARNING: DATA RACE")
 					if err == nil {
 						test.requireDone()
 						require.Greater(t, n, 4)
@@ -728,7 +788,9 @@ func TestCommandsRespectTransform(t *testing.T) {
 		cli := exec(t, append([]string{"--datadir", dataDir}, args...)...)
 		cli.WaitExit()
 		require.NotZero(t, cli.ExitStatus())
-		require.Contains(t, cli.StderrText(), message)
+		stderr := cli.StderrText()
+		require.NotContains(t, stderr, "WARNING: DATA RACE")
+		require.Contains(t, stderr, message)
 	}
 	commands := map[string][]string{
 		"node":         node,
