@@ -195,6 +195,50 @@ func TestGenesisStartPreservesRestoredSnapshot(t *testing.T) {
 	}
 }
 
+func TestGenesisBuiltinPresetRestart(t *testing.T) {
+	for _, preset := range []struct{ name, layout string }{
+		{"ldb-1", "leveldb"}, {"pbl-1", "pebble"},
+		{"legacy-ldb", "legacy-leveldb"}, {"legacy-pbl", "legacy-pebble"},
+	} {
+		t.Run(preset.name, func(t *testing.T) {
+			cfg := startupConfig(preset.layout)
+			cfg.DBs.MigrationMode = ""
+			dir := filepath.Join(t.TempDir(), "chaindata")
+			g := startupGenesis(t)
+			startAndClose(t, dir, &g, cfg)
+
+			// The modern layouts share an epoch DB. The legacy layouts
+			// keep two DBs. Use the same key to check both logical stores.
+			checkEpoch := func(write bool) {
+				t.Helper()
+				raw, scoped := SupportedDBs(dir, cfg.DBs.RuntimeCache)
+				dbs, err := MakeMultiProducer(raw, scoped, cfg.DBs.Routing)
+				require.NoError(t, err)
+				defer func() { require.NoError(t, dbs.Close()) }()
+				for _, name := range []string{"gossip-73", "lachesis-73"} {
+					db, err := dbs.OpenDB(name)
+					require.NoError(t, err)
+					key := []byte("restart fixture")
+					if write {
+						require.NoError(t, db.Put(key, []byte(name)))
+					} else {
+						got, err := db.Get(key)
+						require.NoError(t, err)
+						require.Equal(t, []byte(name), got)
+					}
+					require.NoError(t, db.Close())
+				}
+				if write {
+					require.NoError(t, dbs.Flush([]byte("epoch-73")))
+				}
+			}
+			checkEpoch(true)
+			startAndClose(t, dir, nil, cfg)
+			checkEpoch(false)
+		})
+	}
+}
+
 func TestGenesisStartMarkerAlone(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "chaindata")
 	require.NoError(t, os.Mkdir(dir, 0700))
