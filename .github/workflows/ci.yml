@@ -9,8 +9,44 @@ permissions:
   contents: read
 
 jobs:
+  smoke:
+    name: smoke, ${{ matrix.store }} store, 2 iterations
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        store: [small, large]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: probe
+      - uses: actions/checkout@v6
+        with:
+          ref: 3c2a530057298a43b17d473fe438b138ee52e50d
+          path: src
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: src/go.mod
+          cache: false
+      - name: Repeat the restart
+        working-directory: src
+        env:
+          LDB1_STORE: ${{ matrix.store }}
+          LDB1_ITERATIONS: "2"
+          LDB1_BASE_KEYS: "1200000"
+        run: |
+          cp ../probe/probe174/ldb1_probe_test.go.txt integration/zz_ldb1_probe_test.go
+          ulimit -n 65535 || true
+          df -h "$RUNNER_TEMP" | tail -1
+          go test -count=1 -v -timeout 55m -run '^TestLDB1Probe$' ./integration > "$RUNNER_TEMP/probe.log" 2>&1 && status=0 || status=$?
+          if [[ $status != 0 ]]; then tail -c 60000 "$RUNNER_TEMP/probe.log"; fi
+          grep -E '^(PROBE|--- |FAIL|ok|PASS)' "$RUNNER_TEMP/probe.log" | cut -c1-400 || true
+          df -h "$RUNNER_TEMP" | tail -1
+          exit $status
+
   ldb1:
     name: ldb-1 ${{ matrix.store }} store, ${{ matrix.label }}
+    needs: smoke
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -47,6 +83,7 @@ jobs:
           ulimit -n 65535 || true
           df -h "$RUNNER_TEMP" | tail -1
           go test -count=1 -v -timeout 55m -run '^TestLDB1Probe$' ./integration > "$RUNNER_TEMP/probe.log" 2>&1 && status=0 || status=$?
-          grep -E '^(PROBE|--- |FAIL|ok|PASS)|_test.go:' "$RUNNER_TEMP/probe.log" | cut -c1-400 || tail -60 "$RUNNER_TEMP/probe.log"
+          if [[ $status != 0 ]]; then tail -c 60000 "$RUNNER_TEMP/probe.log"; fi
+          grep -E '^(PROBE|--- |FAIL|ok|PASS)' "$RUNNER_TEMP/probe.log" | cut -c1-400 || true
           df -h "$RUNNER_TEMP" | tail -1
           exit $status

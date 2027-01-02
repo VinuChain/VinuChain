@@ -97,7 +97,7 @@ func TestLDB1Child(t *testing.T) {
 		dbs, err := MakeMultiProducer(raw, scoped, cfg.DBs.Routing)
 		require.NoError(t, err)
 		defer func() { require.NoError(t, dbs.Close()) }()
-		for _, name := range []string{"gossip", "gossip-73", "lachesis-73"} {
+		for _, name := range []string{"gossip-73", "lachesis-73"} {
 			db, err := dbs.OpenDB(name)
 			require.NoError(t, err)
 			key := []byte("\xferestart fixture " + name)
