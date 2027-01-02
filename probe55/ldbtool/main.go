@@ -10,6 +10,8 @@ import (
 	"os"
 	"strconv"
 
+	"github.com/Fantom-foundation/go-opera/integration"
+	"github.com/Fantom-foundation/lachesis-base/kvdb/flushable"
 	"github.com/syndtr/goleveldb/leveldb"
 	"github.com/syndtr/goleveldb/leveldb/filter"
 	"github.com/syndtr/goleveldb/leveldb/opt"
@@ -60,6 +62,15 @@ func picks(round, base int) []int {
 
 // ldbtool fill <db> <keys> <table KiB> | load <db> <keys> <round> | check <db> <keys> <last round>
 func main() {
+	if os.Args[1] == "dirty" { // as if the node was killed in the middle of a flush
+		db := open(&opt.Options{})
+		id, err := db.Get(integration.FlushIDKey, nil)
+		must(err)
+		fmt.Printf("flush ID was %x\n", id)
+		must(db.Put(integration.FlushIDKey, append([]byte{flushable.DirtyPrefix}, id[1:]...), &opt.WriteOptions{Sync: true}))
+		must(db.Close())
+		return
+	}
 	base := num(3)
 	switch os.Args[1] {
 	case "fill":

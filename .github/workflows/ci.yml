@@ -17,7 +17,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { mode: kill, keys: 6000000, table: 2048 }
+          - { mode: misc, keys: 300000, table: 64 }
+          - { mode: dirty, keys: 300000, table: 64 }
+          - { mode: disk, keys: 4000000, table: 2048 }
+          - { mode: last, keys: 1300000, table: 64 }
+          - { mode: last, keys: 1900000, table: 32 }
     steps:
       - uses: actions/checkout@v6
       - uses: actions/checkout@v6

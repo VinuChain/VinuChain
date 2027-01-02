@@ -247,6 +247,134 @@ if MODE == 'kill':   # `db compact` is killed part way, then the node starts, th
         n, _ = starts(d, LIMIT, 'after a full one')
         good(d, n, want, 5)
     sys.exit()
+def cmd(label, *args, binary=V51, pre=()):
+    t = time.time()
+    r = subprocess.run([*pre, binary, *args], capture_output=True, text=True)
+    lines = [x for x in (r.stdout + r.stderr).splitlines() if re.search(r'Fatal|rror|ERROR|WARN|dirty|denied|panic', x)]
+    say(f'{label}: exit {r.returncode} after {time.time() - t:.1f}s', lines[-4:])
+    return r.returncode
+
+
+if MODE == 'misc':
+    for rnd in range(1, 4):
+        subprocess.run([TOOL, 'load', main_db(live), KEYS, str(rnd)], check=True)
+    for preset in ('ldb-1', 'legacy-ldb', 'pbl-1', 'legacy-pbl'):
+        d = copy(live, f'{WORK}/try')
+        cmd(f'PRESET {preset}', '--datadir', d, '--fakenet=0/1', f'--db.preset={preset}', 'db', 'compact')
+        say('   chaindata now:', sorted(os.listdir(f'{d}/chaindata')), files(d), 'files in main')
+        n, _ = starts(d, LIMIT, 'start with the default preset')
+        good(d, n, want, 3)
+    for label, d in (('does not exist', f'{WORK}/nothing'), ('is the chaindata folder itself', f'{live}/chaindata')):
+        cmd(f'WRONG DATADIR, {label}', '--datadir', d, '--fakenet=0/1', 'db', 'compact')
+        say('   it now holds:', [os.path.relpath(os.path.join(a, x), d) for a, b, c in os.walk(d) for x in b][:20] if os.path.exists(d) else 'still missing')
+        shutil.rmtree(f'{live}/chaindata/chaindata', ignore_errors=True)
+    for label, where in (('after', ()),):
+        d = copy(live, f'{WORK}/try')
+        cmd('ORDER db compact --datadir', 'db', 'compact', '--datadir', d)
+        say('  ', files(d), 'files in main')
+    d = copy(live, f'{WORK}/try')
+    n, _ = starts(d, LIMIT, 'node for the running test')
+    cmd('NODE RUNNING', '--datadir', d, '--fakenet=0/1', 'db', 'compact')
+    say('   node still answers, block', n.ipc.call('eth_blockNumber'))
+    good(d, n, want, 3)
+    d = copy(live, f'{WORK}/try')
+    cmd('AS ROOT', '--datadir', d, '--fakenet=0/1', 'db', 'compact', pre=('sudo',))
+    say('   files of root:', subprocess.run(f'find {d} -user root | wc -l', shell=True, capture_output=True, text=True).stdout.strip())
+    cmd('   the next start as the normal user', '--datadir', d, '--fakenet=0/1', 'db', 'compact')
+    subprocess.run(['sudo', 'chown', '-R', str(os.getuid()), d], check=True)
+    n, _ = starts(d, LIMIT, 'after chown')
+    good(d, n, want, 3)
+    sys.exit()
+
+if MODE == 'dirty':
+    d = copy(live, f'{WORK}/try')
+    subprocess.run([TOOL, 'dirty', main_db(d)], check=True)
+    cmd('DIRTY, db compact', '--datadir', d, '--fakenet=0/1', 'db', 'compact')
+    cmd('DIRTY, normal start', '--datadir', d, '--fakenet=0/1', '--nodiscover', '--bootnodes=', '--port=40001')
+    cmd('DIRTY, db heal', '--datadir', d, '--fakenet=0/1', 'db', 'heal', '--experimental')
+    cmd('DIRTY, db compact after heal', '--datadir', d, '--fakenet=0/1', 'db', 'compact')
+    # real crashes: a validator that makes blocks is killed at a random moment
+    import random
+    d = copy(live, f'{WORK}/try')
+    peer = Node(copy(live, f'{WORK}/peer'), port=40002)
+    enode = re.sub(r'@.*', '@127.0.0.1:40002', peer.ipc.call('admin_nodeInfo')['enode'])
+    nonce, heads, res, end = 30, [], {}, time.time() + 900
+    for i in range(60):
+        if time.time() > end:
+            break
+        n = Node(d, flags=('--fakenet=1/1',))
+        if not n.ok:
+            res['stuck start'] = res.get('stuck start', 0) + 1
+            continue
+        n.ipc.call('admin_addPeer', enode)
+        t, stop = 0, random.uniform(1, 9)
+        cid = int(n.ipc.call('eth_chainId'), 16)
+        while t < stop:
+            try:
+                tx(n.ipc, int(n.ipc.call('eth_getTransactionCount', '0x' + KEY.public_key.to_canonical_address().hex(), 'pending'), 16), cid)
+            except RuntimeError:
+                pass
+            time.sleep(0.1)
+            t += 0.1
+        heads.append(int(n.ipc.call('eth_blockNumber'), 16))
+        n.p.send_signal(signal.SIGKILL)
+        n.p.wait()
+        c = cmd(f'KILLED at block {heads[-1]}, db compact', '--datadir', d, '--fakenet=1/1', 'db', 'compact')
+        res[f'compact exit {c}'] = res.get(f'compact exit {c}', 0) + 1
+        if c:
+            break
+    say('RESULT kills', res, 'heads', heads)
+    peer.stop()
+    sys.exit()
+
+if MODE == 'disk':
+    for rnd in range(1, 6):
+        subprocess.run([TOOL, 'load', main_db(live), KEYS, str(rnd)], check=True)
+    mib = size(live) >> 20
+    for free in (20, 80, 150):
+        img, mnt = f'{WORK}/img', f'{WORK}/mnt'
+        sh = lambda c: subprocess.run(c, shell=True, check=True)
+        sh(f'rm -f {img}; truncate -s {mib * 2 + 2000}M {img}; mkfs.ext4 -q -m 0 {img}; mkdir -p {mnt}; sudo mount -o loop {img} {mnt}; sudo chown $USER {mnt}')
+        d = copy(live, f'{mnt}/d')
+        s = os.statvfs(mnt)
+        sh(f'fallocate -l {(s.f_bavail * s.f_frsize >> 20) - free}M {mnt}/filler')
+        cmd(f'DISK with {free} MiB free', '--datadir', d, '--fakenet=0/1', 'db', 'compact')
+        s = os.statvfs(mnt)
+        say('   free now:', s.f_bavail * s.f_frsize >> 20, 'MiB,', files(d), 'files')
+        cmd('   again, still full', '--datadir', d, '--fakenet=0/1', 'db', 'compact')
+        os.remove(f'{mnt}/filler')
+        compact(d, False)
+        n, _ = starts(d, LIMIT, 'after making room and compacting again')
+        good(d, n, want, 5)
+        sh(f'sudo umount {mnt}')
+    sys.exit()
+
+if MODE == 'last':   # how long does the cure last?
+    rnd = 0
+    for run, (pause, cure) in enumerate(((0, False), (0, True), (12, False), (12, True))):
+        if cure:
+            compact(live, False)
+        row, end = [], time.time() + 420
+        while len(row) < 50 and time.time() < end:
+            rnd += 1
+            subprocess.run([TOOL, 'load', main_db(live), KEYS, str(rnd)], check=True)
+            n, f = starts(live, 200, 'x') if False else (None, 0)
+            while True:
+                n = Node(live)
+                if n.ok or f > 200:
+                    break
+                f += 1
+            row.append(f)
+            time.sleep(pause)
+            n.stop()
+        say(f"RESULT {'after db compact' if cure else 'without db compact'}, node runs {pause}s before each stop: {len(row)} rounds of writing and restarting,",
+            f'{sum(x > 0 for x in row)} got stuck at least once, failures {row}, first failure in round {next((i + 1 for i, x in enumerate(row) if x), None)}, files {files(live)}')
+    n = Node(live)
+    while not n.ok:
+        n = Node(live)
+    good(live, n, want, rnd)
+    sys.exit()
+
 if MODE == 'size':
     for rnd in range(1, 6):
         subprocess.run([TOOL, 'load', main_db(live), KEYS, str(rnd)], check=True)
