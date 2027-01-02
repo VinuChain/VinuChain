@@ -31,7 +31,7 @@ echo "PROBE $preset built: block $(rpc block), balance sum $before"
 stop || fail "stop after build"
 traverse before || fail "head state before prune"
 
-PRUNE_PROBE_BATCH=200 prune >"$work/killed.log" 2>&1 &
+PRUNE_PROBE_BATCH=200 "$bin" --datadir "$d" --db.preset "$preset" snapshot prune-state --bloomfilter.size 256 >"$work/killed.log" 2>&1 &
 p=$!
 for _ in $(seq 600); do
   [[ $(grep -c 'PROBE deleted batch' "$work/killed.log") -ge 3 ]] && break
