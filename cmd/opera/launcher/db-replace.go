@@ -23,6 +23,7 @@ var (
 	removeAll = os.RemoveAll
 	syncTree  = syncTransformTree
 	syncDir   = syncTransformDir
+	syncFile  = (*os.File).Sync
 )
 
 const transformProbe = "transform-probe"
@@ -375,7 +376,7 @@ func syncTransformTree(dir string) error {
 		if err != nil {
 			return err
 		}
-		return errors.Join(f.Sync(), f.Close())
+		return errors.Join(syncFile(f), f.Close())
 	})
 }
 
@@ -397,7 +398,7 @@ func writeSynced(name string, text []byte) error {
 		return err
 	}
 	_, err = f.Write(text)
-	return errors.Join(err, f.Sync(), f.Close())
+	return errors.Join(err, syncFile(f), f.Close())
 }
 
 func sortedDBs(dbs map[multidb.DBLocator]bool) []multidb.DBLocator {

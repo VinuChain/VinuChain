@@ -7,11 +7,46 @@ import (
 	"testing"
 
 	"github.com/Fantom-foundation/lachesis-base/kvdb"
+	"github.com/Fantom-foundation/lachesis-base/kvdb/flushable"
 	"github.com/Fantom-foundation/lachesis-base/kvdb/multidb"
 	"github.com/stretchr/testify/require"
 
 	"github.com/Fantom-foundation/go-opera/integration"
 )
+
+func TestTransformSyncBeforePublication(t *testing.T) {
+	for _, step := range []string{"probe", "temporary plan", "copy file", "originals parent", "working folder", "chaindata"} {
+		t.Run(step, func(t *testing.T) {
+			test := newTransformTest(t, "ldb-1", nil)
+			chain := test.chaindata
+			t.Cleanup(func() { syncDir, syncFile = syncTransformDir, (*os.File).Sync })
+			failure := errors.New("sync before publication failed")
+			syncFile = func(file *os.File) error {
+				name := file.Name()
+				if step == "probe" && filepath.Base(name) == transformProbe ||
+					step == "temporary plan" && name == filepath.Join(integration.TransformDir(chain), "plan.tmp") ||
+					step == "copy file" && filepath.Dir(filepath.Dir(filepath.Dir(name))) == copiesDir(chain) {
+					return failure
+				}
+				return file.Sync()
+			}
+			syncDir = func(dir string) error {
+				if step == "originals parent" && filepath.Dir(dir) == originalsDir(chain) ||
+					step == "working folder" && dir == integration.TransformDir(chain) ||
+					step == "chaindata" && dir == chain {
+					return failure
+				}
+				return syncTransformDir(dir)
+			}
+			require.ErrorIs(t, transformDBs(test.cfg), failure)
+			syncDir, syncFile = syncTransformDir, (*os.File).Sync
+			require.NoFileExists(t, integration.TransformPlan(chain))
+			test.requireLayout(integration.Pbl1RoutingConfig())
+			require.NoError(t, transformDBs(test.cfg))
+			test.requireDone()
+		})
+	}
+}
 
 // Fail a directory sync after Rename has succeeded. A retry must establish
 // durability for the completed move before doing any more work.
@@ -134,6 +169,53 @@ func TestTransformRetrySyncsPlanRemoval(t *testing.T) {
 	syncDir = syncTransformDir
 	require.NoError(t, transformDBs(test.cfg))
 	test.requireDone()
+}
+
+// Leave a fully moved set with a pending plan. A bad plan or a dirty database
+// on restart must still block startup and preserve the backups.
+func TestTransformRetryVerifiesPlanAndMarkers(t *testing.T) {
+	test := newTransformTest(t, "ldb-1", nil)
+	t.Cleanup(resetSteps)
+	plan := integration.TransformPlan(test.chaindata)
+	failure := errors.New("could not retire plan")
+	removeAll = func(name string) error {
+		if name == plan {
+			return failure
+		}
+		return os.RemoveAll(name)
+	}
+	require.ErrorIs(t, transformDBs(test.cfg), failure)
+	resetSteps()
+	checkBlocked := func() {
+		t.Helper()
+		require.ErrorContains(t, integration.CheckTransform(test.chaindata), "interrupted")
+		require.FileExists(t, plan)
+		require.DirExists(t, originalsDir(test.chaindata))
+	}
+	saved, err := os.ReadFile(plan)
+	require.NoError(t, err)
+	for _, data := range []string{"", "{", "{}"} {
+		require.NoError(t, os.WriteFile(plan, []byte(data), 0600))
+		require.Error(t, transformDBs(test.cfg))
+		checkBlocked()
+	}
+	require.NoError(t, os.WriteFile(plan, saved, 0600))
+	raw, _ := integration.SupportedDBs(test.chaindata, checkCache)
+	producer := raw["leveldb-fsh"]
+	names := producer.Names()
+	require.NotEmpty(t, names)
+	db, err := producer.OpenDB(names[0])
+	require.NoError(t, err)
+	id, err := db.Get(integration.FlushIDKey)
+	require.NoError(t, err)
+	require.NotEmpty(t, id)
+	require.NoError(t, errors.Join(db.Put(integration.FlushIDKey, []byte{flushable.DirtyPrefix, 1}), db.Close()))
+	require.ErrorContains(t, transformDBs(test.cfg), "dirty state")
+	checkBlocked()
+	db, err = producer.OpenDB(names[0])
+	require.NoError(t, err)
+	require.NoError(t, errors.Join(db.Put(integration.FlushIDKey, id), db.Close()))
+	require.True(t, test.requireFinishes())
 }
 
 func TestTransformFinalCleanup(t *testing.T) {
