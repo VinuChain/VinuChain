@@ -8,6 +8,7 @@ import (
 	"github.com/ethereum/go-ethereum/log"
 
 	"github.com/Fantom-foundation/go-opera/inter"
+	"github.com/Fantom-foundation/go-opera/utils/rlpstore"
 )
 
 // SetTx stores non-event transaction.
@@ -20,6 +21,11 @@ func (s *Store) GetTx(txid common.Hash) *types.Transaction {
 	tx, _ := s.rlp.Get(s.table.Txs, txid.Bytes(), &types.Transaction{}).(*types.Transaction)
 
 	return tx
+}
+
+// ReadTx returns lookup errors to the offline trace commands.
+func (s *Store) ReadTx(txid common.Hash) (*types.Transaction, error) {
+	return rlpstore.Read[types.Transaction](s.table.Txs, txid.Bytes())
 }
 
 func (s *Store) GetBlockTxs(n idx.Block, block inter.Block, getEventPayload func(hash.Event) *inter.EventPayload) types.Transactions {

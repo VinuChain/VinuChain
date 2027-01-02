@@ -1,6 +1,7 @@
 package launcher
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"errors"
@@ -30,6 +31,24 @@ import (
 )
 
 const maxImportStreamSize = 600 * 1024 * 1024
+
+// ok is false only at a clean end of input, checked with Peek before each
+// record. The limit can't look like the end of the file, because every
+// record gets a new one. A file cut exactly between two records can't be
+// told apart from a complete one: see the import commands' help.
+func nextRLPRecord(buffered *bufio.Reader, stream *rlp.Stream, recordLimit uint64, target interface{}) (ok bool, err error) {
+	if _, err := buffered.Peek(1); err != nil {
+		if err == io.EOF {
+			return false, nil
+		}
+		return false, err
+	}
+	stream.Reset(buffered, recordLimit)
+	if err := stream.Decode(target); err != nil {
+		return false, err
+	}
+	return true, nil
+}
 
 func importEvm(ctx *cli.Context) error {
 	if len(ctx.Args()) < 1 {
@@ -74,8 +93,13 @@ func importEvmFile(fn string, gdb *gossip.Store) error {
 }
 
 func importEvents(ctx *cli.Context) error {
-	if len(ctx.Args()) < 1 {
-		utils.Fatalf("This command requires an argument.")
+	if len(ctx.Args()) == 0 {
+		return errors.New("import events requires at least one filename")
+	}
+	for _, fn := range ctx.Args() {
+		if fn == "" {
+			return errors.New("import events requires a nonempty filename for each input")
+		}
 	}
 
 	// avoid P2P interaction, API calls and events emitting
@@ -169,73 +193,102 @@ func importEventsFile(srv *gossip.Service, fn string) error {
 		defer func() { _ = reader.(*gzip.Reader).Close() }()
 	}
 
+	buffered := bufio.NewReader(reader)
+
 	// Check file version and header
-	if err := checkEventsFileHeader(reader); err != nil {
+	if err := checkEventsFileHeader(buffered); err != nil {
 		return err
 	}
 
-	stream := rlp.NewStream(reader, maxImportStreamSize)
-
 	start := time.Now()
-	last := hash.Event{}
-
-	batch := make(inter.EventPayloads, 0, 8*1024)
-	batchSize := 0
-	maxBatchSize := 8 * 1024 * 1024
-	epoch := idx.Epoch(0)
-	txs := 0
-	events := 0
-
-	processBatch := func() error {
-		if batch.Len() == 0 {
-			return nil
-		}
+	processBatch := func(batch inter.EventPayloads) (hash.Event, error) {
 		done := make(chan struct{})
 		err := srv.DagProcessor().Enqueue("", batch.Bases(), true, nil, func() {
 			done <- struct{}{}
 		})
 		if err != nil {
-			return err
+			return hash.Event{}, err
 		}
 		<-done
-		last = batch[batch.Len()-1].ID()
+		return batch[batch.Len()-1].ID(), nil
+	}
+
+	events, txs, last, err := importEventRecords(buffered, maxImportStreamSize, interrupt, 8*1024*1024, processBatch)
+	if err != nil {
+		return err
+	}
+	srv.WaitBlockEnd()
+	if err := eventImportInterrupt(interrupt, events); err != nil {
+		return err
+	}
+	log.Info("Events submitted for processing", "file", fn, "lastSubmitted", last.String(), "submitted", events, "submittedTxs", txs, "elapsed", common.PrettyDuration(time.Since(start)))
+
+	return nil
+}
+
+func eventImportInterrupt(interrupt <-chan os.Signal, submitted int) error {
+	select {
+	case <-interrupt:
+		return fmt.Errorf("interrupted after submitting %d event(s)", submitted)
+	default:
+		return nil
+	}
+}
+
+// importEventRecords groups RLP records by epoch and size. The counts include
+// only batches for which processBatch returned success. The processor can
+// reject, deduplicate or buffer individual events in those batches, so these
+// are counts of submissions and say nothing about persistence.
+func importEventRecords(buffered *bufio.Reader, recordLimit uint64, interrupt <-chan os.Signal, maxBatchSize int, processBatch func(inter.EventPayloads) (hash.Event, error)) (events, txs int, last hash.Event, err error) {
+	stream := rlp.NewStream(nil, 0)
+	batch := make(inter.EventPayloads, 0, 8*1024)
+	batchSize := 0
+	epoch := idx.Epoch(0)
+
+	flush := func() error {
+		if batch.Len() == 0 {
+			return nil
+		}
+		newLast, ferr := processBatch(batch)
+		if ferr != nil {
+			return ferr
+		}
+		last = newLast
+		events += batch.Len()
+		for _, e := range batch {
+			txs += e.Txs().Len()
+		}
 		batch = batch[:0]
 		batchSize = 0
 		return nil
 	}
 
 	for {
-		select {
-		case <-interrupt:
-			return fmt.Errorf("interrupted")
-		default:
+		if err := eventImportInterrupt(interrupt, events); err != nil {
+			return events, txs, last, err
 		}
 		e := new(inter.EventPayload)
-		err = stream.Decode(e)
-		if err == io.EOF {
-			err = processBatch()
-			if err != nil {
-				return err
-			}
-			break
+		ok, decErr := nextRLPRecord(buffered, stream, recordLimit, e)
+		if decErr != nil {
+			return events, txs, last, fmt.Errorf("after submitting %d event(s): %w", events, decErr)
 		}
-		if err != nil {
-			return err
+		if err := eventImportInterrupt(interrupt, events); err != nil {
+			return events, txs, last, err
+		}
+		if !ok {
+			if ferr := flush(); ferr != nil {
+				return events, txs, last, fmt.Errorf("after submitting %d event(s): %w", events, ferr)
+			}
+			// An interrupt during the last callback has no next iteration.
+			return events, txs, last, eventImportInterrupt(interrupt, events)
 		}
 		if e.Epoch() != epoch || batchSize >= maxBatchSize {
-			err = processBatch()
-			if err != nil {
-				return err
+			if ferr := flush(); ferr != nil {
+				return events, txs, last, fmt.Errorf("after submitting %d event(s): %w", events, ferr)
 			}
 		}
 		epoch = e.Epoch()
 		batch = append(batch, e)
 		batchSize += 1024 + e.Size()
-		txs += e.Txs().Len()
-		events++
 	}
-	srv.WaitBlockEnd()
-	log.Info("Events import is finished", "file", fn, "last", last.String(), "imported", events, "txs", txs, "elapsed", common.PrettyDuration(time.Since(start)))
-
-	return nil
 }

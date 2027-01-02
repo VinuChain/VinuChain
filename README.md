@@ -133,6 +133,49 @@ Specify your public IP for better connectivity. Ensure TCP/UDP p2p port (5050 by
 $ opera --nat extip:1.2.3.4
 ```
 
+### Transaction trace commands
+
+Stop the node before working on its databases. Export a backup and check the
+command's exit status and trace count before deleting any traces. Recreating
+traces requires the historical state for those blocks.
+
+```shell
+$ opera --datadir /path/to/datadir export txtraces backup.gz 100 200
+$ opera --datadir /path/to/datadir delete txtraces 100 200
+$ opera --datadir /path/to/datadir import txtraces backup.gz
+```
+
+Both block numbers are inclusive. Deletion requires both. For export, omit
+the last block to continue through the latest block or omit both to copy the
+entire trace store, including imported traces unrelated to a block. A range
+selects only transactions in those blocks, even if it spans the entire chain.
+Block zero has no transactions. A later end is capped at the latest block.
+Ranged exports and deletions skip missing blocks and report the count. They
+skip absent traces, preserve empty values on export and stop on corrupt or
+inconsistent references. If deletion fails, traces from earlier blocks and
+some traces from the reported block may already be gone. Fix the error and
+rerun the same range, or restore the backup. Import replaces traces with
+matching transaction hashes, including earlier entries in the file.
+
+Export to a new regular file, an existing named pipe or a device. Use a unique
+filename. If the filesystem reports hard links as unsupported, a concurrent
+writer can lose its file between the final check and rename. An interrupted
+export may leave an incomplete `.partial` or `.partial.gz` file. If naming a
+complete export fails, import it directly from the recovery path in the error.
+A cleanup warning means both names refer to the same file. Remove the extra
+name without editing it. A directory sync error or an unsupported sync warning
+means the file is complete but its name may not survive a power loss. Verify
+the backup before deleting traces. Pipes and devices receive output directly
+and can contain incomplete data on failure.
+
+Keep the input file unchanged during import. The 600 MiB limit applies to each
+encoded record before compression. Trace export refuses larger records because
+they cannot be imported. For traces and events, compare record counts with
+the export. A plain file cut between records can look complete. A `.gz` suffix
+enables gzip and detects a missing trailer. The `import events` count reports
+records submitted for processing. The node may reject duplicates or invalid
+events, or keep events buffered. The count cannot confirm how many it stored.
+
 ## Dev
 
 ### Running testnet

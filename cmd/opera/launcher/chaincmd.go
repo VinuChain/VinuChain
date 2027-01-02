@@ -23,26 +23,32 @@ var (
 	importCommand = cli.Command{
 		Name:      "import",
 		Usage:     "Import a blockchain file",
-		ArgsUsage: "<filename> (<filename 2> ... <filename N>) [check=false]",
+		ArgsUsage: "<subcommand> <filename> [<filename> ...]",
 		Category:  "MISCELLANEOUS COMMANDS",
 		Description: `
     opera import events
 
-The import command imports events from an RLP-encoded files.
-Events are fully verified by default, unless overridden by check=false flag.`,
+Use 'opera import events', 'opera import evm' or 'opera import txtraces'.
+See the subcommand help for input formats and progress reporting.`,
 
 		Subcommands: []cli.Command{
 			{
 				Action:    utils.MigrateFlags(importEvents),
 				Name:      "events",
 				Usage:     "Import blockchain events",
-				ArgsUsage: "<filename> (<filename 2> ... <filename N>)",
+				ArgsUsage: "<filename> [<filename> ...]",
 				Flags: []cli.Flag{
 					DataDirFlag,
 				},
 				Description: `
-The import command imports events from RLP-encoded files.
-Events are fully verified by default, unless overridden by --check=false flag.`,
+Submit events from RLP-encoded files to the node for validation. The submitted
+count covers records in completed batches and can include duplicate, rejected
+or still-buffered events. It does not confirm how many events the node stored.
+Read, decode and enqueue errors stop the command. Once the header is read,
+errors report how many records were submitted from that file.
+A plain file cut exactly between events can look complete. Compare the
+submitted count with the export count to check the number of records read.
+A .gz file also detects a missing gzip trailer.`,
 			},
 			{
 				Action:    utils.MigrateFlags(importEvm),
@@ -68,7 +74,13 @@ The import command imports EVM storage (trie nodes, code, preimages) from files.
 				Description: `
     opera import txtraces
 
-The import command imports transaction traces and replaces the old ones with traces from a file.`,
+Supply exactly one nonempty filename. Keep the file unchanged during import.
+Imported traces replace entries with matching transaction hashes, including
+earlier entries in the file. Each encoded record may be at most 600 MiB.
+Read, decode and write errors stop the import. During record processing, the
+error includes the count already written. A plain file cut exactly between
+traces can look complete. Compare the import and export counts, or use .gz
+to detect a missing gzip trailer.`,
 			},
 		},
 	}
@@ -134,18 +146,32 @@ Requires a first argument of the DB directory to write to.
 			{
 				Name:      "txtraces",
 				Usage:     "Export stored transaction traces",
-				ArgsUsage: "<filename> [<blockFrom> <blockTo>]",
+				ArgsUsage: "<filename> [<blockFrom> [<blockTo>]]",
 				Action:    utils.MigrateFlags(exportTxTraces),
 				Flags: []cli.Flag{
 					DataDirFlag,
 				},
 				Description: `
-    opera export txtraces
+    opera export txtraces traces.gz 100 200
 
-Requires a first argument of the file to write to.
-Optional second and third arguments control the first and
-last block to export transaction traces from. If the file ends with .gz, the output will
-be gzipped.
+Choose a new regular file or an existing named pipe or device. A .gz suffix
+enables gzip compression. Without bounds, export all stored traces, including
+unrelated imports. With bounds, export only traces for transactions in the
+specified blocks. Block zero has no transactions. Bounds are inclusive.
+A missing or later end defaults to the latest block. Ranges skip missing
+blocks and report the number skipped. A trace record over the 600 MiB import
+limit stops the export.
+
+Do not write to the same destination concurrently. When the filesystem
+reports hard links as unsupported, another writer can create a file between
+the final check and the rename and have its file overwritten.
+
+An interruption can leave an incomplete .partial or .partial.gz file. If the
+final link or rename fails, import the complete file from the reported path.
+If only temporary-file cleanup fails, both names refer to the same complete
+file. Remove the extra name without editing it. If directory sync fails or is
+unsupported, verify the backup before deleting traces. Pipes and devices
+receive output directly and may contain partial data on failure.
 `,
 			},
 		},
@@ -160,16 +186,20 @@ be gzipped.
 			{
 				Name:      "txtraces",
 				Usage:     "Delete transaction traces",
-				ArgsUsage: "[<blockFrom> <blockTo>]",
+				ArgsUsage: "<blockFrom> <blockTo>",
 				Action:    utils.MigrateFlags(deleteTxTraces),
 				Flags: []cli.Flag{
 					DataDirFlag,
 				},
 				Description: `
-    opera delete txtraces
+    opera delete txtraces 100 200
 
-Optional first and second arguments control the first and
-last block to delete transaction traces from.
+Supply both block numbers in increasing or equal order. Both are included.
+The command caps the end at the latest block and reports missing blocks.
+Deletion can stop partway through a block. Traces from earlier blocks and
+some traces from the reported block may already be gone. After fixing the
+error, rerun the range or restore a backup. Use 'opera export txtraces'
+first to keep a copy. Recreating traces requires the historical state.
 `,
 			},
 		},
