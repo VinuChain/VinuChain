@@ -26,7 +26,7 @@ import (
 //     epoch entry on first access; RPC traffic must not slowly bloat the
 //     StakesMap with empty entries keyed by every address ever queried.
 //   - Obtains epoch, rules, and prevEpochState directly from the store.
-//   - Runs the four SFC/payback-proxy StaticCalls against the caller-supplied
+//   - Runs the five SFC/payback-proxy StaticCalls against the caller-supplied
 //     EVM, which the caller has primed against a specific sealed block.
 //
 // Returns zero (not an error) for the zero address, for networks where

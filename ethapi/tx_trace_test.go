@@ -4,7 +4,11 @@ import (
 	"context"
 	"errors"
 	"math/big"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/rawdb"
@@ -12,8 +16,10 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/stretchr/testify/require"
 
 	"github.com/Fantom-foundation/go-opera/evmcore"
 	"github.com/Fantom-foundation/go-opera/txtrace"
@@ -45,7 +51,7 @@ func TestFilterWorker_PropagatesBlockError(t *testing.T) {
 	results := make(chan txtrace.ActionTrace, 1)
 	errCh := make(chan error, 1)
 
-	filterWorker(0, api, context.Background(), blocks, results, nil, nil, errCh)
+	filterWorker(0, api, context.Background(), nil, blocks, results, nil, nil, errCh)
 	close(results)
 
 	select {
@@ -55,6 +61,284 @@ func TestFilterWorker_PropagatesBlockError(t *testing.T) {
 		}
 	default:
 		t.Fatal("filterWorker swallowed the BlockByNumber error: errCh is empty")
+	}
+}
+
+// crashingBackend crashes in BlockByNumber.
+type crashingBackend struct{ Backend }
+
+func (crashingBackend) BlockByNumber(context.Context, rpc.BlockNumber) (*evmcore.EvmBlock, error) {
+	panic("damaged entry")
+}
+
+// A crashed worker must return an error, and must log where it crashed.
+func TestFilterWorkerCrash(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		records []*log.Record
+	)
+	defer log.Root().SetHandler(log.Root().GetHandler())
+	log.Root().SetHandler(log.FuncHandler(func(r *log.Record) error {
+		mu.Lock()
+		defer mu.Unlock()
+		records = append(records, r)
+		return nil
+	}))
+
+	blocks := make(chan rpc.BlockNumber, 1)
+	blocks <- 42
+	close(blocks)
+	errCh := make(chan error, 1)
+	filterWorker(3, &PublicTxTraceAPI{b: crashingBackend{}}, context.Background(), nil, blocks, nil, nil, nil, errCh)
+
+	require.Len(t, errCh, 1)
+	require.EqualError(t, <-errCh, "trace_filter worker crashed")
+	// other goroutines can still log, so read the records under the lock
+	var crashes []*log.Record
+	mu.Lock()
+	for _, r := range records {
+		if strings.HasPrefix(r.Msg, "trace_filter worker crashed") {
+			crashes = append(crashes, r)
+		}
+	}
+	mu.Unlock()
+	require.Len(t, crashes, 1)
+	require.Equal(t, log.LvlError, crashes[0].Lvl)
+	require.Contains(t, crashes[0].Msg, "damaged entry")
+	require.Contains(t, crashes[0].Msg, "crashingBackend.BlockByNumber")
+	require.Equal(t, []interface{}{"worker", 3, "block", int64(42)}, crashes[0].Ctx)
+}
+
+// A cancelled request must not read any more blocks.
+func TestFilterWorkerCancelled(t *testing.T) {
+	blocks := make(chan rpc.BlockNumber, 1)
+	blocks <- 42
+	close(blocks)
+	errCh := make(chan error, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	// blockErrBackend would return its own error if it were asked for the block
+	filterWorker(0, &PublicTxTraceAPI{b: &blockErrBackend{err: errors.New("block read")}}, ctx, nil, blocks, nil, nil, nil, errCh)
+
+	require.Len(t, errCh, 1)
+	require.ErrorIs(t, <-errCh, context.Canceled)
+}
+
+// cachedBlockBackend has one block with one transaction and its saved trace.
+// Reading the trace cancels the request.
+type cachedBlockBackend struct {
+	Backend
+	block  *evmcore.EvmBlock
+	cancel context.CancelFunc
+}
+
+func (b *cachedBlockBackend) BlockByNumber(context.Context, rpc.BlockNumber) (*evmcore.EvmBlock, error) {
+	return b.block, nil
+}
+func (b *cachedBlockBackend) CurrentBlock() *evmcore.EvmBlock  { return b.block }
+func (b *cachedBlockBackend) ChainConfig() *params.ChainConfig { return params.TestChainConfig }
+func (b *cachedBlockBackend) GetBlockContext(_ *evmcore.EvmHeader) vm.BlockContext {
+	return vm.BlockContext{}
+}
+func (b *cachedBlockBackend) TxTraceByHash(context.Context, common.Hash) (*[]txtrace.ActionTrace, error) {
+	b.cancel()
+	return &[]txtrace.ActionTrace{{}}, nil
+}
+
+// A worker that waits to hand over a trace must stop when the request is
+// cancelled.
+func TestFilterWorkerCancelledWhileSending(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	block := &evmcore.EvmBlock{
+		EvmHeader:    evmcore.EvmHeader{Number: big.NewInt(42)},
+		Transactions: types.Transactions{types.NewTransaction(0, common.Address{}, common.Big0, 21000, common.Big1, nil)},
+	}
+	blocks := make(chan rpc.BlockNumber, 1)
+	blocks <- 42
+	close(blocks)
+	errCh := make(chan error, 1)
+	// nobody receives the results
+	results, done := make(chan txtrace.ActionTrace), make(chan struct{})
+	go func() {
+		defer close(done)
+		filterWorker(0, &PublicTxTraceAPI{b: &cachedBlockBackend{block: block, cancel: cancel}}, ctx, nil, blocks,
+			results, nil, nil, errCh)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		select { // release the worker, if it is still sending
+		case <-results:
+		case <-done:
+		case <-time.After(time.Second):
+		}
+		t.Fatal("the worker did not stop when the request was cancelled")
+	}
+
+	require.Len(t, errCh, 1)
+	require.ErrorIs(t, <-errCh, context.Canceled)
+}
+
+// A stopped worker must not read the blocks that are still queued.
+func TestFilterWorkerStopped(t *testing.T) {
+	blocks := make(chan rpc.BlockNumber, 1)
+	blocks <- 42
+	close(blocks)
+	errCh := make(chan error, 1)
+	stop := make(chan struct{})
+	close(stop)
+	// blockErrBackend would return an error if it were asked for the block
+	filterWorker(0, &PublicTxTraceAPI{b: &blockErrBackend{err: errors.New("block read")}}, context.Background(), stop,
+		blocks, nil, nil, nil, errCh)
+
+	require.Empty(t, errCh)
+}
+
+func filterRange(ctx context.Context, b Backend, from, to rpc.BlockNumber) (*[]txtrace.ActionTrace, error) {
+	fromBlock, toBlock := rpc.BlockNumberOrHashWithNumber(from), rpc.BlockNumberOrHashWithNumber(to)
+	return NewPublicTxTraceAPI(b).Filter(ctx, FilterArgs{FromBlock: &fromBlock, ToBlock: &toBlock})
+}
+
+// contextBackend runs a function for each block that is read.
+type contextBackend struct {
+	Backend
+	read func(context.Context, rpc.BlockNumber) error
+}
+
+func (b contextBackend) BlockByNumber(ctx context.Context, n rpc.BlockNumber) (*evmcore.EvmBlock, error) {
+	return nil, b.read(ctx, n)
+}
+
+// Once a block fails, trace_filter must cancel the other workers, and none of
+// them may go on with the rest of the range.
+func TestFilterStopsAfterAnError(t *testing.T) {
+	defer func(count func() int) { filterWorkerCount = count }(filterWorkerCount)
+	filterWorkerCount = func() int { return 2 }
+
+	var read atomic.Int64
+	wantErr := errors.New("db unavailable")
+	sibling := make(chan struct{})
+	got, err := filterRange(context.Background(), contextBackend{read: func(ctx context.Context, n rpc.BlockNumber) error {
+		read.Add(1)
+		switch n {
+		case 1: // fails while the other worker is busy
+			select {
+			case <-sibling:
+			case <-time.After(10 * time.Second):
+				t.Error("the other worker did not start")
+			}
+			return wantErr
+		case 2:
+			close(sibling)
+			select {
+			case <-ctx.Done():
+			case <-time.After(10 * time.Second):
+				t.Error("the other worker was not cancelled")
+			}
+		}
+		return nil
+	}}, 1, 1000)
+
+	require.ErrorIs(t, err, wantErr)
+	require.Nil(t, got)
+	require.Equal(t, int64(2), read.Load())
+}
+
+// A request cancelled during its last block has no complete answer.
+func TestFilterCancelledInTheLastBlock(t *testing.T) {
+	for _, count := range []uint{0, 10} {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		from := rpc.BlockNumberOrHashWithNumber(1)
+		got, err := NewPublicTxTraceAPI(contextBackend{read: func(context.Context, rpc.BlockNumber) error {
+			cancel()
+			return nil
+		}}).Filter(ctx, FilterArgs{FromBlock: &from, ToBlock: &from, Count: count})
+
+		require.ErrorIs(t, err, context.Canceled, "count %d", count)
+		require.Nil(t, got, "count %d", count)
+	}
+}
+
+// secondBlockFails has a saved trace in its first block and no second block.
+type secondBlockFails struct{ *cachedBlockBackend }
+
+func (b secondBlockFails) BlockByNumber(_ context.Context, n rpc.BlockNumber) (*evmcore.EvmBlock, error) {
+	if n > 1 {
+		return nil, errors.New("block read")
+	}
+	return b.block, nil
+}
+
+// Once the count is reached, trace_filter must not read further blocks.
+func TestFilterStopsAtTheCount(t *testing.T) {
+	block := &evmcore.EvmBlock{
+		EvmHeader:    evmcore.EvmHeader{Number: big.NewInt(42)},
+		Transactions: types.Transactions{types.NewTransaction(0, common.Address{}, common.Big0, 21000, common.Big1, nil)},
+	}
+	from, to := rpc.BlockNumberOrHashWithNumber(1), rpc.BlockNumberOrHashWithNumber(2)
+	api := NewPublicTxTraceAPI(secondBlockFails{&cachedBlockBackend{block: block, cancel: func() {}}})
+
+	traces, err := api.Filter(context.Background(), FilterArgs{FromBlock: &from, ToBlock: &to, Count: 1})
+
+	require.NoError(t, err)
+	require.Len(t, *traces, 1)
+}
+
+// An empty address list filters nothing, with or without a count.
+func TestFilterEmptyAddressLists(t *testing.T) {
+	block := &evmcore.EvmBlock{
+		EvmHeader:    evmcore.EvmHeader{Number: big.NewInt(1)},
+		Transactions: types.Transactions{types.NewTransaction(0, common.Address{}, common.Big0, 21000, common.Big1, nil)},
+	}
+	number := rpc.BlockNumberOrHashWithNumber(1)
+	api := NewPublicTxTraceAPI(&cachedBlockBackend{block: block, cancel: func() {}})
+	for _, count := range []uint{0, 10} {
+		empty := []common.Address{}
+		traces, err := api.Filter(context.Background(), FilterArgs{
+			FromBlock: &number, ToBlock: &number, Count: count, FromAddress: &empty, ToAddress: &empty,
+		})
+
+		require.NoError(t, err, "count %d", count)
+		require.Len(t, *traces, 1, "count %d", count)
+	}
+}
+
+// An address list filters the sender or the recipient; an empty one nothing.
+func TestMatchesAddresses(t *testing.T) {
+	sender, recipient := common.Address{1}, common.Address{2}
+	none := map[common.Address]struct{}{}
+	from := map[common.Address]struct{}{sender: {}}
+	to := map[common.Address]struct{}{recipient: {}}
+
+	call := &txtrace.ActionTrace{Action: &txtrace.AddressAction{From: &sender, To: &recipient}}
+	noSender := &txtrace.ActionTrace{Action: &txtrace.AddressAction{To: &recipient}}
+	noRecipient := &txtrace.ActionTrace{Action: &txtrace.AddressAction{From: &sender}}
+	noAction := &txtrace.ActionTrace{}
+
+	for _, test := range []struct {
+		name     string
+		trace    *txtrace.ActionTrace
+		from, to map[common.Address]struct{}
+		want     bool
+	}{
+		{"no lists", call, nil, nil, true},
+		{"empty lists", call, none, none, true},
+		{"from", call, from, nil, true},
+		{"other sender", call, to, nil, false},
+		{"to", call, nil, to, true},
+		{"other recipient", call, nil, from, false},
+		{"both", call, from, to, true},
+		{"only the sender", call, from, from, false},
+		{"only the recipient", call, to, to, false},
+		{"no sender", noSender, from, nil, false},
+		{"no recipient", noRecipient, nil, to, false},
+		{"no action, no lists", noAction, nil, nil, true},
+		{"no action, from", noAction, from, nil, false},
+		{"no action, to", noAction, nil, to, false},
+	} {
+		require.Equal(t, test.want, matchesAddresses(test.trace, test.from, test.to), test.name)
 	}
 }
 

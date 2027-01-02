@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"math/big"
 	"runtime"
+	"runtime/debug"
 	"sort"
 	"sync"
 	"time"
@@ -53,6 +54,13 @@ func NewPublicTxTraceAPI(b Backend) *PublicTxTraceAPI {
 	return &PublicTxTraceAPI{b}
 }
 
+// ReplayTxTimeout limits the replay of one transaction. It is a variable so that
+// tests can shorten it.
+var ReplayTxTimeout = 5 * time.Second
+
+// errReplayCutOff means that a replay was stopped before the transaction ended.
+var errReplayCutOff = errors.New("timeout when replaying tx")
+
 // traceTx executes a single transaction with the trace logger enabled.
 func (s *PublicTxTraceAPI) traceTx(
 	ctx context.Context, blockCtx vm.BlockContext, msg types.Message,
@@ -65,8 +73,9 @@ func (s *PublicTxTraceAPI) traceTx(
 	cfg.Tracer = txTracer
 	cfg.NoBaseFee = true
 
+	request := ctx
 	var cancel context.CancelFunc
-	ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
+	ctx, cancel = context.WithTimeout(ctx, ReplayTxTimeout)
 	defer cancel()
 
 	txTracer.SetTx(tx.Hash())
@@ -96,6 +105,22 @@ func (s *PublicTxTraceAPI) traceTx(
 	txTracer.ProcessTx()
 	traceActions := txTracer.GetTraceActions()
 	state.Finalise(true)
+	// The state treats a failed read as empty. Don't report what follows from
+	// that as a mismatch with the receipt.
+	if stateErr := state.Error(); stateErr != nil {
+		return nil, stateErr
+	}
+	// A transaction that was cut off leaves a wrong state for the ones after it.
+	if ctx.Err() != nil {
+		// The request ended: the client left or its time limit passed, and the
+		// caller gets that error. No reason to warn.
+		logCutOff := log.Warn
+		if request.Err() != nil {
+			logCutOff = log.Debug
+		}
+		logCutOff("Replay of a transaction was cut off", "txHash", tx.Hash().String(), "err", ctx.Err())
+		return nil, errReplayCutOff
+	}
 	if err != nil {
 		errTrace := txtrace.GetErrorTraceFromMsg(&msg, block.Hash, *block.Number, tx.Hash(), index, err)
 		at := []txtrace.ActionTrace{*errTrace}
@@ -104,10 +129,6 @@ func (s *PublicTxTraceAPI) traceTx(
 			return nil, fmt.Errorf("state mismatch replaying tx %s: failed but receipt shows success", tx.Hash().String())
 		}
 		return &at, nil
-	}
-	if vmenv.Cancelled() {
-		log.Warn("EVM was canceled due to timeout when replaying transaction", "txHash", tx.Hash().String())
-		return nil, fmt.Errorf("timeout when replaying tx")
 	}
 	if result != nil && result.Err != nil {
 		if len(*traceActions) == 0 {
@@ -208,6 +229,18 @@ func (s *PublicTxTraceAPI) traceBlock(ctx context.Context, block *evmcore.EvmBlo
 					}
 				} else {
 					txTraces, err := s.traceTx(ctx, blockCtx, msg, stateDB, block, tx, index, receipts[i].Status, s.b.ChainConfig())
+					// the state treats a failed read as empty, so the traces would be wrong
+					if stateErr := stateDB.Error(); stateErr != nil {
+						return nil, fmt.Errorf("cannot replay tx %s: %w", tx.Hash().String(), stateErr)
+					}
+					// A request that ends during a replay cuts it off, and the
+					// transactions after it run on the wrong state.
+					if ctxErr := ctx.Err(); ctxErr != nil {
+						return nil, fmt.Errorf("cannot replay tx %s: %w", tx.Hash().String(), ctxErr)
+					}
+					if errors.Is(err, errReplayCutOff) {
+						return nil, fmt.Errorf("cannot replay tx %s: %w", tx.Hash().String(), err)
+					}
 					if err != nil {
 						log.Debug("Cannot get transaction trace", "txHash", tx.Hash().String(), "err", err.Error())
 						callTrace.AddTrace(txtrace.GetErrorTraceFromMsg(&msg, block.Hash, *block.Number, tx.Hash(), index, err))
@@ -236,6 +269,10 @@ func (s *PublicTxTraceAPI) traceBlock(ctx context.Context, block *evmcore.EvmBlo
 				vmConfig.Tracer = nil
 				vmenv := vm.NewEVM(blockCtx, evmcore.NewEVMTxContext(msg), stateDB, s.b.ChainConfig(), vmConfig)
 				res, applyErr := evmcore.ApplyMessage(vmenv, msg, new(evmcore.GasPool).AddGas(msg.Gas()), big.NewInt(0))
+				stateDB.Finalise(true)
+				if stateErr := stateDB.Error(); stateErr != nil {
+					return nil, fmt.Errorf("cannot replay tx %s: %w", tx.Hash().String(), stateErr)
+				}
 				failed := applyErr != nil
 				if applyErr != nil {
 					log.Error("Cannot replay transaction", "txHash", tx.Hash().String(), "err", applyErr.Error())
@@ -244,7 +281,6 @@ func (s *PublicTxTraceAPI) traceBlock(ctx context.Context, block *evmcore.EvmBlo
 					failed = true
 					log.Debug("Error replaying transaction", "txHash", tx.Hash().String(), "err", res.Err.Error())
 				}
-				stateDB.Finalise(true)
 				if (failed && receipts[i].Status == 1) || (!failed && receipts[i].Status == 0) {
 					log.Error("State mismatch replaying tx without trace", "txHash", tx.Hash().String())
 					return nil, fmt.Errorf("state mismatch replaying tx %s", tx.Hash().String())
@@ -414,10 +450,7 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 	}
 
 	if args.Count == 0 {
-		workerCount := runtime.NumCPU() / 2
-		if workerCount < 1 {
-			workerCount = 1
-		}
+		workerCount := filterWorkerCount()
 		blocks := make(chan rpc.BlockNumber, workerCount)
 		results := make(chan txtrace.ActionTrace, workerCount*64)
 
@@ -427,6 +460,12 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 		go func() {
 			defer close(blocks)
 			for i := fromBlock; i <= toBlock; i++ {
+				// select picks at random when both are ready
+				select {
+				case <-stopProducer:
+					return
+				default:
+				}
 				select {
 				case blocks <- i:
 				case <-stopProducer:
@@ -435,6 +474,13 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 			}
 		}()
 
+		var stopOnce sync.Once
+		stopAll := func() { stopOnce.Do(func() { close(stopProducer) }) }
+
+		// cancelled when a worker fails, so that the others stop too
+		workerCtx, cancelWorkers := context.WithCancel(ctx)
+		defer cancelWorkers()
+
 		workerErrCh := make(chan error, workerCount)
 		var wg sync.WaitGroup
 		for w := 0; w < workerCount; w++ {
@@ -442,17 +488,16 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 			wId := w
 			go func() {
 				defer wg.Done()
-				defer func() {
-					if r := recover(); r != nil {
-						log.Error("filterWorker panicked", "worker", wId, "recover", r)
-					}
-				}()
-				filterWorker(wId, s, ctx, blocks, results, fromAddresses, toAddresses, workerErrCh)
+				filterWorker(wId, s, workerCtx, stopProducer, blocks, results, fromAddresses, toAddresses, workerErrCh)
+				// The request fails if any worker failed, so don't replay the rest.
+				// Errors are only read after all workers are done. The first one
+				// was sent before the others were cancelled.
+				if len(workerErrCh) > 0 {
+					stopAll()
+					cancelWorkers()
+				}
 			}()
 		}
-
-		var stopOnce sync.Once
-		stopAll := func() { stopOnce.Do(func() { close(stopProducer) }) }
 
 		var wgResult sync.WaitGroup
 		wgResult.Add(1)
@@ -479,7 +524,6 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 				mainErr = err
 			}
 		}
-
 		sort.SliceStable(callTrace.Actions, func(i, j int) bool {
 			bi := callTrace.Actions[i].BlockNumber.Uint64()
 			bj := callTrace.Actions[j].BlockNumber.Uint64()
@@ -509,39 +553,26 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 					break
 				}
 				for _, trace := range *traces {
-					if traceAdded < args.Count {
-						addTrace := true
-						if args.FromAddress != nil || args.ToAddress != nil {
-							if args.FromAddress != nil {
-								if trace.Action.From == nil {
-									addTrace = false
-								} else if _, ok := fromAddresses[*trace.Action.From]; !ok {
-									addTrace = false
-								}
-							}
-							if args.ToAddress != nil {
-								if trace.Action.To == nil {
-									addTrace = false
-								} else if _, ok := toAddresses[*trace.Action.To]; !ok {
-									addTrace = false
-								}
-							}
+					if matchesAddresses(&trace, fromAddresses, toAddresses) {
+						if traceCount >= args.After {
+							callTrace.AddTrace(&trace)
+							traceAdded++
 						}
-						if addTrace {
-							if traceCount >= args.After {
-								callTrace.AddTrace(&trace)
-								traceAdded++
-							}
-							traceCount++
+						traceCount++
+						if traceAdded == args.Count {
+							break blocks // don't read blocks that the answer doesn't need
 						}
-					} else {
-						break blocks
 					}
 				}
 			}
 		}
 	}
 
+	// The time can run out inside the last block, which leaves the answer
+	// incomplete.
+	if mainErr == nil {
+		mainErr = ctx.Err()
+	}
 	if mainErr != nil {
 		return nil, mainErr
 	}
@@ -549,16 +580,53 @@ func (s *PublicTxTraceAPI) Filter(ctx context.Context, args FilterArgs) (*[]txtr
 	return &callTrace.Actions, nil
 }
 
-func filterWorker(_ int,
+// filterWorkerCount is the number of blocks that trace_filter replays at once.
+// Tests set it.
+var filterWorkerCount = func() int {
+	if n := runtime.NumCPU() / 2; n > 1 {
+		return n
+	}
+	return 1
+}
+
+func filterWorker(id int,
 	s *PublicTxTraceAPI,
 	ctx context.Context,
+	stop <-chan struct{}, // closed once the rest of the range isn't needed
 	blocks <-chan rpc.BlockNumber,
 	results chan<- txtrace.ActionTrace,
 	fromAddresses map[common.Address]struct{},
 	toAddresses map[common.Address]struct{},
 	errCh chan<- error) {
 
+	var current rpc.BlockNumber
+	defer func() {
+		if r := recover(); r != nil {
+			log.Error(fmt.Sprintf("trace_filter worker crashed: %v\n%s", r, debug.Stack()), "worker", id, "block", current.Int64())
+			// the worker's blocks are missing from the result
+			select {
+			case errCh <- errors.New("trace_filter worker crashed"):
+			default:
+			}
+		}
+	}()
+
 	for i := range blocks {
+		current = i
+		// Skip the queued blocks. Closing stop doesn't interrupt a replay that
+		// runs; a failure also cancels ctx, which does.
+		select {
+		case <-stop:
+			return
+		default:
+		}
+		if err := ctx.Err(); err != nil {
+			select {
+			case errCh <- err:
+			default:
+			}
+			return
+		}
 		block, err := s.b.BlockByNumber(ctx, i)
 		if err != nil {
 			select {
@@ -577,29 +645,41 @@ func filterWorker(_ int,
 				return
 			}
 			for _, trace := range *traces {
-				addTrace := true
-				if len(fromAddresses) > 0 {
-					if trace.Action.From == nil {
-						addTrace = false
-					} else if _, ok := fromAddresses[*trace.Action.From]; !ok {
-						addTrace = false
-					}
-				}
-				if len(toAddresses) > 0 {
-					if trace.Action.To == nil {
-						addTrace = false
-					} else if _, ok := toAddresses[*trace.Action.To]; !ok {
-						addTrace = false
-					}
-				}
-				if addTrace {
+				if matchesAddresses(&trace, fromAddresses, toAddresses) {
 					select {
 					case results <- trace:
 					case <-ctx.Done():
+						select {
+						case errCh <- ctx.Err():
+						default:
+						}
 						return
 					}
 				}
 			}
 		}
 	}
+}
+
+// matchesAddresses returns whether the trace passes the address filters. An
+// empty list filters nothing. A trace without an action passes only when
+// nothing is filtered.
+func matchesAddresses(trace *txtrace.ActionTrace, from, to map[common.Address]struct{}) bool {
+	if len(from) == 0 && len(to) == 0 {
+		return true
+	}
+	if trace.Action == nil {
+		return false
+	}
+	in := func(address *common.Address, list map[common.Address]struct{}) bool {
+		if len(list) == 0 {
+			return true
+		}
+		if address == nil {
+			return false
+		}
+		_, ok := list[*address]
+		return ok
+	}
+	return in(trace.Action.From, from) && in(trace.Action.To, to)
 }
