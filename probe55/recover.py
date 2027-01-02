@@ -206,6 +206,7 @@ def compact(d, timed):
     t = time.time()
     r = subprocess.run([V51, '--datadir', d, '--fakenet=0/1', 'db', 'compact'], capture_output=True, text=True)
     t = time.time() - t
+    say('   memory peak of the largest child so far:', __import__('resource').getrusage(__import__('resource').RUSAGE_CHILDREN).ru_maxrss >> 10, 'MiB')
     stop.set()
     w.join()
     say(f'   db compact: exit {r.returncode}, {t:.0f}s, before {before >> 20} MiB, peak {peak[0] >> 20} MiB, after {size(d) >> 20} MiB, {files(d)} files,',
@@ -378,6 +379,9 @@ if MODE == 'last':   # how long does the cure last?
 if MODE == 'size':
     for rnd in range(1, 6):
         subprocess.run([TOOL, 'load', main_db(live), KEYS, str(rnd)], check=True)
+    say('   other children before:', __import__('resource').getrusage(__import__('resource').RUSAGE_CHILDREN).ru_maxrss >> 10, 'MiB')
+    subprocess.run(['/usr/bin/time', '-v', V51, '--datadir', copy(live, f'{WORK}/t'), '--fakenet=0/1', 'db', 'compact'], stdout=subprocess.DEVNULL, stderr=open('/tmp/tv', 'w'))
+    say('   /usr/bin/time:', [x.strip() for x in open('/tmp/tv') if 'Maximum resident' in x or 'Elapsed' in x])
     compact(live, True)
     n, _ = starts(live, LIMIT, 'after db compact')
     good(live, n, want, 5)

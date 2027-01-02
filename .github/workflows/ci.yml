@@ -17,7 +17,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { mode: disk, keys: 3000000, table: 2048 }
+          - { mode: size, keys: 7000000, table: 2048 }
     steps:
       - uses: actions/checkout@v6
       - uses: actions/checkout@v6
