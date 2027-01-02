@@ -10,6 +10,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -622,6 +623,31 @@ func TestDeleteTracesFailsPartway(t *testing.T) {
 	require.Equal(t, 2, savedTraces(t, store))
 }
 
+func TestDeleteTracesStopsInsideBlock(t *testing.T) {
+	store, db, hashes := newTracesStore(t)
+	defer store.Close()
+	store.SetBlock(1, &inter.Block{Txs: hashes[:2]})
+	db.deleteErr, db.deletesLeft = errors.New("second delete failed"), 1
+
+	err := deleteTraces(store, 1, 1)
+	require.ErrorIs(t, err, db.deleteErr)
+	require.ErrorContains(t, err, "block 1, tx "+hashes[1].Hex()+", after 1 traces")
+	_, present, err := store.TxTraceStore().LookupTx(hashes[0])
+	require.NoError(t, err)
+	require.False(t, present)
+	value, present, err := store.TxTraceStore().LookupTx(hashes[1])
+	require.NoError(t, err)
+	require.True(t, present)
+	require.Equal(t, []byte{2}, value)
+
+	db.deleteErr = nil
+	require.NoError(t, deleteTraces(store, 1, 1))
+	_, present, err = store.TxTraceStore().LookupTx(hashes[1])
+	require.NoError(t, err)
+	require.False(t, present)
+	require.Equal(t, 1, savedTraces(t, store))
+}
+
 // TestDeleteTracesCountsMissingBlocks proves that a block missing from the
 // middle of the range is skipped and counted, not treated as a failure.
 func TestDeleteTracesCountsMissingBlocks(t *testing.T) {
@@ -1012,6 +1038,76 @@ func TestTraceExportFinalizationErrors(t *testing.T) {
 	}
 }
 
+func TestTraceExportFailureWithCompetingFile(t *testing.T) {
+	dir := t.TempDir()
+	fn := filepath.Join(dir, "backup")
+	tmp, err := os.CreateTemp(dir, "*.partial")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tmp.Close() })
+	f := &failingTraceFile{File: tmp, syncErr: errors.New("sync failed")}
+	err = writeTraceFileAndPublish(fn, f, func(w io.Writer) error {
+		require.NoError(t, os.WriteFile(fn, []byte("winner"), 0600))
+		_, err := w.Write([]byte("loser"))
+		return err
+	})
+	require.ErrorIs(t, err, f.syncErr)
+	data, readErr := os.ReadFile(fn)
+	require.NoError(t, readErr)
+	require.Equal(t, "winner", string(data))
+	require.NoFileExists(t, tmp.Name())
+	require.ErrorContains(t, err, "did not publish "+fn)
+}
+
+func TestTraceExportLiteralParent(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	checkTraceExportParent(t, "relative.gz", dir)
+	if runtime.GOOS == "windows" {
+		checkTraceExportParent(t, filepath.VolumeName(dir)+"backup.gz", dir)
+		return
+	}
+	real := filepath.Join(dir, "real")
+	child := filepath.Join(real, "child")
+	require.NoError(t, os.MkdirAll(child, 0700))
+	alias := filepath.Join(dir, "alias")
+	require.NoError(t, os.Symlink(child, alias))
+	// Joining these components would erase the link before the OS sees it.
+	checkTraceExportParent(t, alias+"/../backup.gz", real)
+	require.NoFileExists(t, filepath.Join(dir, "backup.gz"))
+}
+
+func checkTraceExportParent(t *testing.T, fn, dir string) {
+	t.Helper()
+	want, err := os.Stat(dir)
+	require.NoError(t, err)
+	var staged, synced os.FileInfo
+	publish, open := linkOrRenameForExport, openTraceDirectory
+	defer func() { linkOrRenameForExport, openTraceDirectory = publish, open }()
+	linkOrRenameForExport = func(tmp, final string) (bool, error) {
+		parent, _ := filepath.Split(tmp)
+		var err error
+		staged, err = os.Stat(parent)
+		if err != nil {
+			return false, err
+		}
+		return publish(tmp, final)
+	}
+	openTraceDirectory = func(parent string) (traceDirectory, error) {
+		var err error
+		synced, err = os.Stat(parent)
+		if err != nil {
+			return nil, err
+		}
+		return open(parent)
+	}
+	store, _, hashes := newTracesStore(t)
+	defer store.Close()
+	require.NoError(t, exportTraceToFile(fn, store, nil))
+	require.ElementsMatch(t, hashes, exportedTraces(t, filepath.Join(dir, filepath.Base(fn))))
+	require.Equal(t, []bool{true, true}, []bool{os.SameFile(want, staged), os.SameFile(want, synced)},
+		"staging and directory sync must both use the published file's directory")
+}
+
 func TestTraceExportDirectoryErrors(t *testing.T) {
 	openErr := errors.New("directory open failed")
 	syncErr := errors.New("directory sync failed")
@@ -1039,7 +1135,7 @@ func TestTraceExportDirectoryErrors(t *testing.T) {
 			previous := openTraceDirectory
 			t.Cleanup(func() { openTraceDirectory = previous })
 			openTraceDirectory = func(name string) (traceDirectory, error) {
-				require.Equal(t, dir, name)
+				require.Equal(t, dir, filepath.Clean(name))
 				require.FileExists(t, fn)
 				if tc.openErr != nil {
 					return nil, tc.openErr
@@ -1093,7 +1189,7 @@ func TestTraceExportRetainedGzip(t *testing.T) {
 	t.Cleanup(func() { openTraceDirectory = open })
 	directoryErr := errors.New("directory open failed")
 	openTraceDirectory = func(dir string) (traceDirectory, error) {
-		require.Equal(t, filepath.Dir(fn), dir)
+		require.Equal(t, filepath.Dir(fn), filepath.Clean(dir))
 		require.FileExists(t, partial)
 		return nil, directoryErr
 	}
@@ -1237,8 +1333,6 @@ func TestLinkOrRenameIfAbsentKeepsWinner(t *testing.T) {
 	tmp := filepath.Join(dir, "traces.1.partial")
 	require.NoError(t, os.WriteFile(tmp, []byte("the loser"), 0o600))
 
-	// the race: fn is claimed only now, after every check this call could
-	// have made has already passed.
 	require.NoError(t, os.WriteFile(fn, []byte("the winner"), 0o600))
 
 	linked, err := linkOrRenameIfAbsent(tmp, fn)

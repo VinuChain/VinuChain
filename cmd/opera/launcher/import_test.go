@@ -82,23 +82,26 @@ func TestImportEventRecordsCountsOnlyProcessedBatches(t *testing.T) {
 	require.Equal(t, 2, processed, "both batches must have reached processBatch")
 }
 
-// TestImportEventRecordsCountsAllOnSuccess is a sanity check that when every
-// batch succeeds, every event ends up counted, so the fix for overcounting
-// a failed batch's events didn't just make importEventRecords undercount
-// everything instead.
+// A change of epoch submits the first batch. EOF submits the second.
 func TestImportEventRecordsCountsAllOnSuccess(t *testing.T) {
-	e1 := fakeEventPayload(1)
-	e2 := fakeEventPayload(2)
+	e1 := eventWithTransactions(1, 2)
+	e2 := eventWithTransactions(2, 3)
 	buffered := encodeEventRecords(t, e1, e2)
 
+	var submitted hash.Events
 	processBatch := func(batch inter.EventPayloads) (hash.Event, error) {
-		return batch[batch.Len()-1].ID(), nil
+		require.Equal(t, 1, batch.Len())
+		submitted = append(submitted, batch[0].ID())
+		return batch[0].ID(), nil
 	}
 
-	events, _, _, err := importEventRecords(buffered, maxImportStreamSize, nil, 8*1024*1024, processBatch)
+	events, txs, last, err := importEventRecords(buffered, maxImportStreamSize, nil, 8*1024*1024, processBatch)
 
 	require.NoError(t, err)
+	require.Equal(t, hash.Events{e1.ID(), e2.ID()}, submitted)
 	require.Equal(t, 2, events)
+	require.Equal(t, 5, txs)
+	require.Equal(t, e2.ID(), last)
 }
 
 // TestImportEventRecordsFailsOnTruncatedRecord proves a good record followed

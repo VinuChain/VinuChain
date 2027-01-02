@@ -246,11 +246,22 @@ func exportTraceToFileWithLimit(fn string, gdb *gossip.Store, bounds *traceRange
 	if err := checkNoFile(fn); err != nil {
 		return err
 	}
-	fh, err := os.CreateTemp(filepath.Dir(fn), pattern)
+	fh, err := os.CreateTemp(traceExportDir(fn), pattern)
 	if err != nil {
 		return err
 	}
 	return writeTraceFileAndPublish(fn, fh, write)
+}
+
+// Keep the directory exactly as the OS will resolve it for publication.
+// Cleaning link/../backup first can select a different directory on Unix.
+func traceExportDir(fn string) string {
+	dir, _ := filepath.Split(fn)
+	if dir == "" || dir == filepath.VolumeName(fn) {
+		// A bare filename needs "." (or "C:." for a drive-relative name).
+		return filepath.Dir(fn)
+	}
+	return dir
 }
 
 func isTraceStream(info os.FileInfo) bool {
@@ -298,8 +309,7 @@ var openTraceDirectory = func(dir string) (traceDirectory, error) {
 // The file has already been synced and closed. Keep it on any directory
 // error and tell the operator which name needs to be checked.
 func syncTraceExportName(fn string) error {
-	dir := filepath.Dir(fn)
-	d, err := openTraceDirectory(dir)
+	d, err := openTraceDirectory(traceExportDir(fn))
 	if err == nil {
 		err = d.Sync()
 		// Some filesystems reject fsync on directory handles with EINVAL.
@@ -321,7 +331,7 @@ func syncTraceExportName(fn string) error {
 
 func writeTraceFileAndPublish(fn string, fh traceExportFile, write func(io.Writer) error) error {
 	if err := errors.Join(write(fh), fh.Sync(), fh.Close()); err != nil {
-		return errors.Join(fmt.Errorf("the export is not complete, so there is no file %s: %w", fn, err), os.Remove(fh.Name()))
+		return errors.Join(fmt.Errorf("the export is not complete and did not publish %s: %w", fn, err), os.Remove(fh.Name()))
 	}
 	linked, err := linkOrRenameForExport(fh.Name(), fn)
 	if !linked {

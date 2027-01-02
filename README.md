@@ -135,9 +135,10 @@ selects only transactions in those blocks, even if it spans the entire chain.
 Block zero has no transactions. A later end is capped at the latest block.
 Ranged exports and deletions skip missing blocks and report the count. They
 skip absent traces, preserve empty values on export and stop on corrupt or
-inconsistent references. A failed deletion can leave earlier blocks changed.
-Fix the error and rerun the same range, or restore the backup. Import replaces
-traces with matching transaction hashes, including earlier entries in the file.
+inconsistent references. If deletion fails, traces from earlier blocks and
+some traces from the reported block may already be gone. Fix the error and
+rerun the same range, or restore the backup. Import replaces traces with
+matching transaction hashes, including earlier entries in the file.
 
 Export to a new regular file, an existing named pipe or a device. Use a unique
 filename. If the filesystem reports hard links as unsupported, a concurrent

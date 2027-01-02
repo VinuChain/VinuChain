@@ -196,9 +196,10 @@ receive output directly and may contain partial data on failure.
 
 Supply both block numbers in increasing or equal order. Both are included.
 The command caps the end at the latest block and reports missing blocks.
-Deletion can stop partway through. After fixing the error, rerun the range.
-A node can only make them again if it still has the state of these blocks. Use
-'opera export txtraces' first to keep a copy.
+Deletion can stop partway through a block. Traces from earlier blocks and
+some traces from the reported block may already be gone. After fixing the
+error, rerun the range or restore a backup. Use 'opera export txtraces'
+first to keep a copy. Recreating traces requires the historical state.
 `,
 			},
 		},
