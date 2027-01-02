@@ -127,7 +127,15 @@ func CheckTransformLeftover(chaindataDir string) error {
 			if entry.IsDir() {
 				continue
 			}
-		case "plan.tmp", "transform-probe":
+		case "transform-probe":
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			if info.Mode().IsRegular() && info.Size() == 0 {
+				continue
+			}
+		case "plan.tmp":
 			if entry.Type().IsRegular() {
 				continue
 			}

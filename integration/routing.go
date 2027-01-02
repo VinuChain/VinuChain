@@ -3,6 +3,7 @@ package integration
 import (
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/Fantom-foundation/lachesis-base/kvdb"
 	"github.com/Fantom-foundation/lachesis-base/kvdb/cachedproducer"
@@ -13,6 +14,32 @@ import (
 
 type RoutingConfig struct {
 	Table map[string]multidb.Route
+}
+
+// A failed lazy opener makes it unsafe to close a partially initialized pool.
+// Track only real stores opened during the synchronous startup check, so even
+// an initialization or close failure releases every other database.
+type checkProducer struct {
+	kvdb.IterableDBProducer
+	closers []func() error
+}
+
+func (p *checkProducer) OpenDB(name string) (kvdb.Store, error) {
+	db, err := p.IterableDBProducer.OpenDB(name)
+	if err != nil {
+		return nil, err
+	}
+	closeDB := sync.OnceValue(db.Close)
+	p.closers = append(p.closers, closeDB)
+	return &cachedproducer.StoreWithFn{Store: db, CloseFn: closeDB, DropFn: db.Drop}, nil
+}
+
+func (p *checkProducer) closeRemaining(err *error) {
+	for _, closeDB := range p.closers {
+		if closeErr := closeDB(); closeErr != nil && !errors.Is(*err, closeErr) {
+			*err = errors.Join(*err, closeErr)
+		}
+	}
 }
 
 // initialize opens the databases, and returns the flush marker that they share.
