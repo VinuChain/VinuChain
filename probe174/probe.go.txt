@@ -1,0 +1,26 @@
+package evmpruner
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+	"time"
+
+	"github.com/ethereum/go-ethereum/ethdb"
+)
+
+// Scratch probe: small batches and a pause after each, so that the process can
+// be killed while it deletes.
+func probeBatch() int {
+	if v, _ := strconv.Atoi(os.Getenv("PRUNE_PROBE_BATCH")); v > 0 {
+		return v
+	}
+	return ethdb.IdealBatchSize
+}
+
+func probePause() {
+	if os.Getenv("PRUNE_PROBE_BATCH") != "" {
+		fmt.Println("PROBE deleted batch")
+		time.Sleep(time.Second)
+	}
+}

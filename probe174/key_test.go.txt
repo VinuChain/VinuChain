@@ -1,0 +1,10 @@
+package makefakegenesis
+
+import (
+	"fmt"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/crypto"
+)
+
+func TestProbeKey(t *testing.T) { fmt.Printf("KEY %x\n", crypto.FromECDSA(FakeKey(1))) }
