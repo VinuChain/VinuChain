@@ -205,6 +205,13 @@ cd demo/
 ./clean.sh    # erase chain data
 ```
 
+### Go API changes
+
+`gossip.PaybackStore` and `gossip.NewPaybackStore` are gone. Pass a `*gossip.Store` wherever a `payback.Store` is needed. If you have your own implementation of `payback.Store`:
+
+- Rename `GetCurrentEpoch() idx.Epoch` to `GetEpoch() idx.Epoch`.
+- Return `idx.Block` instead of `uint64` from `GetLatestBlockIndex()`.
+
 ## License
 
 GNU Lesser General Public License v3.0 — see [COPYING.LESSER](COPYING.LESSER) and [COPYING](COPYING).

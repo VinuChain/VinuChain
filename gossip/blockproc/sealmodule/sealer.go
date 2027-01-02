@@ -1,8 +1,9 @@
 package sealmodule
 
 import (
+	"maps"
 	"math/big"
-	"sort"
+	"slices"
 
 	"github.com/Fantom-foundation/lachesis-base/inter/idx"
 	"github.com/Fantom-foundation/lachesis-base/inter/pos"
@@ -49,12 +50,7 @@ func (s *OperaEpochsSealer) SealEpoch() (iblockproc.BlockState, iblockproc.Epoch
 	// Select new validators
 	oldValidators := s.es.Validators
 	builder := pos.NewBigBuilder()
-	validatorIDs := make([]idx.ValidatorID, 0, len(s.bs.NextValidatorProfiles))
-	for v := range s.bs.NextValidatorProfiles {
-		validatorIDs = append(validatorIDs, v)
-	}
-	sort.Slice(validatorIDs, func(i, j int) bool { return validatorIDs[i] < validatorIDs[j] })
-	for _, v := range validatorIDs {
+	for _, v := range slices.Sorted(maps.Keys(s.bs.NextValidatorProfiles)) {
 		profile := s.bs.NextValidatorProfiles[v]
 		if s.es.Rules.Upgrades.Elemont && len(profile.PubKey.Raw) == 0 {
 			log.Warn("Skipping validator with empty pubkey at epoch seal", "id", v)

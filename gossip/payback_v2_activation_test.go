@@ -7,25 +7,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestPaybackV2ActivationSwitchesQuotaCacheAddress is a source-structural
-// pin for the PaybackV2 activation branches in sealEpochIfNeeded.
-//
-// Rationale: a live activation test would need a fully-wired BlockProcessor
-// (Store, EVM state, sealer, validator set, etc.) which the existing
-// sibling tests in this package likewise stub out. So we pin the contract:
-//  1. The original activation site is gated on `Upgrades.PaybackV2 && !prevUpg.PaybackV2`
-//     so it fires exactly once at the first PaybackV2 transition edge.
-//  2. The patch activation site is gated on `Upgrades.PaybackV2Patch && !prevUpg.PaybackV2Patch`
-//     so an already-active testnet can deterministically rebind the bad V2 address.
-//  3. The site reads the new address from opera.PaybackV2ContractAddress so
-//     a future address change cannot accidentally introduce a second source
-//     of truth.
-//  4. The site rejects the sentinel address via opera.PaybackV2AddressIsSentinel,
-//     so a binary that lost the deployed address mid-build aborts at the
-//     activation block rather than silently bricking payback.
-//  5. The site overwrites bp.es.Rules.Economy.QuotaCacheAddress in place,
-//     so the downstream payback cache resolver picks up the new address
-//     in the same seal pass.
+// TestPaybackV2ActivationSwitchesQuotaCacheAddress pins, in the source of
+// sealEpochIfNeeded, how PaybackV2 and its patch switch the quota contract address:
+// once each, from one source, never to the zero address, and within the same seal.
 func TestPaybackV2ActivationSwitchesQuotaCacheAddress(t *testing.T) {
 	src, err := os.ReadFile("block_processor.go")
 	require.NoError(t, err)
@@ -65,22 +49,15 @@ func TestPaybackV2StagingFromHardcodedRules(t *testing.T) {
 		"patch staging log line must follow the existing pattern so log-greppers can find the repair event")
 }
 
-// TestPaybackV2ActivationRefreshesEvmProcessorRules pins the H-01 fix from
-// the 2026-05-14 security review. The activation branch in sealEpochIfNeeded
-// MUST call bp.evmProcessor.SetRules(bp.es.Rules) immediately after mutating
-// Economy.QuotaCacheAddress. Without this, evmProcessor.net stays at the
-// pre-seal value copy and post-internal + user txs in the activation block
-// see the OLD address:
+// TestPaybackV2ActivationRefreshesEvmProcessorRules checks that the source still has the
+// evmProcessor.SetRules call that must follow a change of QuotaCacheAddress. Without it,
+// the remaining transactions in the activation block see the OLD address:
 //   - receipts encode FeeRefund against the OLD QuotaContract
 //   - stakeFor txs targeting the NEW V2 contract are NOT recorded in
 //     PaybackCache.StakesMap (txtype=TxTypeNone)
 //   - EvmWriter.SetPaybackProxyAddr keeps the OLD address as the protected
 //     system contract for the activation block, leaving the NEW address
 //     unprotected against swapCode/setStorage for one block
-//
-// Source-structural pin rather than a runtime test because activating
-// requires a fully-wired BlockProcessor + Store + sealer + EVM that the
-// sibling tests in this package likewise stub out.
 func TestPaybackV2ActivationRefreshesEvmProcessorRules(t *testing.T) {
 	src, err := os.ReadFile("block_processor.go")
 	require.NoError(t, err)
