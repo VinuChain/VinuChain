@@ -1,0 +1,292 @@
+"""Makes data folders on which v2.0.51 keeps failing to start, and tests ways out on copies.
+
+recover.py <v2.0.51 opera> <no-search opera> <ldbtool> <work dir> <keys> <table KiB> <mode>
+mode: stuck (make stuck folders, try every way out) or size (only time `db compact`)
+"""
+import glob, json, os, re, shutil, signal, socket, subprocess, sys, threading, time
+import rlp
+from eth_keys import keys
+from eth_utils import keccak
+
+V51, NOSEARCH, TOOL, WORK, KEYS, TABLE, MODE = sys.argv[1:8]
+KEY = keys.PrivateKey(bytes.fromhex('7f947dbc55f9c12cf976ed5adaa62d1935a6659d659035efad789a98b19f94ee'))
+MSG = 'failed to recover pruning'
+LIMIT = 5          # systemd gives up after five starts
+T0 = time.time()
+
+
+def say(*a):
+    print('%5ds' % (time.time() - T0), *a, flush=True)
+
+
+def main_db(d):
+    return f'{d}/chaindata/leveldb-fsh/main'
+
+
+def files(d):
+    return len(glob.glob(f'{main_db(d)}/*.ldb'))
+
+
+def size(d):
+    n = 0
+    for root, _, fs in os.walk(d):
+        for f in fs:
+            try:
+                n += os.lstat(f'{root}/{f}').st_size
+            except FileNotFoundError:
+                pass
+    return n
+
+
+class Ipc:
+    def __init__(self, path):
+        self.s = socket.socket(socket.AF_UNIX)
+        self.s.settimeout(60)
+        self.s.connect(path)
+        self.f = self.s.makefile('rb')
+
+    def call(self, method, *params):
+        self.s.sendall(json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params}).encode())
+        r = json.loads(self.f.readline())
+        if 'error' in r:
+            raise RuntimeError(f"{method}: {r['error'].get('message')}")
+        return r['result']
+
+
+class Node:
+    """One start. ok is False if the start stopped in the prune search."""
+
+    def __init__(self, d, binary=V51, flags=('--fakenet=0/1',)):
+        ldb = main_db(d)
+        for f in ('LOG', 'LOG.old'):   # LevelDB's own text log, not data
+            if os.path.exists(f'{ldb}/{f}'):
+                os.remove(f'{ldb}/{f}')
+        self.d, self.t = d, time.time()
+        sock = '/tmp/o.ipc'
+        if os.path.exists(sock):
+            os.remove(sock)
+        with open(f'{d}.log', 'w') as log:
+            self.p = subprocess.Popen([binary, '--datadir', d, '--port', '40001', '--nat=none', '--nodiscover', '--bootnodes=',
+                                       '--ipcpath', sock, '--verbosity=3', *flags], stdout=log, stderr=log)
+        self.ok = None
+        while time.time() - self.t < 180:
+            if self.p.poll() is not None:
+                break
+            try:
+                self.ipc = Ipc(sock)
+                self.ipc.call('eth_blockNumber')
+                self.ok = True
+                return
+            except (OSError, ValueError):
+                time.sleep(0.05)
+        text = open(f'{d}.log').read()
+        if self.ok is None and self.p.poll() is not None and MSG in text and 'no such file or directory' in text:
+            self.ok = False
+            self.fatal = [x for x in text.splitlines() if x.startswith('Fatal:')][-1]
+            return
+        print(text[-3000:])
+        raise SystemExit('unexpected result of a start')
+
+    def stop(self):
+        self.p.send_signal(signal.SIGINT)
+        if self.p.wait(120) != 0:
+            say('note: exit code', self.p.returncode)
+
+    def work(self):
+        """What LevelDB did in this start."""
+        ldb = main_db(self.d)
+        text = ''.join(open(f'{ldb}/{f}', errors='replace').read() for f in ('LOG.old', 'LOG') if os.path.exists(f'{ldb}/{f}'))
+        begun = re.findall(r'table@compaction (L\d\S+ -> L\S+ S\S+)', text)
+        done = len(re.findall(r'table@compaction committed', text)) + len(re.findall(r'table@move', text))
+        stat = re.findall(r'version@stat F·(\[.*?\]).*?Sc·(\[.*?\])', text)
+        return {'begun': begun, 'done': done, 'removed': len(re.findall(r'table@remove removed', text)),
+                'levels_first': stat[0] if stat else None, 'levels_last': stat[-1] if stat else None}
+
+
+def chain(ipc, number=None):
+    head = ipc.call('eth_getBlockByNumber', number or 'latest', False)
+    zero = ipc.call('eth_getBlockByNumber', '0x0', False)
+    return {'genesis': zero['hash'], 'head': head['number'], 'hash': head['hash'], 'stateRoot': head['stateRoot'],
+            'receiver': ipc.call('eth_getBalance', '0x' + '77' * 20, head['number']), 'chainId': ipc.call('eth_chainId')}
+
+
+def genesis_id(d):
+    return re.findall(r'Genesis is already written.*genesis=(\w+)', open(f'{d}.log').read())[-1]
+
+
+def tx(ipc, nonce, cid):
+    n = lambda x: x.to_bytes((x.bit_length() + 7) // 8, 'big')
+    f = [n(nonce), n(int(ipc.call('eth_gasPrice'), 16) * 3), n(21000), b'\x77' * 20, n(10 ** 15 + nonce), b'']
+    s = KEY.sign_msg_hash(keccak(rlp.encode(f + [n(cid), b'', b''])))
+    ipc.call('eth_sendRawTransaction', '0x' + rlp.encode(f + [n(s.v + cid * 2 + 35), n(s.r), n(s.s)]).hex())
+
+
+def make_base(d):
+    n = Node(d, flags=('--fakenet=1/1', '--fastemit'))
+    cid = int(n.ipc.call('eth_chainId'), 16)
+    for i in range(30):
+        tx(n.ipc, i, cid)
+        time.sleep(0.5)
+    time.sleep(5)
+    n.stop()
+    subprocess.run([TOOL, 'fill', main_db(d), KEYS, TABLE], check=True)
+    n = Node(d)
+    if not n.ok:
+        raise SystemExit('the base folder itself does not start')
+    c = chain(n.ipc)
+    n.stop()
+    c['genesisID'] = genesis_id(d)
+    say('base folder:', files(d), 'table files,', size(d) >> 20, 'MiB,', c)
+    assert int(c['head'], 16) >= 5 and int(c['receiver'], 16) == sum(10 ** 15 + i for i in range(30))
+    return c
+
+
+def good(d, n, want, rnd):
+    got = chain(n.ipc)
+    got['genesisID'] = genesis_id(d)
+    n.stop()
+    r = subprocess.run([TOOL, 'check', main_db(d), KEYS, str(rnd)], capture_output=True, text=True)
+    same = got == want and r.returncode == 0
+    say('   same genesis ID, head, state root and balance:', got == want, '|', r.stdout.strip() or r.stderr[-300:])
+    if not same:
+        print(got, want)
+        raise SystemExit('DATA DIFFERS')
+
+
+def starts(d, limit, label, pause=0.0, cold=False, binary=V51):
+    """Starts until one works. Returns (node or None, failures)."""
+    for i in range(limit):
+        if cold:
+            subprocess.run('sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null', shell=True, check=True)
+        n = Node(d, binary)
+        if n.ok:
+            say(f'   {label}: start {i + 1} worked')
+            return n, i
+        w = n.work()
+        if i < 6 or i % 10 == 9:
+            say(f"   {label}: start {i + 1} failed after {time.time() - n.t:.1f}s, compactions begun {w['begun'][:3]}{'...' if len(w['begun']) > 3 else ''}",
+                f"finished {w['done']}, files removed {w['removed']}, levels {w['levels_first']} -> {w['levels_last']}")
+        time.sleep(pause)
+    say(f'   {label}: none of {limit} starts worked')
+    return None, limit
+
+
+def more(d, want, rnd, label):
+    for i in (1, 2):
+        n, f = starts(d, LIMIT, f'{label}, extra restart {i}')
+        if not n:
+            return False
+        good(d, n, want, rnd)
+    return True
+
+
+def compact(d, timed):
+    peak, stop = [size(d)], threading.Event()
+    before = peak[0]
+
+    def watch():
+        while not stop.wait(0.5):
+            peak[0] = max(peak[0], size(d))
+    w = threading.Thread(target=watch)
+    w.start()
+    t = time.time()
+    r = subprocess.run([V51, '--datadir', d, '--fakenet=0/1', 'db', 'compact'], capture_output=True, text=True)
+    t = time.time() - t
+    stop.set()
+    w.join()
+    say(f'   db compact: exit {r.returncode}, {t:.0f}s, before {before >> 20} MiB, peak {peak[0] >> 20} MiB, after {size(d) >> 20} MiB, {files(d)} files,',
+        f'{(before >> 20) / t:.0f} MiB/s')
+    if r.returncode:
+        print((r.stdout + r.stderr)[-3000:])
+    return r.returncode == 0
+
+
+def copy(a, b):
+    shutil.rmtree(b, ignore_errors=True)
+    subprocess.run(['cp', '-a', a, b], check=True)
+    return b
+
+
+os.makedirs(WORK, exist_ok=True)
+live = f'{WORK}/live'
+want = make_base(live)
+if MODE == 'size':
+    for rnd in range(1, 6):
+        subprocess.run([TOOL, 'load', main_db(live), KEYS, str(rnd)], check=True)
+    compact(live, True)
+    n, _ = starts(live, LIMIT, 'after db compact')
+    good(live, n, want, 5)
+    sys.exit()
+
+stuck, rnd, first, count, hist = [], 0, 0, 0, []
+ROUNDS, TIME, WANT = 400, int(os.environ.get('SEARCH_SECONDS', '1200')), 3
+t_end = time.time() + TIME
+while time.time() < t_end and len(stuck) < WANT and count < ROUNDS:
+    rnd, count = rnd + 1, count + 1
+    subprocess.run([TOOL, 'load', main_db(live), KEYS, str(rnd)], check=True)
+    pre = copy(live, f'{WORK}/pre') if os.environ.get('KEEP_PRE') else None
+    fails = []
+    for i in range(LIMIT):
+        n = Node(live)
+        if n.ok:
+            n.stop()
+            break
+        fails.append(n.work())
+        if i == 0:
+            say(f'round {rnd}: {n.fatal}')
+    if not fails:
+        continue
+    first += 1
+    hist.append(len(fails))
+    for i, w in enumerate(fails):
+        say(f"   start {i + 1} failed: compactions begun {w['begun'][:3]}, finished {w['done']}, files removed {w['removed']}, levels {w['levels_first']} -> {w['levels_last']}")
+    if len(fails) == LIMIT:
+        s = copy(live, f'{WORK}/stuck{len(stuck) + 1}')
+        stuck.append((s, rnd))
+        say(f'STUCK folder {len(stuck)}: {LIMIT} starts in a row failed, {files(s)} table files')
+        n, f = starts(live, 200, 'leaving the stuck state')
+        if not n:
+            break
+        n.stop()
+    else:
+        say(f'round {rnd}: start {len(fails) + 1} worked')
+say(f'SUMMARY search: {count} restarts, {first} failed, failures in a row (max {LIMIT} counted) {hist}, stuck folders {len(stuck)}')
+
+for k, (s, rnd) in enumerate(stuck, 1):
+    say(f'=== stuck folder {k}')
+    d = f'{WORK}/try'
+    res = {}
+    for label, pause, cold in (('a: v2.0.51 again', 3, False), ('a2: v2.0.51 again, cold disk cache', 0, True)):
+        copy(s, d)
+        t = time.time()
+        n, f = starts(d, 50, label, pause, cold)
+        res[label] = f'worked after {f} more failures, {time.time() - t:.0f}s' if n else 'none of 50 worked'
+        if n:
+            good(d, n, want, rnd)
+            res[label] += f', extra restarts ok: {more(d, want, rnd, label)}'
+    copy(s, d)
+    label = 'b: db compact'
+    if compact(d, False):
+        n, f = starts(d, LIMIT, label)
+        res[label] = f'start worked after {f} failures' if n else 'still stuck'
+        if n:
+            good(d, n, want, rnd)
+            res[label] += f', extra restarts ok: {more(d, want, rnd, label)}'
+    else:
+        res[label] = 'command failed'
+    copy(s, d)
+    label = 'c: no-search build'
+    n, f = starts(d, LIMIT, label, binary=NOSEARCH)
+    if n:
+        time.sleep(20)
+        good(d, n, want, rnd)
+        res[label] = f'worked after {f} failures'
+        n, f = starts(d, LIMIT, 'c: back to v2.0.51')
+        res[label] += f', back to v2.0.51 after {f} failures' if n else ', back to v2.0.51: STUCK'
+        if n:
+            good(d, n, want, rnd)
+            res[label] += f', extra restarts ok: {more(d, want, rnd, label)}'
+    else:
+        res[label] = 'still stuck'
+    for a, b in res.items():
+        say(f'RESULT folder {k} | {a} | {b}')
