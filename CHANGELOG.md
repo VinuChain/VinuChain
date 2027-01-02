@@ -5,6 +5,62 @@
 > Generated from the `vX.Y.Z-elemont` git tag history. Each entry lists the
 > user- and operator-facing changes shipped in that release.
 
+### v2.0.51-elemont — 2027-01-02
+
+This release does not change consensus rules or the network protocol. Upgrade
+one node at a time. Wait for it to sync and for its peers to reconnect before
+upgrading the next one. Follow the release notes for restart and validator
+precautions.
+
+#### Node operators
+
+- On mainnet, the node checks the upgrade history in the data directory at
+  startup and refuses to start if it differs from mainnet. Keep the data
+  directory and validator files intact. Check the error against the release
+  notes and contact the maintainers before restoring a current snapshot.
+  Never run a second node with the same validator key.
+- A superseded genesis preset is refused for a fresh installation. Use a
+  current chain data snapshot instead. For an existing chain database the
+  old preset produces a warning, and the startup check still applies.
+- `--tracenode=false` now disables trace recording. It previously enabled it.
+  To keep recording, replace that flag with `--tracenode`. Without the flag,
+  the configuration file decides.
+- RPC calls, including payback queries, and the transaction pool report failed
+  state reads. The pool retains transactions it could not check, including
+  journaled transactions at startup, and retries them after the next block.
+  Commands and normal node shutdown stop the pool before closing databases.
+- `dumpconfig`, `export events` with gzip output and `export evm-keys` report
+  failed writes or closes. The 10 MiB limit on local configuration files is
+  gone. Help now shows the existing `--gcmode` default of `light`. The empty
+  `/memsize/` debug page and unused Sentry log forwarding have been removed.
+
+#### Transaction traces
+
+- Replays retain saved traces and check replay results against the block
+  before returning or saving them. An incomplete or inconsistent replay
+  returns an error. Traces saved by older versions keep their original content.
+- Replayed traces include `feeRefund`, calls to the staking contract and the
+  network's own transactions at epoch end. Transaction positions account
+  for earlier execution batches in the block. Failed calls and contract
+  creations report their own errors. Calls from a constructor that later
+  fails include the sender. Self-destructs show the contract balance.
+- `trace_filter` handles block ranges and cancelled requests more reliably.
+  A page that would return more than 10,000 matching traces now returns an
+  error, even with `count`. Request a smaller range or page with `count` and
+  `after`. **The `after` option now skips matching traces even without
+  `count`.** Omit `after` or set it to zero to start at the first match.
+
+#### Local networks and builds
+
+- `opera network new` works with multiple validators. New `--fakenet` and
+  `opera network new` chains with SfcV2 enabled start with the latest staking
+  contract and have a different genesis hash. Fake validator keys from
+  number 4 onward are now deterministic on Go 1.26 and may differ from
+  earlier runs. These changes do not affect mainnet or testnet.
+- Builds use Go 1.26.12. Dependency updates include `golang.org/x/net`
+  v0.64.0, `klauspost/compress` v1.20.2 and updated transitive btcd
+  dependencies.
+
 ### v2.0.50-elemont — 2026-12-31
 
 - fix(txpool): keep the authorities of pooled set-code transactions in an index,
