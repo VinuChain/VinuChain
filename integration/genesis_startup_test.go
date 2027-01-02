@@ -233,6 +233,19 @@ func TestGenesisBuiltinPresetRestart(t *testing.T) {
 				}
 			}
 			checkEpoch(true)
+			// The next start replays these writes, and LevelDB may then compact
+			// in the background. The start also walks chaindata for an
+			// interrupted prune, and fails if compaction removes a file during
+			// the walk. That race is older than this test (v2.0.51 has it), and
+			// https://github.com/VinuChain/VinuChain/pull/89 removes the walk.
+			// Compact first, so that the restart has no compaction to run.
+			// Remove this once #89 is merged.
+			raw, _ := SupportedDBs(dir, cfg.DBs.RuntimeCache)
+			for typ, producer := range raw {
+				for _, name := range producer.Names() {
+					require.NoError(t, compactDB(typ, name, producer))
+				}
+			}
 			startAndClose(t, dir, nil, cfg)
 			checkEpoch(false)
 		})
