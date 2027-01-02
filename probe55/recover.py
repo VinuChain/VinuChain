@@ -230,6 +230,23 @@ def copy(a, b):
 os.makedirs(WORK, exist_ok=True)
 live = f'{WORK}/live'
 want = make_base(live)
+if MODE == 'kill':   # `db compact` is killed part way, then the node starts, then it is finished
+    for rnd in range(1, 6):
+        subprocess.run([TOOL, 'load', main_db(live), KEYS, str(rnd)], check=True)
+    for after in (1, 4, 10, 18):
+        d = copy(live, f'{WORK}/try')
+        for sig in (signal.SIGKILL, signal.SIGINT):
+            p = subprocess.Popen([V51, '--datadir', d, '--fakenet=0/1', 'db', 'compact'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(after)
+            running = p.poll() is None
+            p.send_signal(sig)
+            say(f'stopped with {sig.name} after {after}s, was running: {running}, exit {p.wait()}')
+        n, f = starts(d, 50, 'after the stopped compaction')
+        good(d, n, want, 5)
+        compact(d, False)
+        n, _ = starts(d, LIMIT, 'after a full one')
+        good(d, n, want, 5)
+    sys.exit()
 if MODE == 'size':
     for rnd in range(1, 6):
         subprocess.run([TOOL, 'load', main_db(live), KEYS, str(rnd)], check=True)
