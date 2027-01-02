@@ -243,17 +243,17 @@ func TestFilterStopsAfterAnError(t *testing.T) {
 
 // A request cancelled during its last block has no complete answer.
 func TestFilterCancelledInTheLastBlock(t *testing.T) {
-	for _, count := range []uint{0, 10} {
+	for _, page := range []struct{ count, after uint }{{0, 0}, {10, 0}, {0, 1}} {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		from := rpc.BlockNumberOrHashWithNumber(1)
 		got, err := NewPublicTxTraceAPI(contextBackend{read: func(context.Context, rpc.BlockNumber) error {
 			cancel()
 			return nil
-		}}).Filter(ctx, FilterArgs{FromBlock: &from, ToBlock: &from, Count: count})
+		}}).Filter(ctx, FilterArgs{FromBlock: &from, ToBlock: &from, Count: page.count, After: page.after})
 
-		require.ErrorIs(t, err, context.Canceled, "count %d", count)
-		require.Nil(t, got, "count %d", count)
+		require.ErrorIs(t, err, context.Canceled, "%+v", page)
+		require.Nil(t, got, "%+v", page)
 	}
 }
 
@@ -509,6 +509,11 @@ func TestFilterResultCount(t *testing.T) {
 		{"count over the limit", 6000, 4001, 10001, 0, -1},
 		{"large count, few traces", 6000, 4000, 1000000, 0, 10000},
 		{"large count with after", 6000, 4001, 1000000, 1, 10000},
+		{"after without count", 5, 3, 0, 6, 2},
+		{"after the last trace", 5, 3, 0, 8, 0},
+		{"after past the end", 5, 3, 0, 9, 0},
+		{"over the limit but not after it", 6000, 4001, 0, 1, 10000},
+		{"over the limit even after it", 6000, 4002, 0, 1, -1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			api := NewPublicTxTraceAPI(newSavedTracesBackend(test.first, test.second))
@@ -548,7 +553,7 @@ func TestFilterResultCountWithAddresses(t *testing.T) {
 	for _, test := range []struct {
 		count, after uint
 		want         int
-	}{{0, 0, 12}, {5, 0, 5}, {20, 0, 12}, {20, 7, 5}} {
+	}{{0, 0, 12}, {5, 0, 5}, {20, 0, 12}, {20, 7, 5}, {0, 7, 5}} {
 		traces, err := NewPublicTxTraceAPI(backend).Filter(context.Background(),
 			FilterArgs{FromBlock: &from, ToBlock: &to, FromAddress: &[]common.Address{sender}, Count: test.count, After: test.after})
 		require.NoError(t, err, "count %d after %d", test.count, test.after)
@@ -615,22 +620,25 @@ func (b fourthBlockFails) BlockByNumber(ctx context.Context, n rpc.BlockNumber) 
 	return b.savedTracesBackend.BlockByNumber(ctx, n)
 }
 
-// Exactly 10,000 matches don't end the range: a later block that fails still
+// Exactly 10,000 results don't end the range: a later block that fails still
 // fails the request, unless count asked for no more than those.
 func TestFilterFailureAfterTheLimit(t *testing.T) {
 	defer func(count func() int) { filterWorkerCount = count }(filterWorkerCount)
 	filterWorkerCount = func() int { return 1 }
 
 	from, to := rpc.BlockNumberOrHashWithNumber(1), rpc.BlockNumberOrHashWithNumber(4)
-	for _, count := range []uint{0, 10000, 10001} {
-		api := NewPublicTxTraceAPI(fourthBlockFails{newSavedTracesBackend(6000, 4000)})
-		traces, err := api.Filter(context.Background(), FilterArgs{FromBlock: &from, ToBlock: &to, Count: count})
-		if count == 10000 {
+	for _, test := range []struct {
+		second       int
+		count, after uint
+	}{{4000, 0, 0}, {4000, 10000, 0}, {4000, 10001, 0}, {4001, 0, 1}} {
+		api := NewPublicTxTraceAPI(fourthBlockFails{newSavedTracesBackend(6000, test.second)})
+		traces, err := api.Filter(context.Background(), FilterArgs{FromBlock: &from, ToBlock: &to, Count: test.count, After: test.after})
+		if test.count == 10000 {
 			require.NoError(t, err)
 			require.Len(t, *traces, 10000)
 			continue
 		}
-		require.ErrorContains(t, err, "block read", "count %d", count)
-		require.Nil(t, traces, "count %d", count)
+		require.ErrorContains(t, err, "block read", "%+v", test)
+		require.Nil(t, traces, "%+v", test)
 	}
 }
