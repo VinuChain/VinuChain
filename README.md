@@ -68,6 +68,19 @@ The build output is `build/opera`.
 
 ### Launching a network
 
+On Linux, if both `~/.opera` and `~/.vinuchain` exist, the default stays
+with `~/.opera` when the new directory contains no chain data, even if it
+has a bare `chaindata/unfinished` marker. If the new directory also contains
+database files, the default is `~/.vinuchain`. This choice also affects
+account and validator commands that use the default keystore.
+
+If you find an `unfinished` marker, stop the nodes and back up both directories,
+including keystores and validator keys. Startup and database maintenance refuse
+the marked directory. Leave it intact and never run an older binary on it.
+If you have verified the old node, select it explicitly with
+`opera --datadir "$HOME/.opera"`. Use a new, empty datadir to retry genesis
+or restore a snapshot.
+
 To join mainnet or testnet, restore a chain data snapshot first: see [Bootstrap the Chain Data](https://vinu.gitbook.io/vinuchain/technical-docs/nodes-and-validators/read-only-node#bootstrap-the-chain-data). Don't use a genesis file from before the network upgrades: a node started from one can't follow the network.
 
 Then launch a read-only (non-validator) node on the restored data:

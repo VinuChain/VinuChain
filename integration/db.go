@@ -1,7 +1,6 @@
 package integration
 
 import (
-	"io"
 	"os"
 	"path"
 	"strings"
@@ -115,16 +114,6 @@ func dbCacheFdlimit(cfg DBsCacheConfig) (func(string) (int, int), error) {
 		// default
 		return int(cfg.Table[""].Cache), int(cfg.Table[""].Fdlimit)
 	}, nil
-}
-
-func isEmpty(dir string) bool {
-	f, err := os.Open(dir)
-	if err != nil {
-		return true
-	}
-	defer func() { _ = f.Close() }()
-	_, err = f.Readdirnames(1)
-	return err == io.EOF
 }
 
 type GossipStoreAdapter struct {

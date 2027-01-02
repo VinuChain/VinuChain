@@ -298,7 +298,7 @@ func TestGenesisCannotListDirectory(t *testing.T) {
 	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
 		t.Skip("requires Unix directory permissions")
 	}
-	for _, name := range []string{".", "leveldb-fsh"} {
+	for _, name := range []string{".", "leveldb-fsh", "gossip"} {
 		t.Run(name, func(t *testing.T) {
 			dir := filepath.Join(t.TempDir(), "chaindata")
 			blocked := filepath.Join(dir, name)
@@ -314,6 +314,41 @@ func TestGenesisCannotListDirectory(t *testing.T) {
 			require.Equal(t, before, startupTree(t, dir))
 		})
 	}
+}
+
+func TestGenesisLegacyDirectoryInspection(t *testing.T) {
+	dir := t.TempDir()
+	gossip := filepath.Join(dir, "gossip")
+	state, err := inspectChainData(dir)
+	require.NoError(t, err)
+	require.Equal(t, chainDataState{empty: true}, state)
+
+	require.NoError(t, os.Mkdir(gossip, 0700))
+	state, err = inspectChainData(dir)
+	require.NoError(t, err)
+	require.Equal(t, chainDataState{}, state)
+
+	require.NoError(t, os.WriteFile(filepath.Join(gossip, "CURRENT"), []byte("keep"), 0600))
+	state, err = inspectChainData(dir)
+	require.NoError(t, err)
+	require.Equal(t, chainDataState{legacy: true}, state)
+}
+
+func TestGenesisDelayedStartChecksBeforeWritingMarker(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("requires Unix directory permissions")
+	}
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "CURRENT"), []byte("keep"), 0600))
+	t.Cleanup(func() { _ = os.Chmod(dir, 0700) })
+	// A stale start can detect completed data without even trying to
+	// write a marker, which would fail on this read-only directory.
+	require.NoError(t, os.Chmod(dir, 0500))
+	_, err := setGenesisProcessing(dir)
+	require.ErrorContains(t, err, "chain data changed")
+	require.ErrorContains(t, err, "another start")
+	require.ErrorContains(t, err, "without --genesis")
+	require.NoFileExists(t, filepath.Join(dir, "unfinished"))
 }
 
 func TestGenesisMarkerOwnership(t *testing.T) {

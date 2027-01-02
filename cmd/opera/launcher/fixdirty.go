@@ -2,6 +2,7 @@ package launcher
 
 import (
 	"fmt"
+	"path"
 	"time"
 
 	"github.com/Fantom-foundation/lachesis-base/abft"
@@ -30,6 +31,9 @@ func healDirty(ctx *cli.Context) error {
 		utils.Fatalf("Add --experimental flag")
 	}
 	cfg := makeAllConfigs(ctx)
+	if err := integration.CheckGenesisMarker(path.Join(cfg.Node.DataDir, "chaindata")); err != nil {
+		return err
+	}
 
 	log.Info("Opening databases")
 	dbTypes := makeUncheckedDBsProducers(cfg)

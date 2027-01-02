@@ -339,9 +339,9 @@ func checkStoredChainState(genesisID *hash.Hash, storedEpoch idx.Epoch, storedUp
 }
 
 // checkGenesisPresetFreshness refuses a superseded genesis preset that is
-// about to initialize a fresh (or interrupted-genesis) datadir, before the
-// replay is even attempted. Datadirs that already carry chain state are
-// verified at startup by checkStoredChainState instead.
+// about to initialize an empty datadir. Marked directories are refused
+// before preset selection. Startup checks existing chain state separately
+// in checkStoredChainState.
 func checkGenesisPresetFreshness(preset GenesisTemplate, firstLaunchPending bool) error {
 	if preset.SupersededBy == "" || !firstLaunchPending {
 		return nil
@@ -424,6 +424,10 @@ func mayGetGenesisStore(ctx *cli.Context, dataDir string) *genesisstore.Store {
 		}
 		return makefakegenesis.FakeGenesisStore(num, futils.ToVC(333_333_333), futils.ToVC(200_000))
 	case ctx.GlobalIsSet(GenesisFlag.Name):
+		chaindata := path.Join(dataDir, "chaindata")
+		if err := integration.CheckGenesisMarker(chaindata); err != nil {
+			utils.Fatalf("%v", err)
+		}
 		genesisPath := ctx.GlobalString(GenesisFlag.Name)
 
 		f, err := os.Open(genesisPath)
@@ -454,11 +458,11 @@ func mayGetGenesisStore(ctx *cli.Context, dataDir string) *genesisstore.Store {
 			}
 			switch {
 			case matched != nil && matched.SupersededBy != "":
-				firstLaunchPending := integration.FirstLaunchPending(path.Join(dataDir, "chaindata"))
+				firstLaunchPending := integration.FirstLaunchPending(chaindata)
 				if err := checkGenesisPresetFreshness(*matched, firstLaunchPending); err != nil {
 					utils.Fatalf("%v", err)
 				}
-				log.Warn("Genesis preset is superseded — this datadir already carries chain state, which is verified separately against the binary's upgrade activation seals; fresh installs must use the replacement",
+				log.Warn("Genesis preset is superseded. Startup checks existing chain state against the binary's upgrade activation seals. Fresh installs must use the replacement",
 					"name", matched.Name, "replacement", matched.SupersededBy)
 			case matched != nil:
 				// current trusted preset
