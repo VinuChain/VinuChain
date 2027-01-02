@@ -193,6 +193,10 @@ def more(d, want, rnd, label):
 def compact(d, timed):
     peak, stop = [size(d)], threading.Event()
     before = peak[0]
+    old = set(os.listdir(main_db(d)))
+    for f in ('LOG', 'LOG.old'):
+        if os.path.exists(f'{main_db(d)}/{f}'):
+            os.remove(f'{main_db(d)}/{f}')
 
     def watch():
         while not stop.wait(0.5):
@@ -206,6 +210,12 @@ def compact(d, timed):
     w.join()
     say(f'   db compact: exit {r.returncode}, {t:.0f}s, before {before >> 20} MiB, peak {peak[0] >> 20} MiB, after {size(d) >> 20} MiB, {files(d)} files,',
         f'{(before >> 20) / t:.0f} MiB/s')
+    new = [f for f in os.listdir(main_db(d)) if f.endswith('.ldb') and f not in old]
+    say(f'   files left from before {files(d) - len(new)}, new {len(new)} with {sum(os.path.getsize(main_db(d) + "/" + f) for f in new) >> 20} MiB')
+    log = ''.join(open(f'{main_db(d)}/{f}', errors='replace').read() for f in ('LOG.old', 'LOG') if os.path.exists(f'{main_db(d)}/{f}'))
+    lines = [x for x in log.splitlines() if 'table@compaction' in x or 'table@move' in x]
+    say(f"   {len(lines)} log lines; {len([x for x in lines if 'committed' in x])} compactions, {len([x for x in lines if 'table@move' in x])} moves")
+    print('\n'.join(lines[:6] + lines[-6:]))
     if r.returncode:
         print((r.stdout + r.stderr)[-3000:])
     return r.returncode == 0

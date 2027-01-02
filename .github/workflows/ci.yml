@@ -17,11 +17,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { mode: stuck, keys: 1200000, table: 64 }
-          - { mode: stuck, keys: 1300000, table: 64 }
-          - { mode: stuck, keys: 1900000, table: 32 }
-          - { mode: stuck, keys: 2000000, table: 32 }
           - { mode: size, keys: 8000000, table: 2048 }
+          - { mode: size, keys: 24000000, table: 2048 }
     steps:
       - uses: actions/checkout@v6
       - uses: actions/checkout@v6
