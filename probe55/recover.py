@@ -56,17 +56,17 @@ class Ipc:
 class Node:
     """One start. ok is False if the start stopped in the prune search."""
 
-    def __init__(self, d, binary=V51, flags=('--fakenet=0/1',)):
+    def __init__(self, d, binary=V51, flags=('--fakenet=0/1',), port=40001):
         ldb = main_db(d)
         for f in ('LOG', 'LOG.old'):   # LevelDB's own text log, not data
             if os.path.exists(f'{ldb}/{f}'):
                 os.remove(f'{ldb}/{f}')
         self.d, self.t = d, time.time()
-        sock = '/tmp/o.ipc'
+        sock = f'/tmp/o{port}.ipc'
         if os.path.exists(sock):
             os.remove(sock)
         with open(f'{d}.log', 'w') as log:
-            self.p = subprocess.Popen([binary, '--datadir', d, '--port', '40001', '--nat=none', '--nodiscover', '--bootnodes=',
+            self.p = subprocess.Popen([binary, '--datadir', d, '--port', str(port), '--nat=none', '--nodiscover', '--bootnodes=',
                                        '--ipcpath', sock, '--verbosity=3', *flags], stdout=log, stderr=log)
         self.ok = None
         while time.time() - self.t < 180:
@@ -122,13 +122,23 @@ def tx(ipc, nonce, cid):
 
 
 def make_base(d):
-    n = Node(d, flags=('--fakenet=1/1', '--fastemit'))
+    n = Node(d, flags=('--fakenet=1/1',))
+    peer = Node(f'{d}-peer', port=40002)   # a validator without a peer sends no events
+    enode = re.sub(r'@.*', '@127.0.0.1:40002', peer.ipc.call('admin_nodeInfo')['enode'])
+    n.ipc.call('admin_addPeer', enode)
     cid = int(n.ipc.call('eth_chainId'), 16)
     for i in range(30):
         tx(n.ipc, i, cid)
-        time.sleep(0.5)
-    time.sleep(5)
+        end = time.time() + 240
+        while int(n.ipc.call('eth_getBalance', '0x' + '77' * 20, 'latest'), 16) != sum(10 ** 15 + j for j in range(i + 1)):
+            if time.time() > end:
+                print(open(f'{d}.log').read()[-3000:])
+                raise SystemExit(f'transaction {i} is not in a block')
+            time.sleep(0.2)
+    say('the chain has', int(n.ipc.call('eth_blockNumber'), 16), 'blocks')
     n.stop()
+    peer.stop()
+    shutil.rmtree(f'{d}-peer')
     subprocess.run([TOOL, 'fill', main_db(d), KEYS, TABLE], check=True)
     n = Node(d)
     if not n.ok:
