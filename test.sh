@@ -2,7 +2,7 @@ set -u
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq; apt-get install -yqq needrestart >/dev/null 2>&1; dpkg-query -W needrestart
 check() {
-perl -e 'our %nrconf; do "/etc/needrestart/needrestart.conf" or die "config: $@$!";
+perl -e 'our %nrconf; do "/etc/needrestart/needrestart.conf"; die "config: $@$!" if $@ || !%nrconf;
   for my $s (@ARGV) { my ($r) = grep { $s =~ /$_/ } keys %{$nrconf{override_rc}};
     print "$s: ", (defined $r && !$nrconf{override_rc}{$r} ? "left alone" : "may be restarted"), "\n" }' \
   vinu-opera.service vinu-validator-v1.service vinu-skandha.service cron.service
