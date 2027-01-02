@@ -9,7 +9,6 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
-	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/holiman/uint256"
@@ -379,9 +378,8 @@ func (tr *TraceStructLogger) ProcessTx() {
 	}
 }
 
-// SaveTrace persists the trace to the KV store and resets the logger.
-func (tr *TraceStructLogger) SaveTrace() {
-	defer tr.reset()
+// FinishTrace returns the traces of the transaction as SaveTrace saves them.
+func (tr *TraceStructLogger) FinishTrace() *[]ActionTrace {
 	if tr.rootTrace == nil {
 		tr.rootTrace = &CallTrace{}
 		tr.rootTrace.AddTrace(GetErrorTraceFromLogger(tr))
@@ -389,8 +387,15 @@ func (tr *TraceStructLogger) SaveTrace() {
 	if tr.feeRefund != nil && len(tr.rootTrace.Actions) > 0 {
 		tr.rootTrace.Actions[0].FeeRefund = (*hexutil.Big)(tr.feeRefund)
 	}
+	return &tr.rootTrace.Actions
+}
+
+// SaveTrace persists the trace to the KV store and resets the logger.
+func (tr *TraceStructLogger) SaveTrace() {
+	defer tr.reset()
+	traces := tr.FinishTrace()
 	if tr.store != nil {
-		tracesBytes, err := json.Marshal(tr.rootTrace.Actions)
+		tracesBytes, err := json.Marshal(*traces)
 		if err != nil {
 			log.Error("Failed to marshal tx trace", "txHash", tr.tx.String(), "err", err)
 			return
@@ -622,15 +627,6 @@ func GetErrorTraceFromLogger(tr *TraceStructLogger) *ActionTrace {
 		return nil
 	}
 	return createErrorTrace(tr.blockHash, tr.blockNumber, tr.from, tr.to, tr.tx, tr.gasUsed, tr.inputData, hexutil.Big(tr.value), uint64(tr.txIndex), tr.err)
-}
-
-// GetErrorTraceFromMsg constructs a filled error trace from a transaction message.
-func GetErrorTraceFromMsg(msg *types.Message, blockHash common.Hash, blockNumber big.Int, txHash common.Hash, index uint64, err error) *ActionTrace {
-	if msg == nil {
-		return createErrorTrace(blockHash, blockNumber, nil, &common.Address{}, txHash, 0, []byte{}, hexutil.Big{}, index, err)
-	}
-	from := msg.From()
-	return createErrorTrace(blockHash, blockNumber, &from, msg.To(), txHash, msg.Gas(), msg.Data(), hexutil.Big(*msg.Value()), index, err)
 }
 
 func createErrorTrace(blockHash common.Hash, blockNumber big.Int,

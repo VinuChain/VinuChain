@@ -14,7 +14,6 @@ import (
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/params"
@@ -137,9 +136,6 @@ func (b *cachedBlockBackend) BlockByNumber(context.Context, rpc.BlockNumber) (*e
 }
 func (b *cachedBlockBackend) CurrentBlock() *evmcore.EvmBlock  { return b.block }
 func (b *cachedBlockBackend) ChainConfig() *params.ChainConfig { return params.TestChainConfig }
-func (b *cachedBlockBackend) GetBlockContext(_ *evmcore.EvmHeader) vm.BlockContext {
-	return vm.BlockContext{}
-}
 func (b *cachedBlockBackend) TxTraceByHash(context.Context, common.Hash) (*[]txtrace.ActionTrace, error) {
 	b.cancel()
 	return &[]txtrace.ActionTrace{{}}, nil
@@ -353,11 +349,8 @@ type receiptMismatchBackend struct {
 
 func (b *receiptMismatchBackend) CurrentBlock() *evmcore.EvmBlock  { return b.block }
 func (b *receiptMismatchBackend) ChainConfig() *params.ChainConfig { return params.TestChainConfig }
-func (b *receiptMismatchBackend) GetBlockContext(_ *evmcore.EvmHeader) vm.BlockContext {
-	return vm.BlockContext{}
-}
 func (b *receiptMismatchBackend) TxTraceByHash(_ context.Context, _ common.Hash) (*[]txtrace.ActionTrace, error) {
-	return nil, errors.New("not cached")
+	return nil, nil
 }
 func (b *receiptMismatchBackend) StateAndHeaderByNumberOrHash(_ context.Context, _ rpc.BlockNumberOrHash) (*state.StateDB, *evmcore.EvmHeader, error) {
 	return b.stateDB, nil, nil

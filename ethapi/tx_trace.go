@@ -21,7 +21,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/big"
 	"runtime"
 	"runtime/debug"
 	"sort"
@@ -30,19 +29,21 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
-	"github.com/ethereum/go-ethereum/core/state"
-	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/log"
-	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/Fantom-foundation/go-opera/evmcore"
-	"github.com/Fantom-foundation/go-opera/opera"
-	"github.com/Fantom-foundation/go-opera/opera/contracts/sfc"
 	"github.com/Fantom-foundation/go-opera/txtrace"
-	"github.com/Fantom-foundation/go-opera/utils/signers/gsignercache"
 )
+
+// ErrNoTraceStore means a node has no transaction trace store configured, so a
+// replayed trace can't be saved. It is expected on such a node, unlike a real
+// save failure.
+var ErrNoTraceStore = errors.New("transaction trace store is not initialized")
+
+// ErrGenesisBlock means that a block came with the node's genesis without a
+// recorded epoch, so it can't be replayed. Its trace entries say so instead.
+var ErrGenesisBlock = errors.New("a genesis block without a recorded epoch can't be replayed")
 
 // PublicTxTraceAPI provides an API to access transaction tracing.
 type PublicTxTraceAPI struct {
@@ -54,238 +55,76 @@ func NewPublicTxTraceAPI(b Backend) *PublicTxTraceAPI {
 	return &PublicTxTraceAPI{b}
 }
 
-// ReplayTxTimeout limits the replay of one transaction. It is a variable so that
-// tests can shorten it.
-var ReplayTxTimeout = 5 * time.Second
-
-// errReplayCutOff means that a replay was stopped before the transaction ended.
-var errReplayCutOff = errors.New("timeout when replaying tx")
-
-// traceTx executes a single transaction with the trace logger enabled.
-func (s *PublicTxTraceAPI) traceTx(
-	ctx context.Context, blockCtx vm.BlockContext, msg types.Message,
-	state *state.StateDB, block *evmcore.EvmBlock, tx *types.Transaction, index uint64,
-	status uint64, chainConfig *params.ChainConfig) (*[]txtrace.ActionTrace, error) {
-
-	cfg := opera.DefaultVMConfig
-	cfg.Debug = true
-	txTracer := txtrace.NewTraceStructLogger(nil)
-	cfg.Tracer = txTracer
-	cfg.NoBaseFee = true
-
-	request := ctx
-	var cancel context.CancelFunc
-	ctx, cancel = context.WithTimeout(ctx, ReplayTxTimeout)
-	defer cancel()
-
-	txTracer.SetTx(tx.Hash())
-	txTracer.SetFrom(msg.From())
-	txTracer.SetTo(msg.To())
-	txTracer.SetValue(*msg.Value())
-	txTracer.SetBlockHash(block.Hash)
-	txTracer.SetBlockNumber(block.Number)
-	txTracer.SetTxIndex(uint(index))
-	txTracer.SetGasUsed(tx.Gas())
-
-	txContext := evmcore.NewEVMTxContext(msg)
-	vmenv := vm.NewEVM(blockCtx, txContext, state, chainConfig, cfg)
-
-	go func() {
-		<-ctx.Done()
-		vmenv.Cancel()
-	}()
-
-	gp := new(evmcore.GasPool).AddGas(msg.Gas())
-	state.Prepare(tx.Hash(), int(index))
-	result, err := evmcore.ApplyMessage(vmenv, msg, gp, big.NewInt(0))
-
-	if result != nil {
-		txTracer.SetGasUsed(result.UsedGas)
-	}
-	txTracer.ProcessTx()
-	traceActions := txTracer.GetTraceActions()
-	state.Finalise(true)
-	// The state treats a failed read as empty. Don't report what follows from
-	// that as a mismatch with the receipt.
-	if stateErr := state.Error(); stateErr != nil {
-		return nil, stateErr
-	}
-	// A transaction that was cut off leaves a wrong state for the ones after it.
-	if ctx.Err() != nil {
-		// The request ended: the client left or its time limit passed, and the
-		// caller gets that error. No reason to warn.
-		logCutOff := log.Warn
-		if request.Err() != nil {
-			logCutOff = log.Debug
-		}
-		logCutOff("Replay of a transaction was cut off", "txHash", tx.Hash().String(), "err", ctx.Err())
-		return nil, errReplayCutOff
-	}
-	if err != nil {
-		errTrace := txtrace.GetErrorTraceFromMsg(&msg, block.Hash, *block.Number, tx.Hash(), index, err)
-		at := []txtrace.ActionTrace{*errTrace}
-		if status == 1 {
-			log.Error("State mismatch replaying tx: failed but receipt shows success", "txHash", tx.Hash().String(), "err", err)
-			return nil, fmt.Errorf("state mismatch replaying tx %s: failed but receipt shows success", tx.Hash().String())
-		}
-		return &at, nil
-	}
-	if result != nil && result.Err != nil {
-		if len(*traceActions) == 0 {
-			log.Error("error in result when replaying transaction", "txHash", tx.Hash().String(), "err", result.Err.Error())
-			errTrace := txtrace.GetErrorTraceFromMsg(&msg, block.Hash, *block.Number, tx.Hash(), index, result.Err)
-			return &[]txtrace.ActionTrace{*errTrace}, nil
-		}
-		if status == 1 {
-			log.Error("State mismatch replaying tx: reverted but receipt shows success", "txHash", tx.Hash().String(), "err", result.Err)
-			return nil, fmt.Errorf("state mismatch replaying tx %s: reverted but receipt shows success", tx.Hash().String())
-		}
-		return traceActions, nil
-	}
-	if status == 0 {
-		log.Error("State mismatch replaying tx: succeeded but receipt shows failure", "txHash", tx.Hash().String())
-		return nil, fmt.Errorf("state mismatch replaying tx %s: succeeded but receipt shows failure", tx.Hash().String())
-	}
-	return traceActions, nil
-}
-
-// traceBlock replays all transactions in the block and returns their traces.
+// traceBlock returns the traces of the block's transactions, or only of txHash.
+// It replays the block for those without a saved trace, and saves them.
 func (s *PublicTxTraceAPI) traceBlock(ctx context.Context, block *evmcore.EvmBlock, txHash *common.Hash, traceIndex *[]hexutil.Uint) (*[]txtrace.ActionTrace, error) {
-	var (
-		blockNumber   int64
-		parentBlockNr rpc.BlockNumber
-	)
-
-	if block != nil && block.NumberU64() > 0 {
-		blockNumber = block.Number.Int64()
-		parentBlockNr = rpc.BlockNumber(blockNumber - 1)
-	} else {
+	if block == nil || block.NumberU64() == 0 {
 		return nil, fmt.Errorf("invalid block for tracing")
 	}
+	if latest := s.b.CurrentBlock(); latest.Number.Cmp(block.Number) < 0 {
+		return nil, fmt.Errorf("invalid block %v for tracing, current block is %v", block.Number, latest.Number)
+	}
 
-	if s.b.CurrentBlock().Number.Int64() < blockNumber {
-		return nil, fmt.Errorf("invalid block %v for tracing, current block is %v", blockNumber, s.b.CurrentBlock())
+	traces := make([]*[]txtrace.ActionTrace, len(block.Transactions))
+	missing, replay := make([]bool, len(block.Transactions)), false
+	for i, tx := range block.Transactions {
+		if txHash != nil && *txHash != tx.Hash() {
+			continue
+		}
+		var err error
+		if traces[i], err = s.b.TxTraceByHash(ctx, tx.Hash()); err != nil {
+			return nil, err
+		}
+		if traces[i] == nil {
+			missing[i], replay = true, true
+		}
+	}
+	if replay {
+		number := rpc.BlockNumber(block.Number.Int64())
+		receipts, err := s.b.GetReceiptsByNumber(ctx, number)
+		if err != nil {
+			return nil, fmt.Errorf("cannot get receipts for block %d, error: %w", number, err)
+		}
+		if len(receipts) != len(block.Transactions) {
+			return nil, fmt.Errorf("receipt count mismatch for block %d: %d txs but %d receipts", number, len(block.Transactions), len(receipts))
+		}
+		replayed, err := s.replayBlock(ctx, block, receipts, missing)
+		genesis := errors.Is(err, ErrGenesisBlock)
+		if genesis {
+			replayed = genesisTraces(block)
+		} else if err != nil {
+			return nil, err
+		}
+		for i, tx := range block.Transactions {
+			if !missing[i] {
+				continue
+			}
+			traces[i] = replayed[i]
+			if genesis || ctx.Err() != nil {
+				// A genesis entry isn't a trace, so it isn't saved.
+				// Nothing is saved either once the request's time limit has
+				// passed or it was cancelled: don't pay for marshalling and
+				// writing that late.
+				// TxTraceSave checks that for each save too. The other traces
+				// still belong in the answer.
+				continue
+			}
+			if data, err := json.Marshal(replayed[i]); err != nil {
+				log.Error("Cannot marshal tx traces for storage", "txHash", tx.Hash(), "err", err)
+			} else if err := s.b.TxTraceSave(ctx, tx.Hash(), data); errors.Is(err, ErrNoTraceStore) {
+				log.Debug("Cannot save tx trace: no trace store", "txHash", tx.Hash())
+			} else if err != nil && ctx.Err() == nil {
+				log.Error("Cannot save tx trace to store", "txHash", tx.Hash(), "err", err)
+			}
+		}
 	}
 
 	callTrace := txtrace.CallTrace{
 		Actions: make([]txtrace.ActionTrace, 0),
 	}
-
-	signer := gsignercache.Wrap(types.MakeSigner(s.b.ChainConfig(), block.Number))
-	blockCtx := s.b.GetBlockContext(block.Header())
-
-	allTxOK := true
-	for _, tx := range block.Transactions {
-		traces, err := s.b.TxTraceByHash(ctx, tx.Hash())
-		if err == nil {
-			if txHash == nil || *txHash == tx.Hash() {
-				callTrace.AddTraces(traces, traceIndex)
-				if txHash != nil {
-					break
-				}
-			}
-		} else {
-			allTxOK = false
-			break
-		}
-	}
-
-	if !allTxOK {
-		stateDB, _, err := s.b.StateAndHeaderByNumberOrHash(ctx, rpc.BlockNumberOrHash{BlockNumber: &parentBlockNr})
-		if err != nil {
-			return nil, fmt.Errorf("cannot get state for block %v, error: %v", block.NumberU64(), err.Error())
-		}
-		receipts, err := s.b.GetReceiptsByNumber(ctx, rpc.BlockNumber(blockNumber))
-		if err != nil {
-			log.Debug("Cannot get receipts for block", "block", blockNumber, "err", err.Error())
-			return nil, fmt.Errorf("cannot get receipts for block %v, error: %v", block.NumberU64(), err.Error())
-		}
-		if len(receipts) != len(block.Transactions) {
-			return nil, fmt.Errorf("receipt count mismatch for block %d: %d txs but %d receipts", blockNumber, len(block.Transactions), len(receipts))
-		}
-
-		callTrace = txtrace.CallTrace{
-			Actions: make([]txtrace.ActionTrace, 0),
-		}
-
-		for i, tx := range block.Transactions {
-			if txHash == nil || *txHash == tx.Hash() {
-				log.Debug("Replaying transaction", "txHash", tx.Hash().String())
-				index := uint64(i)
-				msg, err := tx.AsMessage(signer, block.BaseFee)
-				if err != nil {
-					callTrace.AddTrace(txtrace.GetErrorTrace(block.Hash, *block.Number, nil, tx.To(), tx.Hash(), index, errors.New("not able to decode tx")))
-					continue
-				}
-				from := msg.From()
-				if tx.To() != nil && *tx.To() == sfc.ContractAddress {
-					errTrace := txtrace.GetErrorTrace(block.Hash, *block.Number, &from, tx.To(), tx.Hash(), index, errors.New("sfc tx"))
-					at := []txtrace.ActionTrace{*errTrace}
-					callTrace.AddTrace(errTrace)
-					if jsonTraceBytes, err := json.Marshal(&at); err == nil {
-						if saveErr := s.b.TxTraceSave(ctx, tx.Hash(), jsonTraceBytes); saveErr != nil {
-							log.Debug("Cannot save sfc tx trace", "txHash", tx.Hash().String(), "err", saveErr)
-						}
-					}
-				} else {
-					txTraces, err := s.traceTx(ctx, blockCtx, msg, stateDB, block, tx, index, receipts[i].Status, s.b.ChainConfig())
-					// the state treats a failed read as empty, so the traces would be wrong
-					if stateErr := stateDB.Error(); stateErr != nil {
-						return nil, fmt.Errorf("cannot replay tx %s: %w", tx.Hash().String(), stateErr)
-					}
-					// A request that ends during a replay cuts it off, and the
-					// transactions after it run on the wrong state.
-					if ctxErr := ctx.Err(); ctxErr != nil {
-						return nil, fmt.Errorf("cannot replay tx %s: %w", tx.Hash().String(), ctxErr)
-					}
-					if errors.Is(err, errReplayCutOff) {
-						return nil, fmt.Errorf("cannot replay tx %s: %w", tx.Hash().String(), err)
-					}
-					if err != nil {
-						log.Debug("Cannot get transaction trace", "txHash", tx.Hash().String(), "err", err.Error())
-						callTrace.AddTrace(txtrace.GetErrorTraceFromMsg(&msg, block.Hash, *block.Number, tx.Hash(), index, err))
-					} else {
-						callTrace.AddTraces(txTraces, traceIndex)
-						if jsonTraceBytes, marshalErr := json.Marshal(txTraces); marshalErr != nil {
-							log.Error("Cannot marshal tx traces for storage", "txHash", tx.Hash().String(), "err", marshalErr)
-						} else if saveErr := s.b.TxTraceSave(ctx, tx.Hash(), jsonTraceBytes); saveErr != nil {
-							log.Error("Cannot save tx trace to store", "txHash", tx.Hash().String(), "err", saveErr)
-						}
-					}
-				}
-				if txHash != nil {
-					break
-				}
-			} else {
-				log.Debug("Replaying transaction without trace", "txHash", tx.Hash().String())
-				msg, err := tx.AsMessage(signer, block.BaseFee)
-				if err != nil {
-					return nil, fmt.Errorf("cannot decode tx %s: %w", tx.Hash().String(), err)
-				}
-				stateDB.Prepare(tx.Hash(), i)
-				vmConfig := opera.DefaultVMConfig
-				vmConfig.NoBaseFee = true
-				vmConfig.Debug = false
-				vmConfig.Tracer = nil
-				vmenv := vm.NewEVM(blockCtx, evmcore.NewEVMTxContext(msg), stateDB, s.b.ChainConfig(), vmConfig)
-				res, applyErr := evmcore.ApplyMessage(vmenv, msg, new(evmcore.GasPool).AddGas(msg.Gas()), big.NewInt(0))
-				stateDB.Finalise(true)
-				if stateErr := stateDB.Error(); stateErr != nil {
-					return nil, fmt.Errorf("cannot replay tx %s: %w", tx.Hash().String(), stateErr)
-				}
-				failed := applyErr != nil
-				if applyErr != nil {
-					log.Error("Cannot replay transaction", "txHash", tx.Hash().String(), "err", applyErr.Error())
-				}
-				if res != nil && res.Err != nil {
-					failed = true
-					log.Debug("Error replaying transaction", "txHash", tx.Hash().String(), "err", res.Err.Error())
-				}
-				if (failed && receipts[i].Status == 1) || (!failed && receipts[i].Status == 0) {
-					log.Error("State mismatch replaying tx without trace", "txHash", tx.Hash().String())
-					return nil, fmt.Errorf("state mismatch replaying tx %s", tx.Hash().String())
-				}
-			}
+	for _, txTraces := range traces {
+		if txTraces != nil {
+			callTrace.AddTraces(txTraces, traceIndex)
 		}
 	}
 
@@ -305,6 +144,17 @@ func (s *PublicTxTraceAPI) traceBlock(ctx context.Context, block *evmcore.EvmBlo
 	}
 
 	return &callTrace.Actions, nil
+}
+
+// genesisTraces returns an error entry for each transaction of a genesis block
+// that can't be replayed.
+func genesisTraces(block *evmcore.EvmBlock) []*[]txtrace.ActionTrace {
+	res := make([]*[]txtrace.ActionTrace, len(block.Transactions))
+	for i, tx := range block.Transactions {
+		trace := txtrace.GetErrorTrace(block.Hash, *block.Number, nil, tx.To(), tx.Hash(), uint64(i), ErrGenesisBlock)
+		res[i] = &[]txtrace.ActionTrace{*trace}
+	}
+	return res
 }
 
 // Block implements trace_block: returns all transaction traces in the given block.
@@ -352,7 +202,10 @@ func (s *PublicTxTraceAPI) traceTxHash(ctx context.Context, hash common.Hash, tr
 		Actions: make([]txtrace.ActionTrace, 0),
 	}
 	traces, err := s.b.TxTraceByHash(ctx, hash)
-	if err == nil && len(*traces) > 0 {
+	if err != nil {
+		return nil, err
+	}
+	if traces != nil {
 		callTrace.AddTraces(traces, traceIndex)
 	}
 	if len(callTrace.Actions) != 0 {

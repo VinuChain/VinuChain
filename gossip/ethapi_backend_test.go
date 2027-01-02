@@ -234,14 +234,15 @@ func TestStateReadErrorsInReplaysAndPayback(t *testing.T) {
 	env := newTestEnv(2, 1)
 	defer env.Close()
 
-	// a contract that returns 2**84
-	receipts, err := env.ApplyTxs(time.Second, env.Contract(1, common.Big0, "0x6c600160541b60005260206000f3600052600d6013f3"))
+	// two contracts that return 2**84
+	const code = "0x6c600160541b60005260206000f3600052600d6013f3"
+	receipts, err := env.ApplyTxs(time.Second, env.Contract(1, common.Big0, code), env.Contract(1, common.Big0, code))
 	must.NoError(err)
-	contract := receipts[0].ContractAddress
+	contract, stakes := receipts[0].ContractAddress, receipts[1].ContractAddress
 	stake := new(big.Int).Lsh(common.Big1, 84)
 	answer := hexutil.Bytes(common.BigToHash(stake).Bytes())
 
-	// a block with a transfer and a call of the contract
+	// a block with a transfer and a call of the first contract
 	transfer := env.Transfer(1, 2, common.Big1)
 	opts := env.Pay(1)
 	call, err := opts.Signer(opts.From, types.NewTransaction(opts.Nonce.Uint64(), contract, common.Big0, 100000, opts.GasPrice, nil))
@@ -250,9 +251,10 @@ func TestStateReadErrorsInReplaysAndPayback(t *testing.T) {
 	must.NoError(err)
 	must.Equal(receipts[0].BlockNumber, receipts[1].BlockNumber)
 
-	// read the payback stakes from the same contract
+	// read the payback stakes from the second contract, also before each
+	// replayed transaction
 	bs, es := env.store.GetBlockState(), env.store.GetEpochState()
-	es.Rules.Economy.QuotaCacheAddress = contract
+	es.Rules.Economy.QuotaCacheAddress = stakes
 	env.store.SetBlockEpochState(bs, es)
 
 	// the payback of the previous epoch, which took 1000 seconds
@@ -334,13 +336,14 @@ func TestStateReadErrorsInReplaysAndPayback(t *testing.T) {
 	databases := []struct {
 		name         string
 		fails        func(key common.Hash) bool
-		replayFails  []*types.Transaction // transactions that cannot be replayed
+		replayFails  bool
 		paybackFails bool
 	}{
-		{"healthy", failing(), nil, false},
-		{"failed read of the contract", failing(node(parent, contract), node(latest, contract)), []*types.Transaction{call}, true},
-		{"failed read of the sender", failing(node(parent, env.Address(1))), []*types.Transaction{transfer, call}, false},
-		{"pruned state", failing(parent, latest), []*types.Transaction{transfer, call}, true},
+		{"healthy", failing(), false, false},
+		{"failed read of the contract", failing(node(parent, contract), node(latest, contract)), true, false},
+		{"failed read of the stakes", failing(node(parent, stakes), node(latest, stakes)), true, true},
+		{"failed read of the sender", failing(node(parent, env.Address(1))), true, false},
+		{"pruned state", failing(parent, latest), true, true},
 	}
 
 	env.store.evm.Snaps = nil // read from the state trie
@@ -361,14 +364,9 @@ func TestStateReadErrorsInReplaysAndPayback(t *testing.T) {
 					require.NoError(err)
 					return trace
 				}
-				fails := false
-				for _, tx := range db.replayFails {
-					require.Empty(saved(tx), "saved trace of a failed replay")
-					for _, want := range replay.txs {
-						fails = fails || tx == want
-					}
-				}
-				if fails {
+				if db.replayFails { // a trace is only right if the whole block is
+					require.Empty(saved(transfer), "saved trace of a failed replay")
+					require.Empty(saved(call), "saved trace of a failed replay")
 					require.ErrorContains(err, "missing trie node")
 					require.Nil(got)
 					// no false alarm about the receipt
@@ -432,20 +430,6 @@ func TestStateReadErrorsInReplaysAndPayback(t *testing.T) {
 		api := ethapi.NewPublicTxTraceAPI(cancelOnReceipts{env.EthAPI, cancel})
 		got, err := api.Block(cancelled, block)
 		require.ErrorIs(t, err, context.Canceled)
-		require.Nil(t, got)
-		for _, tx := range []*types.Transaction{transfer, call} {
-			saved, err := env.store.txtraceStore.GetTx(tx.Hash())
-			require.NoError(t, err)
-			require.Empty(t, saved)
-		}
-	})
-	t.Run("a transaction that runs too long saves nothing", func(t *testing.T) {
-		env.store.evm.EvmState = state.NewDatabase(env.store.evm.EvmDb)
-		env.store.txtraceStore = txtrace.NewStore(memorydb.New())
-		defer func(d time.Duration) { ethapi.ReplayTxTimeout = d }(ethapi.ReplayTxTimeout)
-		ethapi.ReplayTxTimeout = 0
-		got, err := traces.Block(ctx, block)
-		require.ErrorContains(t, err, "timeout when replaying tx")
 		require.Nil(t, got)
 		for _, tx := range []*types.Transaction{transfer, call} {
 			saved, err := env.store.txtraceStore.GetTx(tx.Hash())
