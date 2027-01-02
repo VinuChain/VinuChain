@@ -190,7 +190,7 @@ func (b pcCrashBatch) Write() error {
 func pcCrash(t *testing.T, c pcCase, cfg Configs) {
 	raw, scoped := SupportedDBs(c.chaindata(), cfg.DBs.RuntimeCache)
 	for typ, producer := range raw {
-		if strings.HasSuffix(string(typ), "-fsh") {
+		if string(typ) == c.backend+"-fsh" { // count only this backend's writes
 			raw[typ] = pcCrashProducer{producer}
 			scoped[typ] = flushable.NewSyncedPool(raw[typ], FlushIDKey)
 		}

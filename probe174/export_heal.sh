@@ -47,7 +47,7 @@ for pair in $cases; do
   fi
 
   # db heal: crash in the middle of a flush, then heal with each binary.
-  for at in 1 2 3; do
+  for at in 1 2 3 4 5 6; do
     crashed="$orig-k$at"; rm -rf "$crashed"; cp -a "$orig" "$crashed"
     child new crash "-k$at" PC_CRASH_AT=$at >/dev/null 2>&1; status=$?
     echo "RESULT crash $case at write $at: child exit nonzero=$([[ $status != 0 ]] && echo true || echo false) $(probe new dirty PC_CASE="$case" PC_SUFFIX="-k$at" | sed 's/^RESULT //')"
