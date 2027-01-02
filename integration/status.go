@@ -17,6 +17,14 @@ func FirstLaunchPending(chaindataDir string) bool {
 	return isInterrupted(chaindataDir) || isEmpty(chaindataDir) || isEmptyDBSkeleton(chaindataDir)
 }
 
+func isDBDirectory(entry os.DirEntry) bool {
+	switch entry.Name() {
+	case "leveldb-fsh", "leveldb-flg", "leveldb-drc", "pebble-fsh", "pebble-flg", "pebble-drc":
+		return entry.IsDir()
+	}
+	return false
+}
+
 // isEmptyDBSkeleton recognizes a MakeEngine crash between creating its database
 // directories and writing the unfinished marker.
 func isEmptyDBSkeleton(chaindataDir string) bool {
@@ -25,13 +33,18 @@ func isEmptyDBSkeleton(chaindataDir string) bool {
 		return false
 	}
 	for _, entry := range entries {
-		switch entry.Name() {
-		case "leveldb-fsh", "leveldb-flg", "leveldb-drc", "pebble-fsh", "pebble-flg", "pebble-drc":
-		default:
+		if entry.Name() == chaindataLock {
+			info, err := entry.Info()
+			if err != nil || !info.Mode().IsRegular() || info.Size() != 0 {
+				return false
+			}
+			continue
+		}
+		if !isDBDirectory(entry) {
 			return false
 		}
 		contents, err := os.ReadDir(path.Join(chaindataDir, entry.Name()))
-		if err != nil || !entry.IsDir() || len(contents) != 0 {
+		if err != nil || len(contents) != 0 {
 			return false
 		}
 	}

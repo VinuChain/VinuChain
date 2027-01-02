@@ -25,9 +25,11 @@ func TransformPlan(chaindataDir string) string {
 	return filepath.Join(TransformDir(chaindataDir), "plan.json")
 }
 
+const chaindataLock = ".opera.lock"
+
 // LockChaindata excludes other database users until the caller releases it.
-// Keep the lock beside the physical directory. An empty chaindata means a
-// first start, and restarting genesis processing can remove that directory.
+// A lock inside chaindata follows directory links, junctions and mounts without
+// requiring write access to their parents. Genesis recovery keeps it in place.
 func LockChaindata(chaindataDir string) (unlock func(), err error) {
 	if chaindataDir == "inmemory" || chaindataDir == "" {
 		return func() {}, nil
@@ -36,21 +38,20 @@ func LockChaindata(chaindataDir string) (unlock func(), err error) {
 	if err != nil {
 		return nil, err
 	}
-	// A new node may not have a directory yet. An existing link, including
-	// one with a missing target, must never fall back to a different lock.
-	if _, err := os.Lstat(dir); err == nil {
-		dir, err = filepath.EvalSymlinks(dir)
-		if err != nil {
-			return nil, err
-		}
-	} else if !os.IsNotExist(err) {
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
-	name := dir + ".lock"
-	if err := os.MkdirAll(filepath.Dir(name), 0700); err != nil {
-		return nil, err
+	name := filepath.Join(dir, chaindataLock)
+	// On Windows Flock truncates an existing file. Never use a link, a
+	// directory or a nonempty file as the lock.
+	info, err := os.Lstat(name)
+	if err == nil && (!info.Mode().IsRegular() || info.Size() != 0) {
+		return nil, fmt.Errorf("expected an empty regular lock file at %s", name)
 	}
-	lock, _, err := fileutil.Flock(name)
+	var lock fileutil.Releaser
+	if err == nil || os.IsNotExist(err) {
+		lock, _, err = fileutil.Flock(name)
+	}
 	if err != nil {
 		const sharingViolation = syscall.Errno(32) // ERROR_SHARING_VIOLATION on Windows
 		if errors.Is(err, syscall.EWOULDBLOCK) || (runtime.GOOS == "windows" && errors.Is(err, sharingViolation)) {

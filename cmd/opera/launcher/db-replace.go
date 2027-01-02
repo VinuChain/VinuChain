@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
 
+	"github.com/Fantom-foundation/lachesis-base/kvdb"
 	"github.com/Fantom-foundation/lachesis-base/kvdb/multidb"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/syndtr/goleveldb/leveldb/opt"
@@ -236,17 +238,18 @@ func syncMove(from, to string) error {
 // table lists and flush markers have been checked.
 func finishTransform(chaindataDir string) error {
 	planFile := integration.TransformPlan(chaindataDir)
-	err := replaceDBs(chaindataDir, planFile)
-	if err == nil {
-		// without the plan, the originals aren't needed
-		err = errors.Join(removeAll(planFile), syncDir(filepath.Dir(planFile)))
-	}
-	if err != nil {
+	if err := replaceDBs(chaindataDir, planFile); err != nil {
 		return errors.Join(fmt.Errorf("failed to replace the databases: %w", err), integration.CheckTransformFinished(chaindataDir))
 	}
-	// A successful removal must also leave the databases usable on restart.
-	if err := integration.CheckTransformFinished(chaindataDir); err != nil {
-		return err
+	// A removed plan no longer stops startup, even if its directory sync
+	// failed. Retain the backups and make the correct retry explicit.
+	err := errors.Join(removeAll(planFile), syncDir(filepath.Dir(planFile)))
+	if pending := integration.CheckTransformFinished(chaindataDir); pending != nil {
+		return errors.Join(err, pending)
+	}
+	if err != nil {
+		return fmt.Errorf("the new layout is in place, but plan removal could not be confirmed. "+
+			"Rerun the same 'opera db transform' command with the same --db.preset before starting the node: %w", err)
 	}
 	log.Info("Removing old DBs")
 	if err := removeTransformDir(chaindataDir); err != nil {
@@ -272,6 +275,9 @@ func replaceDBs(chaindataDir, planFile string) error {
 	// its directory sync. The plan must survive before any database moves.
 	if err := syncDir(filepath.Dir(planFile)); err != nil {
 		return err
+	}
+	if err := checkTransformInventory(chaindataDir, plan); err != nil {
+		return fmt.Errorf("cannot verify transform plan: %w", err)
 	}
 	moveOnce := func(from, to string, reused bool) error {
 		left, err := exists(from)
@@ -321,6 +327,163 @@ func replaceDBs(chaindataDir, planFile string) error {
 	return err
 }
 
+// A damaged plan can still be valid JSON. Before moving anything, account for
+// every source table exactly once, including those already in backups. A
+// destination check alone cannot detect an unrelated database in Originals.
+func checkTransformInventory(dir string, plan transformPlan) error {
+	live, types := integration.SupportedDBs(dir, checkCache)
+	backups, _ := integration.SupportedDBs(originalsDir(dir), checkCache)
+	originals := make(map[multidb.DBLocator]bool)
+	copies := make(map[multidb.DBLocator]bool)
+	add := func(set map[multidb.DBLocator]bool, db multidb.DBLocator) error {
+		if set[db] || live[db.Type] == nil || !filepath.IsLocal(db.Name) || filepath.Base(db.Name) != db.Name || db.Name == "." {
+			return fmt.Errorf("invalid or duplicate database %q/%q", db.Type, db.Name)
+		}
+		set[db] = true
+		return nil
+	}
+	for _, db := range plan.Originals {
+		if err := add(originals, db); err != nil {
+			return err
+		}
+	}
+	for _, db := range plan.Copies {
+		if err := add(copies, db); err != nil {
+			return err
+		}
+	}
+	if err := checkStagedDBs(originalsDir(dir), originals, live); err != nil {
+		return err
+	}
+	if err := checkStagedDBs(copiesDir(dir), copies, live); err != nil {
+		return err
+	}
+	// A rename must be separate from both the copy moves and other renames.
+	destinations := maps.Clone(copies)
+	used := maps.Clone(originals)
+	maps.Copy(used, copies)
+	for _, change := range plan.Renames {
+		if err := add(used, change.Old); err != nil {
+			return err
+		}
+		if err := add(used, change.New); err != nil {
+			return err
+		}
+		if !interchangeableType(change.Old.Type, change.New.Type, types) {
+			return fmt.Errorf("incompatible rename from %s to %s", change.Old.Type, change.New.Type)
+		}
+		destinations[change.New] = true
+	}
+	for _, route := range plan.Tables {
+		delete(destinations, dbLocatorOf(route))
+	}
+	if len(destinations) != 0 {
+		return errors.New("transform plan has a destination without tables")
+	}
+	remaining := maps.Clone(plan.Tables)
+	for _, db := range plan.Originals {
+		root, raw := dir, live
+		if moved, err := exists(dbPath(originalsDir(dir), db)); err != nil {
+			return err
+		} else if moved {
+			root, raw = originalsDir(dir), backups
+		}
+		tables, err := readTransformTables(root, db, raw)
+		if err != nil {
+			return err
+		}
+		for _, table := range tables {
+			route, ok := remaining[table.Req]
+			if !ok || !copies[dbLocatorOf(route)] {
+				return fmt.Errorf("no matching copy for table %q in %s", table.Req, dbPath(root, db))
+			}
+			delete(remaining, table.Req)
+		}
+	}
+	for _, change := range plan.Renames {
+		db := change.Old
+		if moved, err := exists(dbPath(dir, change.New)); err != nil {
+			return err
+		} else if moved {
+			db = change.New
+		}
+		tables, err := readTransformTables(dir, db, live)
+		if err != nil {
+			return err
+		}
+		for _, table := range tables {
+			route, ok := remaining[table.Req]
+			if !ok || dbLocatorOf(route) != change.New || route.Table != table.Table {
+				return fmt.Errorf("unexpected renamed table %q in %s", table.Req, dbPath(dir, db))
+			}
+			delete(remaining, table.Req)
+		}
+	}
+	if len(remaining) != 0 {
+		return errors.New("transform plan has tables without a source")
+	}
+	return nil
+}
+
+// All staging entries will be deleted after verification. An unlisted
+// backup or copy can be the only remaining copy of a database.
+func checkStagedDBs(root string, planned map[multidb.DBLocator]bool, types map[multidb.TypeName]kvdb.IterableDBProducer) error {
+	info, err := os.Lstat(root)
+	if os.IsNotExist(err) && len(planned) == 0 {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("expected a real directory at %s", root)
+	}
+	dirs, err := os.ReadDir(root)
+	if err != nil {
+		return err
+	}
+	for _, entry := range dirs {
+		typ := multidb.TypeName(entry.Name())
+		name := filepath.Join(root, entry.Name())
+		if !entry.IsDir() || types[typ] == nil {
+			return fmt.Errorf("unexpected working directory entry %s", name)
+		}
+		dbs, err := os.ReadDir(name)
+		if err != nil {
+			return err
+		}
+		for _, db := range dbs {
+			if !db.IsDir() || !planned[multidb.DBLocator{Type: typ, Name: db.Name()}] {
+				return fmt.Errorf("unplanned database or file %s", filepath.Join(name, db.Name()))
+			}
+		}
+	}
+	return nil
+}
+
+func readTransformTables(dir string, db multidb.DBLocator, raw map[multidb.TypeName]kvdb.IterableDBProducer) ([]multidb.TableRecord, error) {
+	name := dbPath(dir, db)
+	info, err := os.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() || raw[db.Type] == nil {
+		return nil, fmt.Errorf("invalid database for planned tables: %s", name)
+	}
+	store, err := raw[db.Type].OpenDB(db.Name)
+	if err != nil {
+		return nil, err
+	}
+	tables, err := multidb.ReadTablesList(store, integration.TablesKey)
+	if err := errors.Join(err, store.Close()); err != nil {
+		return nil, fmt.Errorf("read tables of %s: %w", name, err)
+	}
+	if len(tables) == 0 {
+		return nil, fmt.Errorf("missing table list in %s", name)
+	}
+	return tables, nil
+}
+
 // Listing the databases that happen to be present cannot detect a missing
 // database. Check each destination and its entire table list against the plan.
 func checkMovedTables(chaindataDir string, plan transformPlan) error {
@@ -335,20 +498,9 @@ func checkMovedTables(chaindataDir string, plan transformPlan) error {
 	raw, _ := integration.SupportedDBs(chaindataDir, checkCache)
 	for locator, want := range expected {
 		name := dbPath(chaindataDir, locator)
-		info, err := os.Lstat(name)
+		tables, err := readTransformTables(chaindataDir, locator, raw)
 		if err != nil {
 			return err
-		}
-		if !info.IsDir() || raw[locator.Type] == nil {
-			return fmt.Errorf("invalid database for planned tables: %s", name)
-		}
-		db, err := raw[locator.Type].OpenDB(locator.Name)
-		if err != nil {
-			return err
-		}
-		tables, err := multidb.ReadTablesList(db, integration.TablesKey)
-		if err := errors.Join(err, db.Close()); err != nil {
-			return fmt.Errorf("read tables of %s: %w", name, err)
 		}
 		for _, table := range tables {
 			if prefix, ok := want[table.Req]; !ok || prefix != table.Table {

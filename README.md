@@ -107,6 +107,18 @@ Keep the same preset when starting the node. If the transform stops, keep
 the command finishes that plan and exits. The node and other database commands refuse
 to open the databases while the plan exists.
 
+If the plan is gone but the command could not confirm its removal, the new layout is
+in place. Startup is possible. Rerun the same command with the same preset before
+starting the node so that the command can finish cleanup safely. If a saved plan
+disagrees with the databases, preserve the entire data directory and ask a maintainer
+to check it.
+
+The node and database commands share the empty file `chaindata/.opera.lock`. Leave it
+in place, including when using a link to another drive. An interrupted first start
+will not clear a linked `chaindata`. Check the target and back it up before restarting
+through its real directory. The snapshot script also expects real directories so
+it can archive the data and check for a pending transform.
+
 If an older version left databases in `tmp`, preserve both `tmp` and `chaindata`. Either may
 contain the only complete copy of a database. Back up both and ask a maintainer for help
 before moving or deleting anything.

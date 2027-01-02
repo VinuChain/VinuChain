@@ -82,7 +82,16 @@ fi
 mkdir -p "$output"
 
 ts_utc=$(date -u +%Y%m%dT%H%M%SZ)
-if [[ -e "$datadir/chaindata/transform/plan.json" ]]; then
+# tar stores a linked chaindata as a link and omits the transform work tree.
+# Require a real, searchable root and refuse ambiguous recovery state.
+chain="$datadir/chaindata"
+work="$chain/transform"
+if [[ -L "$chain" || ! -r "$chain" || ! -x "$chain" || -L "$work" ||
+      ( -e "$work" && ( ! -d "$work" || ! -r "$work" || ! -x "$work" ) ) ]]; then
+  echo "Cannot check db transform state. Use real, readable chaindata and transform directories." >&2
+  exit 1
+fi
+if [[ -e "$work/plan.json" || -L "$work/plan.json" ]]; then
   echo "'opera db transform' was interrupted. Run it again to finish first." >&2
   exit 1
 fi
@@ -141,7 +150,7 @@ tar -C "$datadir" \
   --exclude='go-opera/trusted-nodes.json' \
   --exclude='chaindata.bak.*' \
   --exclude='chaindata/transform' \
-  --exclude='chaindata.lock' \
+  --exclude='chaindata/.opera.lock' \
   --exclude='.bash_history' \
   --exclude='history' \
   -czf "$tarball" \

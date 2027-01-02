@@ -369,8 +369,10 @@ func copyDBTable(dbTypes, tmpDbTypes map[multidb.TypeName]kvdb.FullDBProducer, e
 	if err != nil {
 		return err
 	}
+	// The batch is explicitly flushed below. Closing the wrapper would
+	// retry a failed write and could leave the underlying store open.
+	defer func() { err = errors.Join(err, tmpDB.Close()) }()
 	newDB := batched.Wrap(tmpDB)
-	defer func() { err = errors.Join(err, newDB.Close()) }()
 
 	newHumanName := path.Join("transform", string(e.New.Type), e.New.Name)
 	log.Info("Copying DB table", "req", e.Req, "old_db", path.Join(string(e.Old.Type), e.Old.Name), "old_table", e.Old.Table,
