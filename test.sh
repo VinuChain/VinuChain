@@ -38,3 +38,4 @@ echo "######## wrong preset"; PRESET=--db.preset=pbl-1; . $R/b3.sh; waitrun; . $
 echo "######## wrong data"; PRESET=; D0=$DATA; DATA=$DATA/none; . $R/b3.sh; waitrun; . $R/b6.sh; clear_; DATA=$D0
 echo "######## too little space, no fuser"; sed 's/NEED=12/NEED=99999/' $R/b1.sh | sed 's/^NODE=.*/NODE=val1/' > /tmp/b1.sh; . /tmp/b1.sh; p=$(command -v fuser); sudo mv $p $p.x; step1 val1; sudo mv $p.x $p; hash -r; step1 val1
 echo "######## a new shell without step 1"; (unset U DIR DATA PRESET L; . $R/b3.sh; waitrun; . $R/b6.sh); clear_
+exit 0

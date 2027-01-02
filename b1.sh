@@ -11,7 +11,7 @@ case "$NODE" in
                DIR=/home/ubuntu/vinu-testnet-prod/vinu-blockchain/build; DATA=$DIR/datadir/datadir_opera${NODE#val} ;;
 esac
 L="$DATA/chaindata/leveldb-fsh/main/LOCK"
-FREE=$(df -BG --output=avail "${DATA:-/}" 2>/dev/null | tail -1 | tr -dc 0-9)
+FREE=$(sudo df -BG --output=avail "${DATA:-/}" 2>/dev/null | tail -1 | tr -dc 0-9)
 if [ -z "$DATA" ]; then echo "STOP: unknown node $NODE"
 elif [ "$(hostname -s)" != "$HOST" ]; then echo "STOP: this is $(hostname -s), not $HOST"
 elif ! systemctl cat "$U" >/dev/null 2>&1; then echo "STOP: this server has no $U"
