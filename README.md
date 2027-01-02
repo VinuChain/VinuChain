@@ -68,6 +68,45 @@ The build output is `build/opera`.
 
 ### Launching a network
 
+On Linux, if both `~/.opera` and `~/.vinuchain` exist, the default stays
+with `~/.opera` when the new directory contains no chain data, even if it
+has a bare `chaindata/unfinished` marker. If the new directory also contains
+database files, the default is `~/.vinuchain`. This choice also affects
+account and validator commands that use the default keystore.
+
+For a custom database layout, use a single directory name within each
+backend. Startup checks the configured routes and follows backend directory
+links for inspection. If a directory cannot be read, check its path, mount
+and permissions before retrying.
+
+Earlier releases also accepted a path, `.`, `..` or no name at all as a database
+name. A data directory that already holds chain data keeps working with such a
+route, and the node warns about it. These stores, and store directories that are
+symbolic links, aren't checked: a missing or dirty one isn't detected, as in
+earlier releases. If one is on another disk, make sure it is mounted before you
+start the node or run any database command, because empty stores are otherwise
+created there. The node refuses to start if the `gossip` store on a path is
+missing or empty. `db heal --experimental` changes these stores like the others
+(it rolls `gossip` back and erases `lachesis` and the current epoch stores), but
+doesn't check or clear their dirty mark. Back them up first.
+
+A first start needs single directory names. `db transform` refuses a
+configuration with such a route, and a store that is a symbolic link, as it reads
+only the stores inside `chaindata`. For the same reason, don't use it to move
+data off a path: it doesn't see that store. `db compact` doesn't compact these
+stores either.
+
+`export genesis` and `snapshot prune-state` remove the data directory's `tmp`.
+They refuse to run while it holds databases that an interrupted `db transform`
+left there.
+
+If you find an `unfinished` marker, stop the nodes and back up both directories,
+including keystores and validator keys. Startup and database maintenance refuse
+the marked directory. Leave it intact and never run an older binary on it.
+If you have verified the old node, select it explicitly with
+`opera --datadir "$HOME/.opera"`. Use a new, empty datadir to retry genesis
+or restore a snapshot.
+
 To join mainnet or testnet, restore a chain data snapshot first: see [Bootstrap the Chain Data](https://vinu.gitbook.io/vinuchain/technical-docs/nodes-and-validators/read-only-node#bootstrap-the-chain-data). Don't use a genesis file from before the network upgrades: a node started from one can't follow the network.
 
 Then launch a read-only (non-validator) node on the restored data:

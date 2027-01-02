@@ -1,11 +1,17 @@
 package launcher
 
 import (
+	"context"
+	"flag"
 	"fmt"
 	"os"
+	osexec "os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 // mkChainState makes dir look like a data directory that has been run: a
@@ -131,16 +137,33 @@ func TestResolveDataDirLinux(t *testing.T) {
 			want: wantNew, wantNote: "carry chain state",
 		},
 		{
-			// Regression: MakeEngine drops an interrupted chaindata and then
-			// requires --genesis, so the marker is not state anyone can start
-			// from. Preferring it would turn a flagless start that would have
-			// opened the populated .opera into a missing-genesis fatal.
-			name: "interrupted genesis in the new directory does not strand legacy",
+			// A marker alone is not chain state. An explicit start in the
+			// marked directory would stop and ask for a new datadir.
+			name: "marker alone in the new directory does not strand legacy",
 			setup: func(t *testing.T, home string) {
 				mkChainState(t, filepath.Join(home, wantLegacy))
 				mkInterrupted(t, filepath.Join(home, wantNew))
 			},
-			want: wantLegacy, wantNote: "Using legacy data directory",
+			want: wantLegacy, wantNote: "unfinished",
+		},
+		{
+			name: "restored state beside a marker cannot silently fall back to legacy",
+			setup: func(t *testing.T, home string) {
+				mkChainState(t, filepath.Join(home, wantLegacy))
+				mkChainState(t, mkInterrupted(t, filepath.Join(home, wantNew)))
+			},
+			want: wantNew, wantNote: "unfinished",
+		},
+		{
+			name: "a partially written database and a marker require an explicit choice",
+			setup: func(t *testing.T, home string) {
+				mkChainState(t, filepath.Join(home, wantLegacy))
+				dir := mkDBSkeleton(t, mkInterrupted(t, filepath.Join(home, wantNew)))
+				partial := filepath.Join(dir, "chaindata", "pebble-fsh", "main")
+				require.NoError(t, os.Mkdir(partial, 0700))
+				require.NoError(t, os.WriteFile(filepath.Join(partial, "CURRENT"), []byte("partial"), 0600))
+			},
+			want: wantNew, wantNote: "unfinished",
 		},
 		{
 			name: "database-directory skeleton does not strand legacy",
@@ -171,6 +194,14 @@ func TestResolveDataDirLinux(t *testing.T) {
 			tc.setup(t, home)
 
 			got, note := resolveDataDir(home, "linux", "")
+			if tc.wantNote == "unfinished" {
+				require.Contains(t, note, "Preserve both directories")
+				require.Contains(t, note, "--datadir "+filepath.Join(home, wantLegacy))
+				require.Contains(t, note, filepath.Join(home, wantNew))
+				require.Contains(t, note, "back up")
+				require.NotContains(t, note, "Remove the unused directory")
+				require.NotContains(t, note, "copy it to")
+			}
 
 			if want := filepath.Join(home, tc.want); got != want {
 				t.Errorf("resolveDataDir() = %q, want %q", got, want)
@@ -183,6 +214,27 @@ func TestResolveDataDirLinux(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCheckedDBMarkerErrorPrintsPathLiterally(t *testing.T) {
+	if flag.NArg() == 1 && flag.Arg(0) == "checked-marker-child" {
+		cfg := &config{}
+		var err error
+		cfg.Node.DataDir, err = os.Getwd()
+		require.NoError(t, err)
+		makeCheckedDBsProducers(cfg)
+		return
+	}
+	dir := mkInterrupted(t, filepath.Join(t.TempDir(), "data%s"))
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	cmd := osexec.CommandContext(ctx, os.Args[0], "-test.run=^TestCheckedDBMarkerErrorPrintsPathLiterally$", "--", "checked-marker-child")
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	var exit *osexec.ExitError
+	require.ErrorAs(t, err, &exit, "%s", out)
+	require.Equal(t, 1, exit.ExitCode())
+	require.Contains(t, string(out), filepath.Join(dir, "chaindata", "unfinished"))
 }
 
 // TestResolveDataDirOtherPlatforms locks in the current darwin and windows
@@ -252,7 +304,7 @@ func TestIsUnusedDataDir(t *testing.T) {
 		t.Error("an empty directory holds no chain state")
 	}
 	if dir := mkInterrupted(t, t.TempDir()); !isUnusedDataDir(dir) {
-		t.Error("an interrupted genesis is dropped by MakeEngine, so it is not openable state")
+		t.Error("a marker alone holds no chain state")
 	}
 	if dir := mkDBSkeleton(t, t.TempDir()); !isUnusedDataDir(dir) {
 		t.Error("an interrupted database-directory skeleton holds no chain state")
@@ -263,8 +315,7 @@ func TestIsUnusedDataDir(t *testing.T) {
 }
 
 // TestIsUnusedDataDirDoesNotGuessOnUnreadable pins that inability to inspect is
-// not read as absence. integration.FirstLaunchPending reports an unreadable
-// directory as empty; concluding "unused" from that would silently hand a node
+// not read as absence. Concluding "unused" would silently hand a node
 // its older .opera state instead of failing on the datadir it was meant to open.
 func TestIsUnusedDataDirDoesNotGuessOnUnreadable(t *testing.T) {
 	if os.Geteuid() == 0 {

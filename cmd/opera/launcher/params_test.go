@@ -401,9 +401,8 @@ func TestCheckStoredChainState(t *testing.T) {
 	require.Error(err, "a mainnet wrong-seal replay must be refused")
 }
 
-// TestCheckGenesisPresetFreshness pins the fresh-install guard: a superseded
-// preset must be rejected when it is about to initialize an empty (or
-// interrupted-genesis) datadir, and accepted in every other combination.
+// TestCheckGenesisPresetFreshness covers unmarked directories. Only a
+// superseded preset about to initialize an empty directory is refused here.
 func TestCheckGenesisPresetFreshness(t *testing.T) {
 	require := require.New(t)
 

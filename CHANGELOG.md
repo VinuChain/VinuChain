@@ -5,6 +5,14 @@
 > Generated from the `vX.Y.Z-elemont` git tag history. Each entry lists the
 > user- and operator-facing changes shipped in that release.
 
+### Unreleased
+
+- `db transform`, `db heal --experimental` and `export genesis` refuse a directory marked with `chaindata/unfinished`. `db transform` also refuses a store that is a symbolic link, and a custom database route whose name is a path, `.`, `..` or empty, as it reads only the stores inside `chaindata`. Don't use it to move data off a path either: it doesn't see that store.
+- `export genesis` and `snapshot prune-state` refuse to remove the data directory's `tmp` while it holds databases that an interrupted `db transform` left there.
+- A custom database route whose name is a path, `.`, `..` or empty still works on a data directory that already holds chain data. The node warns about these stores and about store directories that are symbolic links: they aren't checked, and a missing or dirty one isn't detected, as before. If one is on another disk, make sure it is mounted, because the node otherwise creates empty stores there. A first start needs single directory names. With such a route, a `chaindata` that holds no database is refused unless the `gossip` and `lachesis` stores are outside it too.
+- Startup stops before migration if it finds `chaindata/unfinished` and preserves the data after a failed first start (#174). Check that no other node is running. Back up the whole data directory, including the keystore and validator keys. Do not remove the marker or start an older version there. Retry genesis or restore a snapshot with `--datadir` pointing to a new, empty directory. This does not transfer keys.
+- On Linux, if `.vinuchain` contains a marker and partial or restored databases, a start without flags now stops there even when `.opera` exists. Preserve both directories. To continue using a verified legacy node, specify `--datadir "$HOME/.opera"`. A marker alone still leaves `.opera` as the default.
+
 ### v2.0.51-elemont — 2027-01-02
 
 This release does not change consensus rules or the network protocol. Upgrade

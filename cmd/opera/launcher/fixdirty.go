@@ -2,6 +2,7 @@ package launcher
 
 import (
 	"fmt"
+	"path"
 	"time"
 
 	"github.com/Fantom-foundation/lachesis-base/abft"
@@ -30,6 +31,11 @@ func healDirty(ctx *cli.Context) error {
 		utils.Fatalf("Add --experimental flag")
 	}
 	cfg := makeAllConfigs(ctx)
+	state, err := integration.CheckChainData(path.Join(cfg.Node.DataDir, "chaindata"), cfg.DBs.Routing)
+	if err != nil {
+		return err
+	}
+	state.WarnUnchecked("db heal changes these stores like the others, but doesn't check or clear their dirty mark, so back them up first")
 
 	log.Info("Opening databases")
 	dbTypes := makeUncheckedDBsProducers(cfg)

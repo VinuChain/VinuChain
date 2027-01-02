@@ -22,6 +22,10 @@ import (
 
 func dbTransform(ctx *cli.Context) error {
 	cfg := makeAllConfigs(ctx)
+	chaindata := path.Join(cfg.Node.DataDir, "chaindata")
+	if err := integration.CheckListableChainData(chaindata, cfg.DBs.Routing); err != nil {
+		return err
+	}
 
 	tmpPath := path.Join(cfg.Node.DataDir, "tmp")
 	integration.MakeDBDirs(tmpPath)
@@ -29,7 +33,7 @@ func dbTransform(ctx *cli.Context) error {
 	defer func() { _ = os.RemoveAll(tmpPath) }()
 
 	// get supported DB producers
-	dbTypes := makeUncheckedCachedDBsProducers(path.Join(cfg.Node.DataDir, "chaindata"))
+	dbTypes := makeUncheckedCachedDBsProducers(chaindata)
 
 	byReq, err := readRoutes(cfg, dbTypes)
 	if err != nil {

@@ -99,7 +99,7 @@ func makeUncheckedCachedDBsProducers(chaindataDir string) map[multidb.TypeName]k
 
 func makeCheckedDBsProducers(cfg *config) map[multidb.TypeName]kvdb.IterableDBProducer {
 	if err := integration.CheckStateInitialized(path.Join(cfg.Node.DataDir, "chaindata"), cfg.DBs); err != nil {
-		utils.Fatalf(err.Error())
+		utils.Fatalf("%v", err)
 	}
 	return makeUncheckedDBsProducers(cfg)
 }
@@ -126,6 +126,7 @@ func compact(ctx *cli.Context) error {
 	cfg := makeAllConfigs(ctx)
 
 	producers := makeCheckedDBsProducers(cfg)
+	log.Info("Compacting the stores inside chaindata. Stores on a path or behind a symbolic link aren't compacted")
 	for typ, p := range producers {
 		for _, name := range p.Names() {
 			if err := compactDB(typ, name, p); err != nil {

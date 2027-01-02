@@ -80,7 +80,7 @@ func importEvents(ctx *cli.Context) error {
 
 	// avoid P2P interaction, API calls and events emitting
 	cfg := makeAllConfigs(ctx)
-	genesisStore := mayGetGenesisStore(ctx, cfg.Node.DataDir)
+	genesisStore := mayGetGenesisStore(ctx, cfg)
 	cfg.Opera.Protocol.EventsSemaphoreLimit.Size = math.MaxUint32
 	cfg.Opera.Protocol.EventsSemaphoreLimit.Num = math.MaxUint32
 	cfg.Emitter.Validator = emitter.ValidatorConfig{}

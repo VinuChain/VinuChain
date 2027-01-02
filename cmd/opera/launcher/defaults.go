@@ -103,37 +103,39 @@ func resolveDataDir(home, goos, winAppData string) (dir string, note string) {
 		if _, err := os.Stat(legacyDir); os.IsNotExist(err) {
 			return newDir, ""
 		}
-		// The legacy directory keeps winning until .vinuchain independently
-		// holds openable chain state. Mere existence of .vinuchain is not
-		// enough: read-only subcommands (account/console/attach) create it as a
-		// side effect, a flagless start that dies on a missing --genesis leaves
-		// it behind, and an interrupted genesis leaves only a marker that gets
-		// dropped on the next run. Treating any of those as a completed
-		// migration would strand a populated .opera and resync from genesis.
-		//
-		// Consequence, deliberately: the migration no longer completes on its
-		// own. Moving to .vinuchain is an explicit operator action — copy the
-		// directory and restart with --datadir.
-		if isUnusedDataDir(newDir) {
+		// A shell or marker alone leaves the old default in use. Partial
+		// databases and a restored snapshot look alike, so keep the new
+		// default in that case and let startup refuse the marker.
+		unused := isUnusedDataDir(newDir)
+		marker := filepath.Join(newDir, "chaindata", "unfinished")
+		if _, err := os.Lstat(marker); err == nil {
+			selected := newDir
+			if unused {
+				selected = legacyDir
+			}
+			return selected, fmt.Sprintf(
+				"Found %s. Selected %s. Preserve both directories and back up their contents. "+
+					"If you have verified the existing node in %s, select it explicitly with --datadir %s",
+				marker, selected, legacyDir, legacyDir)
+		}
+		if unused {
 			return legacyDir, fmt.Sprintf(
-				"Using legacy data directory %s. To migrate: stop the node, copy it to %s, and restart with an explicit --datadir",
-				legacyDir, newDir)
+				"Using legacy data directory %s. Back up the directory before migrating and use --datadir to select the verified copy",
+				legacyDir)
 		}
 		return newDir, fmt.Sprintf(
-			"Both %s and %s carry chain state; using %s. Remove the unused directory and pass --datadir explicitly to avoid ambiguity",
+			"Both %s and %s may carry chain state. Using %s. Preserve both directories and use --datadir to select a verified copy",
 			legacyDir, newDir, newDir)
 	}
 }
 
 // isUnusedDataDir reports whether dir is positively known to hold no chain
 // state a node could open — an empty directory, the go-opera/+keystore/ shell
-// that read-only subcommands leave behind, or the remains of an interrupted
-// genesis that MakeEngine drops and re-initialises.
+// that read-only subcommands leave behind, or empty database directories
+// with at most a bare genesis marker.
 //
 // Inability to inspect answers false, deliberately.
-// integration.FirstLaunchPending treats an unreadable directory as empty, which
-// is correct for "should I apply a genesis here" but wrong for this decision: a
-// .vinuchain whose chaindata cannot be read must keep priority so the node
+// A .vinuchain whose chaindata cannot be read must keep priority so the node
 // fails loudly on it, rather than silently opening older state from .opera.
 //
 // Only the top-level chaindata is consulted. --fakenet state lives in fakenet-N
@@ -143,13 +145,7 @@ func resolveDataDir(home, goos, winAppData string) (dir string, note string) {
 // run on a host that still has a legacy .opera builds its network under .opera
 // rather than reusing one under .vinuchain. Pass --datadir to pin it.
 func isUnusedDataDir(dir string) bool {
-	chaindata := filepath.Join(dir, "chaindata")
-	f, err := os.Open(chaindata)
-	if err != nil {
-		return os.IsNotExist(err)
-	}
-	_ = f.Close()
-	return integration.FirstLaunchPending(chaindata)
+	return integration.FirstLaunchPending(filepath.Join(dir, "chaindata"))
 }
 
 // LogDefaultDataDirNote surfaces how the default data directory resolved, for
