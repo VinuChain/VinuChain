@@ -1,26 +1,18 @@
-name: scratch full disk probe
+name: scratch kill during flush
 on: push
 permissions:
   contents: read
 jobs:
-  diskfull:
-    name: full disk, ${{ matrix.label }} ${{ matrix.preset }}
+  flushkill:
+    name: kill during start-up
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        label: [v2.0.51, fix]
-        preset: [ldb-1, pbl-1]
-        include:
-          - { label: v2.0.51, ref: 3c2a530057298a43b17d473fe438b138ee52e50d }
-          - { label: fix, ref: c271f40ffeb9fe0b36b3454793cb1d52dafd3e01 }
     steps:
       - uses: actions/checkout@v6
         with:
           path: probe
           fetch-depth: 0
-      - run: git -C probe worktree add --detach "$GITHUB_WORKSPACE/src" ${{ matrix.ref }}
+      - run: git -C probe worktree add --detach "$GITHUB_WORKSPACE/src" c8cb5fa29bb66c381759e822a78f699480a20376
       - uses: actions/setup-go@v6
         with:
           go-version-file: src/go.mod
@@ -31,4 +23,11 @@ jobs:
           go build -o "$RUNNER_TEMP/opera" ./cmd/opera
           cp ../probe/probe174/key_test.go.txt integration/makefakegenesis/zz_key_test.go
           echo "FAKE_KEY=$(go test -count=1 -v -run '^TestProbeKey$' ./integration/makefakegenesis | sed -n 's/^KEY //p')" >> "$GITHUB_ENV"
-      - run: bash probe/probe174/diskfull.sh "$RUNNER_TEMP/opera" ${{ matrix.preset }} "$RUNNER_TEMP/work" "$FAKE_KEY" "$RUNNER_TEMP/opera"
+          go mod download github.com/VinuChain/lachesis-base@v0.1.6-elemont
+          cp -r "$(go list -m -f '{{.Dir}}' github.com/Fantom-foundation/lachesis-base)" "$RUNNER_TEMP/lb"
+          chmod -R u+w "$RUNNER_TEMP/lb"
+          python3 ../probe/probe174/stall.py "$RUNNER_TEMP/lb"
+          gofmt -l "$RUNNER_TEMP/lb/kvdb/flushable"
+          go mod edit -replace github.com/Fantom-foundation/lachesis-base="$RUNNER_TEMP/lb"
+          go build -o "$RUNNER_TEMP/opera-stall" ./cmd/opera
+      - run: bash probe/probe174/flushkill.sh "$RUNNER_TEMP/opera" "$RUNNER_TEMP/opera-stall" "$RUNNER_TEMP/work" "$FAKE_KEY"
